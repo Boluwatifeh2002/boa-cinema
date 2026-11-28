@@ -1183,7 +1183,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-11-28.80";
+const APP_VERSION = "2026-11-28.81";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 self.addEventListener("install",function(e){self.skipWaiting();});
@@ -1236,10 +1236,10 @@ function offResp(r,u){
     if(!it||it.status!=="done")return new Response("not found",{status:404});
     if(it.kind==="hls"){
       if(sub==="index.m3u8")return new Response(it.pl||"",{headers:{"content-type":"application/vnd.apple.mpegurl","cache-control":"no-store"}});
-      var key=sub==="init"?id+":init":id+":"+sub.replace(/^s/,"");
+      var isk=/^key\d+$/.test(sub),key=sub==="init"?id+":init":isk?id+":"+sub:id+":"+sub.replace(/^s/,"");
       return oget(d,"chunks",key).then(function(b){
         if(!b)return new Response("missing",{status:404});
-        return new Response(b,{headers:{"content-type":sub==="init"?(it.imime||"video/mp4"):(it.smime||"video/mp2t"),"cache-control":"no-store"}});
+        return new Response(b,{headers:{"content-type":isk?"application/octet-stream":sub==="init"?(it.imime||"video/mp4"):(it.smime||"video/mp2t"),"cache-control":"no-store"}});
       });
     }
     return fileResp(r,d,it);
@@ -3510,6 +3510,7 @@ async function runBackend(job, env, tmdbId, mediaType, season, episode) {
 function startJob(env, ctx, key, tmdbId, mediaType, season, episode, follow, fresh) {
   const job = newJob();
   job.env = env; job.fresh = !!fresh;
+  job.src = env.STREAM_BACKEND ? "render" : globalThis.__fastStreams ? "fast" : "worker";
   STREAM_JOBS.set(key, job);
   const run = env.STREAM_BACKEND ? runBackend : globalThis.__fastStreams ? runFast : runScrapers;
   const go = async () => {
@@ -3538,7 +3539,7 @@ async function streamsFor(env, ctx, tmdbId, mediaType, season, episode, fresh, j
   const s = Number(season) || 1, e = Number(episode) || 1;
   const key = [STREAM_EPOCH, mediaType, tmdbId, mediaType === "tv" ? s : 0, mediaType === "tv" ? e : 0].join(":");
   if (join && STREAM_JOBS.get(key)) return STREAM_JOBS.get(key);      // follow-up polls of a Refresh All: join the running lookup, never start another
-  const fin = (list) => { const j = newJob(); j.bag = list; j.fin = true; return j; };
+  const fin = (list, src, at) => { const j = newJob(); j.bag = list; j.fin = true; j.src = src || "cache"; j.age = at ? Math.round((Date.now() - at) / 1000) : 0; return j; };
   const now = Date.now();
   let hit = null;
   const mem = STREAM_CACHE.get(key);
@@ -3546,7 +3547,7 @@ async function streamsFor(env, ctx, tmdbId, mediaType, season, episode, fresh, j
   if (!hit && !fresh && !STREAM_JOBS.get(key)) { const eg = await edgeGet(key); if (eg) hit = { at: eg.at, list: eg.list }; }
   if (hit && !fresh) {
     if (hit.list.length && now - hit.at > SC_FRESH_MS && !STREAM_JOBS.get(key)) startJob(env, ctx, key, tmdbId, mediaType, s, e);   // stale-while-revalidate
-    return fin(hit.list);
+    return fin(hit.list, hit === mem ? "memory" : "edge", hit.at);
   }
   // Already running in this isolate: join it. Otherwise, if another isolate in this data center is already asking the backend, follow it.
   if (STREAM_JOBS.get(key)) return STREAM_JOBS.get(key);
@@ -3716,7 +3717,7 @@ async function handleApi(url, env, request, ctx) {
           const job = await streamsFor(env, ctx, id, media, s, e, fresh, joinJob);
           await jobWait(job, since, 2500);
           const ol = await originalLang(env, media, id);
-          return send({ streams: await signStreamSubs(env, rankStreams(job.bag.slice(), ol, nativeClient(url, request))), n: job.bag.length, done: job.fin, ol }, 200, "no-store");
+          return send({ streams: await signStreamSubs(env, rankStreams(job.bag.slice(), ol, nativeClient(url, request))), n: job.bag.length, done: job.fin, ol, src: job.src || "", age: job.age || 0 }, 200, "no-store");
         }
         const streams = await fetchPluginStreams(env, id, media, s, e, fresh, ctx);
         const ol2 = await originalLang(env, media, id);
@@ -6891,7 +6892,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
           if (!r.ok) throw new Error("HTTP " + r.status);
           return r.text().then(function (t) {
             if (t.indexOf("#EXTM3U") !== 0) throw new Error("Not a playlist");
-            return { ok: true, status: r.status, via: via, url: u, type: r.headers.get("content-type") || "", total: 0, ranges: true, live: t.indexOf("#EXT-X-ENDLIST") < 0 && t.indexOf("#EXT-X-STREAM-INF") < 0, enc: /#EXT-X-KEY:METHOD=(?!NONE)/.test(t) };
+            return { ok: true, status: r.status, via: via, url: u, type: r.headers.get("content-type") || "", total: 0, ranges: true, live: t.indexOf("#EXT-X-ENDLIST") < 0 && t.indexOf("#EXT-X-STREAM-INF") < 0, enc: /#EXT-X-KEY:METHOD=(?!NONE|AES-128)/.test(t) || /#EXT-X-KEY:[^\n]*KEYFORMAT="(?!identity)/.test(t) };
           });
         });
       }
@@ -6965,7 +6966,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
           toast("Can't save this one: " + pr.note); return;
         }
         if (pr.live) { toast("That is a live stream, so it can't be saved."); return; }
-        if (pr.enc) { toast("That stream is encrypted, so it can't be saved."); return; }
+        if (pr.enc) { toast("That stream uses copy protection (DRM), so it can't be saved."); return; }
         var kind = el.kind;
         if (kind === "file" && pr.type && /mpegurl/i.test(pr.type)) kind = "hls";
         if (kind === "file" && pr.type && /text\/html/i.test(pr.type)) { toast("That link is a web page, not a video file."); return; }
@@ -7104,12 +7105,23 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
       }
       return get(vs[it.vi].u);
     }).then(function (m) {
-      var L = m.t.split(/\r?\n/), segs = [], out = [], init = "", k, sn = 0;
+      var L = m.t.split(/\r?\n/), segs = [], out = [], keys = [], init = "", k, sn = 0;
       if (m.t.indexOf("#EXT-X-ENDLIST") < 0) throw dlHard("That is a live stream, so it can't be saved.");
       for (k = 0; k < L.length; k++) {
         var ln = L[k];
         if (!ln) continue;
-        if (ln.indexOf("#EXT-X-KEY") === 0) { if (!/METHOD=NONE/.test(ln)) throw dlHard("That stream is encrypted, so it can't be saved."); continue; }
+        if (ln.indexOf("#EXT-X-KEY") === 0) {
+          if (/METHOD=NONE/.test(ln)) { out.push(ln); continue; }
+          var kf = /KEYFORMAT="([^"]*)"/.exec(ln);
+          if (!/METHOD=AES-128/.test(ln) || (kf && kf[1] !== "identity")) throw dlHard("That stream uses copy protection (DRM), so it can't be saved.");
+          var ku = /URI="([^"]+)"/.exec(ln);
+          if (!ku) throw dlHard("The key for that stream is missing.");
+          var kabs = new URL(ku[1], m.u).href, kx = keys.indexOf(kabs);
+          if (kx < 0) { keys.push(kabs); kx = keys.length - 1; }
+          var kiv = /IV=(0x[0-9A-Fa-f]+)/.exec(ln);
+          out.push('#EXT-X-KEY:METHOD=AES-128,URI="key' + kx + '"' + (kiv ? ",IV=" + kiv[1] : ""));
+          continue;
+        }
         if (ln.indexOf("#EXT-X-BYTERANGE") === 0) throw dlHard("Byte-range playlists can't be saved yet.");
         if (ln.indexOf("#EXT-X-MAP") === 0) {
           var mm = /URI="([^"]+)"/.exec(ln);
@@ -7130,7 +7142,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
         it.imime = "video/mp4";
         dlSave(it);
       } else if (it.nseg !== segs.length) throw dlHard("The playlist changed. Cancel and save it again.");
-      return { segs: segs, init: init };
+      return { segs: segs, init: init, keys: keys };
     });
   }
   function dlRunHls(it) {
@@ -7145,6 +7157,12 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
       var initP = pl.init && !it.hasInit ? fetchBuf(pl.init, 2).then(function (ab) {
         return dlTx("chunks", "readwrite", function (s) { s.put(ab, it.id + ":init"); }).then(function () { it.hasInit = 1; it.bytes += ab.byteLength; });
       }) : Promise.resolve();
+      var keyP = Promise.all((pl.keys || []).map(function (ku, kx) {
+        return fetchBuf(ku, 2).then(function (ab) {
+          if (ab.byteLength !== 16) throw dlHard("The key for that stream was refused (not a normal AES key).");
+          return dlTx("chunks", "readwrite", function (s) { s.put(ab, it.id + ":key" + kx); });
+        });
+      }));
       function step() {
         if (it.n >= pl.segs.length) {
           it.total = it.bytes; it.cur = it.bytes; it.status = "done"; it.done = Date.now();
@@ -7160,7 +7178,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
           });
         });
       }
-      return initP.then(step);
+      return keyP.then(function () { return initP; }).then(step);
     });
   }
   // ---- controls ----
@@ -7443,7 +7461,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
       res.textContent = "";
       if (!p.ok) { res.className = "bad"; res.textContent = p.note; return; }
       var lines = ["Reachable: yes (HTTP " + p.status + ")", "Route: " + (p.via === "relay" ? "through the Worker relay (direct was blocked)" : "direct from the host"), "Type: " + (p.type || "unknown"),
-        e.kind === "hls" ? ("Playlist: " + (p.live ? "LIVE (not downloadable)" : "VOD") + (p.enc ? ", ENCRYPTED (not downloadable)" : "")) : "Size: " + (p.total ? fmtB(p.total) : "unknown") + " • Resume/seek: " + (p.ranges ? "supported" : "not supported (restarts if interrupted)")];
+        e.kind === "hls" ? ("Playlist: " + (p.live ? "LIVE (not downloadable)" : "VOD") + (p.enc ? ", DRM (not downloadable)" : "")) : "Size: " + (p.total ? fmtB(p.total) : "unknown") + " • Resume/seek: " + (p.ranges ? "supported" : "not supported (restarts if interrupted)")];
       lines.forEach(function (t) { res.appendChild(h("div", null, t)); });
     });
   }
@@ -11811,6 +11829,7 @@ $("smclose").onclick = function () {
           .then(function (r) {
             if (tok !== STRM_TOK) return "x";
             if (Array.isArray(r)) r = { streams: r, n: r.length, done: true };      // plain-array answer (older server)
+            if (r && r.src && CUR && CUR.id === id) { CUR.src = r.src; CUR.age = r.age || 0; }
             if (r && r.ol && CUR && CUR.id === id) CUR.ol = String(r.ol);        // TMDB original language: the player prefers that audio track
             if (!r || !Array.isArray(r.streams)) { if (++errs > 2) return "err"; return pause(1500).then(function () { return step(seen); }); }
             var batch = [];
@@ -12095,6 +12114,10 @@ $("smclose").onclick = function () {
             fn0.appendChild(sa);
           }
           host.appendChild(fn0);
+        }
+        if (ACC && ACC.role === "admin" && CUR.src) {
+          var sn = { render: "fresh from Render", fast: "fresh from Render code", worker: "fresh from the Worker (Render NOT used)", memory: "saved list, " + (CUR.age || 0) + "s old (Render not called)", edge: "saved list, " + (CUR.age || 0) + "s old (Render not called)" };
+          host.appendChild(h("div", "note fnote", "Admin: " + (sn[CUR.src] || CUR.src) + ". Tap Refresh to ask Render again."));
         }
         var LAB = { g: "Recommended", y: ["Works on most phones", "Works on most phones"], r: "Big file, may not play here" };
         servers.forEach(function (sv) { if (sv.main.sd.dead) sv.dead = true; });
