@@ -378,6 +378,18 @@ if (!onRender) {
     const reqUrl = new URL(url);
     // Cinema Lounge live channel (chat, reactions, voice signaling): in-memory only, text only, answered here and never forwarded
     if (reqUrl.pathname.startsWith('/api/room/')) { await roomHandle(req, res, reqUrl, body, WORKER_BASE); return; }
+    if (reqUrl.pathname === '/api/provider-report') {
+      const pub = !!process.env.RENDER || process.env.NODE_ENV === 'production';
+      const k = process.env.STREAM_KEY || '';
+      res.setHeader('content-type', 'application/json');
+      res.setHeader('cache-control', 'no-store');
+      if (pub && !(k && req.headers['x-stream-key'] === k)) { res.statusCode = 401; res.end('{"error":"unauthorized"}'); return; }
+      try {
+        const rp = await globalThis.__providerReport(env, reqUrl.searchParams.get('id') || '', reqUrl.searchParams.get('type') || 'movie', Number(reqUrl.searchParams.get('s')) || 1, Number(reqUrl.searchParams.get('e')) || 1);
+        res.statusCode = 200; res.end(JSON.stringify(rp));
+      } catch (e) { res.statusCode = 500; res.end(JSON.stringify({ error: String((e && e.message) || e) })); }
+      return;
+    }
     if (reqUrl.pathname === '/api/plugin-streams') {
       const isPublic = !!process.env.RENDER || process.env.NODE_ENV === 'production';
       const key = process.env.STREAM_KEY || '';

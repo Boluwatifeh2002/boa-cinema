@@ -237,7 +237,8 @@ function order(list, skip) {
 }
 
 async function search(env, id, type, season, episode, only, key, more) {
-  let list = (await loadScrapers(env)).filter((e) => supports(e, type));
+  const every = await loadScrapers(env);
+  let list = every.filter((e) => supports(e, type));
   if (only.length) {
     list = list.filter((e) => only.some((o) => String(e.name || e.id).toLowerCase().includes(o)));
   }
@@ -250,6 +251,8 @@ async function search(env, id, type, season, episode, only, key, more) {
   let done = 0;
   const entry = prev || { t: Date.now(), list: all };
   entry.tried = tried;
+  entry.all = every.length; entry.sup = list.length;
+  const rep = entry.rep || (entry.rep = new Map());      // what each provider did for this title (admin provider report)
   resultCache.set(key, entry);
 
   const finished = pool(ord, CONCURRENCY, async (e) => {
@@ -258,6 +261,7 @@ async function search(env, id, type, season, episode, only, key, more) {
     tried.add(n);
     const r = await runScraper(e, id, type, season, episode);
     done++;
+    rep.set(n, { st: !r.ok ? 'fail' : r.streams.length ? 'ok' : 'empty', n: r.streams.length, ms: r.ms || 0, err: r.ok ? '' : String(r.error || '').slice(0, 90) });
     const s = statOf(n);
     s.last = Date.now();
     if (!r.ok) { s.fail++; s.streak++; }
@@ -298,6 +302,22 @@ export async function fastStreams(env, tmdbId, mediaType, season = 1, episode = 
   inflight.set(ik, p);
   return (await p).slice();
 }
+
+// admin provider report: every provider asked for this title and what it did (kept in memory with the result, nothing is stored)
+export async function reportFor(env, tmdbId, mediaType, season = 1, episode = 1) {
+  const type = mediaType === 'series' ? 'tv' : mediaType || 'movie';
+  const key = [type, tmdbId, season, episode, onlyList(env).join(',')].join('|');
+  const e = resultCache.get(key);
+  if (!e || !e.rep) return { have: false };
+  const now = Date.now();
+  let resting = 0;
+  for (const s of stats.values()) if (s.streak >= 3 && now - s.last < COOL_MS) resting++;
+  const rows = [...e.rep.entries()].map(([name, v]) => ({ name: name.slice(0, 40), ...v }));
+  const rank = { ok: 0, fail: 1, empty: 2 };
+  rows.sort((a, b) => rank[a.st] - rank[b.st] || b.n - a.n || a.ms - b.ms);
+  return { have: true, age: Math.round((now - e.t) / 1000), all: e.all || 0, sup: e.sup || 0, tried: e.tried ? e.tried.size : rows.length, found: rows.filter((r) => r.st === 'ok').length, resting, rows: rows.slice(0, 400) };
+}
+globalThis.__providerReport = reportFor;
 
 // ---- helpers for the provider tester page ----
 export async function listProviders(env) {

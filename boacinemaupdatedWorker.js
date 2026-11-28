@@ -1183,7 +1183,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-11-28.85";
+const APP_VERSION = "2026-11-28.86";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 self.addEventListener("install",function(e){self.skipWaiting();});
@@ -2322,7 +2322,7 @@ async function addonDelegate(request, env) {
   if (env.AUTH_UPSTREAM === "1") return request.headers.get("x-boa-addons") === "1";
   return listHas(env.ADDON_EMAILS, sx.email);
 }
-const ADDON_PATHS = new Set(["/api/admin/state", "/api/admin/addons", "/api/admin/addon-inspect", "/api/admin/addon-preview", "/api/admin/plugins", "/api/admin/test-provider", "/api/admin/providers", "/api/admin/homemode"]);
+const ADDON_PATHS = new Set(["/api/admin/state", "/api/admin/addons", "/api/admin/addon-inspect", "/api/admin/addon-preview", "/api/admin/plugins", "/api/admin/provreport", "/api/admin/test-provider", "/api/admin/providers", "/api/admin/homemode"]);
 // Who is calling? A signed-in account (checked against D1, cached for a minute) or the Telegram owner. Everyone else is a guest.
 const sessCache = new Map();
 async function sessionOf(request, env) {
@@ -7208,6 +7208,36 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     }
   }
   // the stream has several audio languages: ask which one to save (a sheet right here, the Downloads list shows the same buttons)
+  // admin: which of the providers were asked for this title and what each one did (the lookup memory lives on Render)
+  function provReport(c) {
+    var ov = h("div", "ptysh"), box = h("div", "ptybox");
+    function shut() { if (ov.parentNode) ov.parentNode.removeChild(ov); }
+    ov.onclick = function (ev) { if (ev.target === ov) shut(); };
+    var hd = h("div", "ptyhd"), x = h("button", "ptyx", "\u00d7");
+    x.type = "button"; x.onclick = shut;
+    hd.appendChild(h("b", null, "Provider report")); hd.appendChild(x); box.appendChild(hd);
+    var body = h("div", "ptyhint", "Asking Render...");
+    box.appendChild(body); ov.appendChild(box); fsHost().appendChild(ov);
+    adm("/api/admin/provreport", { id: c.id, type: c.mt === "movie" ? "movie" : "tv", s: c.s, e: c.e }).then(function (r) {
+      body.textContent = "";
+      if (!r || !r.have) {
+        body.textContent = r && r.nobackend ? "STREAM_BACKEND is not set, so Render was never asked. This is why you only see a few providers."
+          : r && r.denied ? "Render refused the key. STREAM_KEY in Cloudflare does not match Render's STREAM_KEY."
+          : r && r.error ? r.error : "Render has no record of this title yet. Close this, tap Refresh on the servers, then open the report again.";
+        return;
+      }
+      body.appendChild(h("div", null, r.all + " providers loaded \u2022 " + r.sup + " support this type \u2022 " + r.tried + " asked \u2022 " + r.found + " found streams \u2022 " + r.resting + " resting after failures \u2022 list is " + r.age + "s old"));
+      var gr = { ok: "Found streams", fail: "Failed / timed out", empty: "Answered, nothing for this title" };
+      ["ok", "fail", "empty"].forEach(function (k) {
+        var rows = r.rows.filter(function (z) { return z.st === k; });
+        if (!rows.length) return;
+        body.appendChild(h("b", null, gr[k] + " (" + rows.length + ")"));
+        rows.slice(0, k === "empty" ? 40 : 80).forEach(function (z) {
+          body.appendChild(h("div", "note", z.name + (k === "ok" ? " \u2022 " + z.n + " streams" : "") + " \u2022 " + Math.round(z.ms) + " ms" + (z.err ? " \u2022 " + z.err : "")));
+        });
+      });
+    }).catch(function (e) { body.textContent = "Couldn't load the report: " + ((e && e.message) || "error"); });
+  }
   function dlPickAsk(it) {
     var ov = h("div", "ptysh"), box = h("div", "ptybox");
     ov.setAttribute("role", "dialog"); ov.setAttribute("aria-label", "Choose audio language");
@@ -12295,7 +12325,10 @@ $("smclose").onclick = function () {
         }
         if (ACC && ACC.role === "admin" && CUR.src) {
           var sn = { render: "fresh from Render", fast: "fresh from Render code", worker: "fresh from the Worker (Render NOT used)", memory: "saved list, " + (CUR.age || 0) + "s old (Render not called)", edge: "saved list, " + (CUR.age || 0) + "s old (Render not called)" };
-          host.appendChild(h("div", "note fnote", "Admin: " + (sn[CUR.src] || CUR.src) + ". Tap Refresh to ask Render again."));
+          var an = h("div", "note fnote", "Admin: " + (sn[CUR.src] || CUR.src) + ". Tap Refresh to ask Render again. ");
+          var rb = h("button", "splaybtn vlc", "Provider report"); rb.type = "button";
+          rb.onclick = function () { provReport(CUR); };
+          an.appendChild(rb); host.appendChild(an);
         }
         var LAB = { g: "Recommended", y: ["Works on most phones", "Works on most phones"], r: "Big file, may not play here" };
         servers.forEach(function (sv) { if (sv.main.sd.dead) sv.dead = true; });
@@ -15497,6 +15530,15 @@ async function adminRoute(request, url, env) {
       const data = { name, url: serverUrl, apiKey };
       await env.BOT_USERS.put("cfg:media_server", JSON.stringify(data));
       return json({ mediaServer: data });
+    }
+    if (path === "/api/admin/provreport") {
+      const q = "id=" + String(body.id || "").replace(/\D/g, "").slice(0, 9) + "&type=" + (body.type === "tv" ? "tv" : "movie") + "&s=" + (Number(body.s) || 1) + "&e=" + (Number(body.e) || 1);
+      if (!env.STREAM_BACKEND) return json({ have: false, nobackend: true });
+      try {
+        const r = await fetch(env.STREAM_BACKEND.replace(/\/+$/, "") + "/api/provider-report?" + q, { headers: { "x-stream-key": env.STREAM_KEY || "" }, signal: AbortSignal.timeout(15000) });
+        if (r.status === 401) return json({ have: false, denied: true });
+        return json(await r.json());
+      } catch (err) { return json({ have: false, error: "Couldn't reach Render: " + ((err && err.message) || "no answer") }); }
     }
     if (path === "/api/admin/test-provider") {
       const o = {
