@@ -1183,7 +1183,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-11-28.82";
+const APP_VERSION = "2026-11-28.83";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 self.addEventListener("install",function(e){self.skipWaiting();});
@@ -4908,7 +4908,7 @@ html.splashlock,html.splashlock body{overflow:hidden!important;height:100%;overs
 .gdo:active{background:rgba(255,255,255,.08)}
 .gdo.on{background:rgba(229,9,20,.14);box-shadow:inset 0 0 0 1px rgba(229,9,20,.5);color:#fff}
 .gdo.on::after{content:"";width:6px;height:11px;border:solid #ff5a64;border-width:0 2px 2px 0;transform:rotate(45deg) translate(-2px,-2px)}
-.gtr{display:flex;align-items:center;gap:8px;padding:10px 4px;border-bottom:1px solid rgba(255,255,255,.06)}
+.gtr{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:10px 4px;border-bottom:1px solid rgba(255,255,255,.06)}
 .gtr:last-child{border-bottom:0}
 .gtx{flex:1;min-width:0}
 .gtx b{display:block;font-size:13px;font-weight:700;color:#fff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -5423,8 +5423,10 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     if (last < s0.length) parent.appendChild(document.createTextNode(s0.slice(last)));
     return parent;
   }
+  function fsHost() { return document.fullscreenElement || document.webkitFullscreenElement || document.body; }
   function toast(msg) {
     var t = $("toast");
+    try { var fh = fsHost(); if (t.parentNode !== fh) fh.appendChild(t); } catch (e) {}      // in full screen only the full-screen element is drawn
     t.textContent = msg;
     t.className = "toast on";
     clearTimeout(toastTimer);
@@ -5701,7 +5703,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     ov.onclick = function (ev) { if (ev.target === ov) { ov.parentNode && ov.parentNode.removeChild(ov); } };
     ov.appendChild(box);
     PTYSH = { ov: ov, box: box };
-    document.body.appendChild(ov);
+    fsHost().appendChild(ov);
     var hd = h("div", "ptyhd"), x = h("button", "ptyx", "×"); x.type = "button"; x.onclick = partySheetClose;
     hd.appendChild(h("b", null, "Send an update")); hd.appendChild(x); box.appendChild(hd);
     box.appendChild(h("div", "ptynote", "Shows in the bell as What's new, and goes out as a notification. Keep it short."));
@@ -6369,7 +6371,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     ov.onclick = function (ev) { if (ev.target === ov) partySheetClose(); };
     ov.appendChild(box);
     PTYSH = { ov: ov, box: box };
-    document.body.appendChild(ov);
+    fsHost().appendChild(ov);
     partySheetPaint();
   }
   function partySheetPaint() {
@@ -8520,7 +8522,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
       v.style.display = "none";
       panel.textContent = "";
       panel.appendChild(h("h3", null, "Can't stream this one here"));
-      panel.appendChild(h("p", null, reason + " You can open it in Odyssey or copy the magnet link."));
+      panel.appendChild(h("p", null, reason + " You can open it in Odyssey or a torrent app, or copy the magnet link."));
       var bt = h("div", "tbtns");
       var b1 = h("button", "tb1", "Open in Odyssey"); b1.type = "button";
       b1.onclick = function () {
@@ -8531,7 +8533,12 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
       b2.onclick = function () {
         try { navigator.clipboard.writeText(magnet).then(function () { toast("Magnet link copied"); }, function () { toast("Couldn't copy the link"); }); } catch (e) { toast("Couldn't copy the link"); }
       };
-      bt.appendChild(b1); bt.appendChild(b2); panel.appendChild(bt);
+      var b3 = h("button", "tb2", "Open in torrent app"); b3.type = "button";
+      b3.onclick = function () {
+        location.href = magnet;
+        setTimeout(function () { if (!document.hidden) toast("No torrent app found on this device"); }, 1500);
+      };
+      bt.appendChild(b1); bt.appendChild(b3); bt.appendChild(b2); panel.appendChild(bt);
     }
     function paint() {
       if (gone || failed) return;
@@ -9145,7 +9152,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
       var gen = ++srcGen;                       // any older pending start / relay retry is cancelled by this
       triedU[src0] = 1; dead = false;
       if (/^http:/i.test(src0) && location.protocol === "https:") { why = "This link is plain HTTP and browsers block it on a secure page."; src0 = src0.replace(/^http:/i, "https:"); }
-      var isHls = /\.m3u8(\?|$)/i.test(src0), netFail = false, noShk = false, relayFell = false, noTs = false, forceTs = false, triedTs = false;
+      var isHls = /\.m3u8(\?|$)/i.test(src0), forceNat = false, netFail = false, noShk = false, relayFell = false, noTs = false, forceTs = false, triedTs = false;
       QINFO.n = 0; QINFO.h = 0; QINFO.k = "";
       // HLS needs the stream proxy only when the plugin demands custom headers (Referer / User-Agent) or a direct load was blocked (CORS / 403)
       var hdrNeed = !!(curSt && curSt.headers && Object.keys(curSt.headers).length);
@@ -9163,6 +9170,8 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
           if (gen !== srcGen) return;
           var tpf = resumeT(); if (tpf > 1 && !isLive) seekAfter = tpf;
           // the toggle is read live: a relay retry only happens while it is ON, and never when it is OFF
+          // blocked by CORS in the script players? the phone's own HLS player (Android Chrome, Safari) has no CORS check: try it once first
+          if (isHls && netFail && !forceNat && !isIOS() && !(window.__noNat) && v.canPlayType("application/vnd.apple.mpegurl")) { forceNat = true; netFail = false; go(src); return; }
           if (RELAY_ON() && !relayed && !retried) { retried = true; toast("Retrying through the privacy relay"); startSource(src0, true); return; }
           // privacy relay OFF: a blocked HLS playlist (CORS / 403 / network) gets one retry through the stream proxy, with its own message
           if (!RELAY_ON() && !relayed && !retried && ((isHls && netFail) || hdrNeed)) { retried = true; startSource(src0, true); return; }    // quiet: no "proxy" message, same position
@@ -9325,7 +9334,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
           return;
         }
         var isMpd0 = /\.mpd(\?|$)/i.test(src0);
-        if ((isHls || isMpd0) && !noShk && shakaOn() && src.indexOf("/offline/") < 0 && !(isHls && isIOS() && v.canPlayType("application/vnd.apple.mpegurl"))) {
+        if ((isHls || isMpd0) && !noShk && !(isHls && forceNat) && shakaOn() && src.indexOf("/offline/") < 0 && !(isHls && isIOS() && v.canPlayType("application/vnd.apple.mpegurl"))) {
           loadShaka(function () {
             if (closed || gen !== srcGen) return;
             var sk = window.shaka;
@@ -9343,7 +9352,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
             dash.on("error", function () { why = "The DASH stream failed to load (link expired or blocked)."; onFatal(); });
             dash.initialize(v, src, true);
           });
-        } else if (isHls && window.Hls && window.Hls.isSupported() && !(isIOS() && v.canPlayType("application/vnd.apple.mpegurl"))) {
+        } else if (isHls && !forceNat && window.Hls && window.Hls.isSupported() && !(isIOS() && v.canPlayType("application/vnd.apple.mpegurl"))) {
           hls = new window.Hls({ maxBufferLength: bufGoal(), enableWorker: true, lowLatencyMode: false });
           hls.on(window.Hls.Events.MANIFEST_PARSED, function () { capHls(hls); });
           hls.on(window.Hls.Events.ERROR, function (ev, d) {
@@ -12091,7 +12100,11 @@ $("smclose").onclick = function () {
             ob.type = cb.type = "button";
             ob.onclick = function (ev) { ev.stopPropagation(); openMagnet(e.st); };
             cb.onclick = function (ev) { ev.stopPropagation(); copyMagnet(e.st); };
-            r.appendChild(tx); r.appendChild(ob); r.appendChild(cb); ls.appendChild(r);
+            var yb = h("button", "splaybtn vlc", "Odyssey"), ap = h("button", "splaybtn vlc", "App");
+            yb.type = ap.type = "button";
+            yb.onclick = function (ev) { ev.stopPropagation(); location.href = odysseyLink(e.st.url, e.st.title || "", null); setTimeout(function () { if (!document.hidden) toast("Odyssey isn't installed on this device"); }, 1500); };
+            ap.onclick = function (ev) { ev.stopPropagation(); location.href = e.st.url; setTimeout(function () { if (!document.hidden) toast("No torrent app found. Use Odyssey or Copy."); }, 1500); };
+            r.appendChild(tx); r.appendChild(ob); r.appendChild(yb); r.appendChild(ap); r.appendChild(cb); ls.appendChild(r);
           });
           if (!n) hd.disabled = true;
           hd.onclick = function () { var was = torBox.classList.contains("open"); Array.prototype.forEach.call(bar.querySelectorAll(".gdrop.open"), function (x) { x.classList.remove("open"); }); if (!was) torBox.classList.add("open"); };
@@ -12316,9 +12329,19 @@ $("smclose").onclick = function () {
           var acts = h("div", "srvact"), dlRow0 = null;
           var pb = h("button", "splaybtn", sd.tor ? "Play" : sv.tier === "r" ? "Try" : "Play");
           pb.onclick = function () { if (sd.tor) openMagnet(st); else playStream(st, note); };
-          var vb = h("button", sv.tier === "r" ? "splaybtn vlcon" : "splaybtn vlc", sd.tor ? "Copy" : "VLC");
-          vb.onclick = function () { if (sd.tor) copyMagnet(st); else openVlc(st); };
-          acts.appendChild(pb); acts.appendChild(vb);
+          var vb = h("button", sv.tier === "r" ? "splaybtn vlcon" : "splaybtn vlc", "VLC");
+          vb.onclick = function () { openVlc(st); };
+          acts.appendChild(pb); if (!sd.tor) acts.appendChild(vb);
+          if (sd.tor) {
+            var ab0 = h("button", "splaybtn vlc", "Open app");
+            ab0.onclick = function () { location.href = st.url; setTimeout(function () { if (!document.hidden) toast("No torrent app found. Use Odyssey or Copy."); }, 1500); };
+            acts.appendChild(ab0);
+            var ob0 = h("button", "splaybtn vlc", "Odyssey");
+            ob0.onclick = function () { location.href = odysseyLink(st.url, st.title || "", null); setTimeout(function () { if (!document.hidden) toast("Odyssey isn't installed on this device"); }, 1500); };
+            var cb0 = h("button", "splaybtn vlc", "Copy");
+            cb0.onclick = function () { copyMagnet(st); };
+            acts.appendChild(ob0); acts.appendChild(cb0);
+          }
           if (dlOn()) {
             var del0 = dlEligible(st), dbt = h("button", "splaybtn dlb" + (del0.ok ? "" : " off"), del0.ok ? "Download" : "No download");
             dbt.onclick = function () { if (!del0.ok) { toast(del0.reason); return; } dlAdd(st, sd, CUR); };
