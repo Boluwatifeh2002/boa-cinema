@@ -1183,7 +1183,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-11-28.83";
+const APP_VERSION = "2026-11-28.85";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 self.addEventListener("install",function(e){self.skipWaiting();});
@@ -1235,11 +1235,14 @@ function offResp(r,u){
   return odb().then(function(d){return oget(d,"items",id).then(function(it){
     if(!it||it.status!=="done")return new Response("not found",{status:404});
     if(it.kind==="hls"){
-      if(sub==="index.m3u8")return new Response(it.pl||"",{headers:{"content-type":"application/vnd.apple.mpegurl","cache-control":"no-store"}});
-      var isk=/^key\d+$/.test(sub),key=sub==="init"?id+":init":isk?id+":"+sub:id+":"+sub.replace(/^s/,"");
+      if(sub==="index.m3u8"||sub==="video.m3u8"||sub==="audio.m3u8"){
+        var ptxt=sub==="audio.m3u8"?it.apl:sub==="video.m3u8"?it.pl:(it.mpl||it.pl);
+        return new Response(ptxt||"",{headers:{"content-type":"application/vnd.apple.mpegurl","cache-control":"no-store"}});
+      }
+      var isk=/^key\d+$/.test(sub),isa=/^a\d+$/.test(sub),key=sub==="init"?id+":init":sub==="ainit"?id+":ainit":isk?id+":"+sub:isa?id+":"+sub:id+":"+sub.replace(/^s/,"");
       return oget(d,"chunks",key).then(function(b){
         if(!b)return new Response("missing",{status:404});
-        return new Response(b,{headers:{"content-type":isk?"application/octet-stream":sub==="init"?(it.imime||"video/mp4"):(it.smime||"video/mp2t"),"cache-control":"no-store"}});
+        return new Response(b,{headers:{"content-type":isk?"application/octet-stream":sub==="init"?(it.imime||"video/mp4"):sub==="ainit"?(it.aimime||"audio/mp4"):isa?(it.asmime||"audio/mp2t"):(it.smime||"video/mp2t"),"cache-control":"no-store"}});
       });
     }
     return fileResp(r,d,it);
@@ -4586,6 +4589,10 @@ body.amoled{--bg:#000;--card:#09090a;--card2:#111113;--line:#18181a}
 #player .pbot>*{position:relative}
 #player .pbot::before{content:"";position:absolute;left:10px;right:10px;bottom:calc(var(--sab) + 6px);top:18px;border-radius:18px;background:rgba(30,30,34,.45);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);border:1px solid rgba(255,255,255,.08);z-index:0}
 #player.hide .ptop,#player.hide .pbot{opacity:0;pointer-events:none}
+#player.tbmin .ptop .pright>*:not(.ptgl){display:none!important}
+#player.tbmin .ptop>*:not(.pright){display:none!important}
+#player.tbmin .ptop{background:none;justify-content:flex-end}
+#player .ptgl{opacity:.8;min-width:0;padding:6px 12px}
 #player.hide{cursor:none}
 #player .pbtn{background:none;border:0;padding:8px;width:44px;height:44px;display:flex;align-items:center;justify-content:center;position:relative;color:#fff;border-radius:50%;flex:none}
 #player .pbtn:active{background:rgba(255,255,255,.14)}
@@ -5059,6 +5066,7 @@ body:has(#dlpg.open) #nav{display:none}
 #dlpg .dlrow .in{flex:1;min-width:0}
 #dlpg .dlrow b{display:block;font-size:14px;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #dlpg .dlrow .mt{font-size:12px;color:#a1a1aa;margin:3px 0}
+.dlpick{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
 #dlpg .dlbt{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
 #dlpg .dlbt button,#dlpg .dlgo{border:1px solid rgba(255,255,255,.16);background:rgba(255,255,255,.08);color:#fff;font:inherit;font-size:12px;font-weight:700;padding:8px 13px;border-radius:999px}
 #dlpg .dlbt button.pri,#dlpg .dlgo.pri{background:var(--accent);color:var(--on-accent);border-color:transparent}
@@ -6852,7 +6860,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     var its = Object.keys(DL.items).map(function (k) { return DL.items[k]; }).filter(function (it) { return it.status === "done" && !it.bad; }), i = 0;
     function next() {
       if (i >= its.length) { dlPaint(); return; }
-      var it = its[i++], want = it.kind === "hls" ? (it.nseg || 0) + (it.hasInit ? 1 : 0) : Math.ceil((it.total || 0) / (it.ch || DLCH));
+      var it = its[i++], want = it.kind === "hls" ? (it.nseg || 0) + (it.nsa || 0) + (it.hasInit ? 1 : 0) + (it.hasAInit ? 1 : 0) : Math.ceil((it.total || 0) / (it.ch || DLCH));
       dlTx("chunks", "readonly", function (st) { return st.getAllKeys(IDBKeyRange.bound(it.id + ":", it.id + ":\uffff")); }).then(function (keys) {
         if (want > 0 && keys.length < want) { it.bad = 1; it.badWhy = "part of it was removed by your browser to free space."; dlSave(it); }
       }).catch(function () {}).then(next);
@@ -7118,7 +7126,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
         if (L[i].indexOf("#EXT-X-STREAM-INF") !== 0) continue;
         var bw = /BANDWIDTH=(\d+)/.exec(L[i]), nx = "";
         for (j = i + 1; j < L.length; j++) if (L[j] && L[j].charAt(0) !== "#") { nx = L[j]; break; }
-        if (nx) vs.push({ bw: bw ? +bw[1] : 0, u: new URL(nx, m.u).href });
+        if (nx) vs.push({ bw: bw ? +bw[1] : 0, u: new URL(nx, m.u).href, line: L[i] });
       }
       if (!vs.length) throw dlHard("No video quality found in the playlist.");
       if (it.vi == null || it.vi < 0 || it.vi >= vs.length) {
@@ -7127,9 +7135,49 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
         if (best < 0) { best = 0; vs.forEach(function (v, k) { if (v.bw < vs[best].bw) best = k; }); }
         it.vi = best;
       }
+      // separate audio languages (EXT-X-MEDIA with its own playlist): the viewer picks one, it is saved next to the video
+      var vl = vs[it.vi].line, gm = /AUDIO="([^"]+)"/.exec(vl), opts = [];
+      if (gm) L.forEach(function (ln) {
+        if (ln.indexOf("#EXT-X-MEDIA:") !== 0 || !/TYPE=AUDIO/.test(ln)) return;
+        var g2 = /GROUP-ID="([^"]*)"/.exec(ln), u2 = /URI="([^"]+)"/.exec(ln), n2 = /NAME="([^"]*)"/.exec(ln), l2 = /LANGUAGE="([^"]*)"/.exec(ln);
+        if (g2 && g2[1] === gm[1] && u2) opts.push({ n: n2 ? n2[1] : (l2 ? l2[1] : "Audio"), l: l2 ? l2[1] : "", u: new URL(u2[1], m.u).href, d: /DEFAULT=YES/.test(ln) });
+      });
+      it.aopts = opts.map(function (o) { return { n: o.n, l: o.l, d: o.d }; });
+      if (opts.length > 1 && (it.ai == null || it.ai < 0 || it.ai >= opts.length)) { var pe = new Error("pick"); pe.pick = 1; throw pe; }
+      if (opts.length) { if (it.ai == null || it.ai < 0 || it.ai >= opts.length) { it.ai = 0; opts.forEach(function (o, q) { if (o.d && it.ai === 0) it.ai = q; }); } it.au = opts[it.ai].u; it.aname = opts[it.ai].n; it.alang = opts[it.ai].l; }
+      else it.au = "";
+      it.vline = vl;
       return get(vs[it.vi].u);
     }).then(function (m) {
-      var L = m.t.split(/\r?\n/), segs = [], out = [], keys = [], init = "", k, sn = 0;
+      var keys = [], vx = xf(m, "s", keys);
+      if (!it.au) return vx2(vx, keys, null);
+      return get(it.au).then(function (am) { return vx2(vx, keys, xf(am, "a", keys)); });
+    });
+    function vx2(vx, keys, ax) {
+      var segs = vx.segs, out = vx.out, init = vx.init;
+      if (!segs.length) throw dlHard("The playlist has no video parts.");
+      if (segs.length > 4000) throw dlHard("Too many parts to save.");
+      if (!it.pl) {
+        it.pl = out.join("\n") + "\n";
+        it.nseg = segs.length;
+        var ex = /\.(m4s|mp4|aac|ts|m4a|cmfv)(\?|$)/i.exec(segs[0]);
+        it.smime = ex && /m4s|mp4|cmfv/i.test(ex[1]) ? "video/mp4" : ex && /aac|m4a/i.test(ex[1]) ? "audio/aac" : "video/mp2t";
+        it.imime = "video/mp4";
+        if (ax) {
+          if (!ax.segs.length || ax.segs.length > 4000) throw dlHard("The audio track has no usable parts.");
+          it.apl = ax.out.join("\n") + "\n"; it.nsa = ax.segs.length;
+          var ex2 = /\.(m4s|mp4|aac|ts|m4a|cmfv)(\?|$)/i.exec(ax.segs[0]);
+          it.asmime = ex2 && /m4s|mp4|cmfv/i.test(ex2[1]) ? "audio/mp4" : ex2 && /aac|m4a/i.test(ex2[1]) ? "audio/aac" : "video/mp2t";
+          it.aimime = "audio/mp4";
+          var vl2 = String(it.vline || "#EXT-X-STREAM-INF:BANDWIDTH=2000000").replace(/,?AUDIO="[^"]*"/, "").replace(/,?SUBTITLES="[^"]*"/, "").replace(/,?CLOSED-CAPTIONS=[^,]*/, "");
+          it.mpl = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"" + String(it.aname || "Audio").replace(/"/g, "") + "\"," + (it.alang ? "LANGUAGE=\"" + it.alang + "\"," : "") + "DEFAULT=YES,AUTOSELECT=YES,URI=\"audio.m3u8\"\n" + vl2 + ",AUDIO=\"a\"\nvideo.m3u8\n";
+        }
+        dlSave(it);
+      } else if (it.nseg !== segs.length || (ax && it.nsa !== ax.segs.length)) throw dlHard("The playlist changed. Cancel and save it again.");
+      return { segs: segs, init: init, keys: keys, asegs: ax ? ax.segs : [], ainit: ax ? ax.init : "" };
+    }
+    function xf(m, pre, keys) {
+      var L = m.t.split(/\r?\n/), segs = [], out = [], init = "", k, sn = 0;
       if (m.t.indexOf("#EXT-X-ENDLIST") < 0) throw dlHard("That is a live stream, so it can't be saved.");
       for (k = 0; k < L.length; k++) {
         var ln = L[k];
@@ -7149,25 +7197,35 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
         if (ln.indexOf("#EXT-X-BYTERANGE") === 0) throw dlHard("Byte-range playlists can't be saved yet.");
         if (ln.indexOf("#EXT-X-MAP") === 0) {
           var mm = /URI="([^"]+)"/.exec(ln);
-          if (mm) { init = new URL(mm[1], m.u).href; out.push('#EXT-X-MAP:URI="init"'); }
+          if (mm) { init = new URL(mm[1], m.u).href; out.push('#EXT-X-MAP:URI="' + (pre === "a" ? "ainit" : "init") + '"'); }
           continue;
         }
         if (ln.charAt(0) === "#") { if (!/^#EXT-X-(I-FRAMES-ONLY|SESSION|MEDIA:|START)/.test(ln)) out.push(ln); continue; }
         segs.push(new URL(ln, m.u).href);
-        out.push("s" + sn); sn++;
+        out.push(pre + sn); sn++;
       }
-      if (!segs.length) throw dlHard("The playlist has no video parts.");
-      if (segs.length > 4000) throw dlHard("Too many parts to save.");
-      if (!it.pl) {
-        it.pl = out.join("\n") + "\n";
-        it.nseg = segs.length;
-        var ex = /\.(m4s|mp4|aac|ts|m4a|cmfv)(\?|$)/i.exec(segs[0]);
-        it.smime = ex && /m4s|mp4|cmfv/i.test(ex[1]) ? "video/mp4" : ex && /aac|m4a/i.test(ex[1]) ? "audio/aac" : "video/mp2t";
-        it.imime = "video/mp4";
-        dlSave(it);
-      } else if (it.nseg !== segs.length) throw dlHard("The playlist changed. Cancel and save it again.");
-      return { segs: segs, init: init, keys: keys };
+      return { segs: segs, init: init, out: out };
+    }
+  }
+  // the stream has several audio languages: ask which one to save (a sheet right here, the Downloads list shows the same buttons)
+  function dlPickAsk(it) {
+    var ov = h("div", "ptysh"), box = h("div", "ptybox");
+    ov.setAttribute("role", "dialog"); ov.setAttribute("aria-label", "Choose audio language");
+    function shut() { if (ov.parentNode) ov.parentNode.removeChild(ov); }
+    ov.onclick = function (ev) { if (ev.target === ov) shut(); };
+    var hd = h("div", "ptyhd"), x = h("button", "ptyx", "\u00d7");
+    x.type = "button"; x.setAttribute("aria-label", "Close"); x.onclick = shut;
+    hd.appendChild(h("b", null, "Which audio do you want to save?")); hd.appendChild(x); box.appendChild(hd);
+    box.appendChild(h("div", "ptyhint", String(it.title || "This video") + " has several audio languages. The one you pick is saved with the video."));
+    var last = lsGet("boa_dlai", "");
+    (it.aopts || []).forEach(function (o, q) {
+      var b = h("button", "ptyb", o.n + (o.d ? " \u2022 default" : "") + (last && (o.l === last || o.n === last) ? " \u2022 last used" : ""));
+      b.type = "button";
+      b.onclick = function () { shut(); it.ai = q; it.status = "queued"; it.err = ""; lsSet("boa_dlai", o.l || o.n); dlSave(it); dlPaint(); dlPump(); toast("Saving with " + o.n + " audio"); };
+      box.appendChild(b);
     });
+    ov.appendChild(box);
+    fsHost().appendChild(ov);
   }
   function dlRunHls(it) {
     var ctl = new AbortController(); DL.ctl = ctl;
@@ -7187,11 +7245,27 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
           return dlTx("chunks", "readwrite", function (s) { s.put(ab, it.id + ":key" + kx); });
         });
       }));
+      var ainitP = pl.ainit && !it.hasAInit ? fetchBuf(pl.ainit, 2).then(function (ab) {
+        return dlTx("chunks", "readwrite", function (s) { s.put(ab, it.id + ":ainit"); }).then(function () { it.hasAInit = 1; it.bytes += ab.byteLength; });
+      }) : Promise.resolve();
+      function stepA() {
+        var as = pl.asegs || [];
+        if ((it.na || 0) >= as.length) return Promise.resolve();
+        var from = it.na || 0, idxs = [], k;
+        for (k = from; k < Math.min(as.length, from + 3); k++) idxs.push(k);
+        return Promise.all(idxs.map(function (i) { return fetchBuf(as[i], 2); })).then(function (bufs) {
+          return dlTx("chunks", "readwrite", function (s) { bufs.forEach(function (b, j) { s.put(b, it.id + ":a" + (from + j)); }); }).then(function () {
+            bufs.forEach(function (b) { it.bytes += b.byteLength; });
+            it.na = from + bufs.length; it.cur = it.bytes; dlSave(it); dlTick();
+            return stepA();
+          });
+        });
+      }
       function step() {
-        if (it.n >= pl.segs.length) {
+        if (it.n >= pl.segs.length) return stepA().then(function () {
           it.total = it.bytes; it.cur = it.bytes; it.status = "done"; it.done = Date.now();
           return dlSave(it);
-        }
+        });
         var from = it.n, idxs = [], k;
         for (k = from; k < Math.min(pl.segs.length, from + 3); k++) idxs.push(k);
         return Promise.all(idxs.map(function (i) { return fetchBuf(pl.segs[i], 2); })).then(function (bufs) {
@@ -7202,7 +7276,10 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
           });
         });
       }
-      return keyP.then(function () { return initP; }).then(step);
+      return keyP.then(function () { return initP; }).then(function () { return ainitP; }).then(step);
+    }).catch(function (e) {
+      if (e && e.pick) { it.status = "pick"; dlSave(it); dlPickAsk(it); return; }
+      throw e;
     });
   }
   // ---- controls ----
@@ -7260,7 +7337,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     row(T.sw, T.sw ? "Offline player (service worker): active." : "Offline player (service worker) is NOT active. Reload the app once while online.");
     if (!T.sw) { T.done = 1; dlPaintTest(); return; }
     dlTx("chunks", "readonly", function (s) { return s.getAllKeys(IDBKeyRange.bound(it.id + ":", it.id + ":￿")); }).then(function (keys) {
-      var want = it.kind === "hls" ? (it.nseg || 0) + (it.hasInit ? 1 : 0) : Math.ceil((it.total || 0) / DLCH);
+      var want = it.kind === "hls" ? (it.nseg || 0) + (it.nsa || 0) + (it.hasInit ? 1 : 0) + (it.hasAInit ? 1 : 0) : Math.ceil((it.total || 0) / DLCH);
       var okk = keys.length === want && want > 0;
       row(okk, "Stored parts: " + keys.length + " of " + want + (okk ? " (complete)." : " (INCOMPLETE)."));
       var base = "/offline/" + it.id;
@@ -7370,11 +7447,12 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     dlPaint();
   }
   function dlStatusLine(it) {
-    var pct = it.kind === "hls" && it.nseg ? Math.round(100 * it.n / it.nseg) : it.total ? Math.round(100 * (it.cur || it.bytes) / it.total) : 0;
+    var pct = it.kind === "hls" && it.nseg ? Math.round(100 * (it.n + (it.na || 0)) / (it.nseg + (it.nsa || 0))) : it.total ? Math.round(100 * (it.cur || it.bytes) / it.total) : 0;
     if (it.status === "done" && it.bad) return "Can't play: " + (it.badWhy || "this phone can't open it") + " Remove it and save again.";
     if (it.status === "done") return "Saved • " + fmtB(it.total || it.bytes) + (it.sub ? " • subtitles" : "") + (it.kind === "hls" ? " • HLS" : "");
     if (it.status === "active") return "Downloading " + (pct ? pct + "% • " : "") + fmtB(it.cur || it.bytes) + (it.total && it.kind !== "hls" ? " of " + fmtB(it.total) : "");
     if (it.status === "queued") return "Queued";
+    if (it.status === "pick") return "Choose the audio language to save";
     if (it.status === "paused") return "Paused • " + fmtB(it.bytes) + (it.err ? " • " + it.err : "");
     return "Failed" + (it.err ? ": " + it.err : "");
   }
@@ -7386,10 +7464,19 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     inn.appendChild(h("div", "mt", dlStatusLine(it)));
     if (it.prov) inn.appendChild(h("div", "mt", "From " + String(it.prov).slice(0, 40) + (it.q ? " \u2022 " + it.q + "p" : "")));       // which provider this copy came from
     if (it.status === "active" || it.status === "paused") {
-      var pct = it.kind === "hls" && it.nseg ? 100 * it.n / it.nseg : it.total ? 100 * (it.cur || it.bytes) / it.total : 0;
+      var pct = it.kind === "hls" && it.nseg ? 100 * (it.n + (it.na || 0)) / (it.nseg + (it.nsa || 0)) : it.total ? 100 * (it.cur || it.bytes) / it.total : 0;
       var bar = h("div", "dlbar"), fi = h("i"); fi.style.width = Math.min(100, pct) + "%"; bar.appendChild(fi); inn.appendChild(bar);
     }
     var bt = h("div", "dlbt");
+    if (it.status === "pick" && it.aopts) {
+      var pk = h("div", "dlpick");
+      it.aopts.forEach(function (o, q) {
+        pk.appendChild(dlBtn(o.n + (o.d ? " (default)" : ""), "pri", function () {
+          it.ai = q; it.status = "queued"; it.err = ""; lsSet("boa_dlai", o.l || o.n); dlSave(it); dlPaint(); dlPump();
+        }));
+      });
+      inn.appendChild(pk);
+    }
     if (it.status === "done" && !it.bad) {
       bt.appendChild(dlBtn("Play", "pri", function () { dlPlay(it); }));
       if (dlAdmin()) bt.appendChild(dlBtn("Test", "", function () { dlTest(it); if (DL.sec.test && DL.sec.test.scrollIntoView) DL.sec.test.scrollIntoView({ behavior: "smooth", block: "center" }); }));
@@ -8835,6 +8922,12 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     }
     tr.appendChild(bAmb); tr.appendChild(bFs); tr.appendChild(bX);
     try { partyAttach(tr, v, ctx, function () { return adActive; }, root); } catch (e) {}
+    var bTg = h("button", "ptxt ptgl", "");
+    function tgPaint() { var mn = root.classList.contains("tbmin"); bTg.textContent = mn ? "Menu \u25BE" : "\u25B4"; bTg.setAttribute("aria-label", mn ? "Show the top menu" : "Hide the top menu for a clean screen"); }
+    if (lsGet("boa_tbmin", "0") === "1") root.classList.add("tbmin");
+    bTg.onclick = function (ev) { try { ev.stopPropagation(); } catch (e) {} var on = root.classList.toggle("tbmin"); lsSet("boa_tbmin", on ? "1" : "0"); tgPaint(); };
+    tgPaint();
+    tr.insertBefore(bTg, tr.firstChild);
     top.appendChild(tr);
     root.appendChild(top);
 
