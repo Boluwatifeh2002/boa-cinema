@@ -1183,7 +1183,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-11-29.87";
+const APP_VERSION = "2026-11-29.88";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 self.addEventListener("install",function(e){self.skipWaiting();});
@@ -9126,7 +9126,8 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     // "Trying another server…" pill: shown while failover steps through servers, cleared the moment data / playback arrives
     var tryEl = h("div", "ptry"); tryEl.setAttribute("role", "status"); tryEl.setAttribute("aria-live", "polite");
     root.appendChild(tryEl);
-    function showTry(n) { tryEl.textContent = "Trying another server\u2026" + (n ? " (SERVER " + n + ")" : ""); tryEl.className = "ptry on"; }
+    var lastWhy = "";
+    function showTry(n) { tryEl.textContent = "Trying another server\u2026" + (n ? " (SERVER " + n + ")" : "") + (lastWhy && ACC && ACC.role === "admin" ? " \u2022 " + lastWhy : ""); tryEl.className = "ptry on"; }
     function clearTry() { if (tryEl.className !== "ptry") { tryEl.className = "ptry"; tryEl.textContent = ""; } }
     function fail() {
       dead = true; clearTry(); root.classList.remove("hide"); spin.className = "pspin"; clearTimeout(stallT);
@@ -9291,6 +9292,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
         var onFatal = function () {
           clearTimeout(stallT);
           if (gen !== srcGen) return;
+          lastWhy = String(why || "unknown").slice(0, 90) + " [" + (relayed ? "via proxy" : "direct") + (forceNat ? ", phone player" : isHls ? ", script player" : "") + (isHls && netFail ? ", blocked/CORS" : "") + "]";
           var tpf = resumeT(); if (tpf > 1 && !isLive) seekAfter = tpf;
           // the toggle is read live: a relay retry only happens while it is ON, and never when it is OFF
           // blocked by CORS in the script players? the phone's own HLS player (Android Chrome, Safari) has no CORS check: try it once first
