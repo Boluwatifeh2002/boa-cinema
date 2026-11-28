@@ -1183,7 +1183,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-11-28.81";
+const APP_VERSION = "2026-11-28.82";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 self.addEventListener("install",function(e){self.skipWaiting();});
@@ -1996,7 +1996,7 @@ async function authHandle(request, url, env) {
         m = m && typeof m === "object" ? m : {};
         const mt = m.mt === "tv" ? "tv" : "movie", id = String(m.id || "").replace(/\D/g, "").slice(0, 9);
         if (!id) return null;
-        return { mt: mt, id: id, title: String(m.title || "").replace(/[\u0000-\u001f<>]/g, " ").trim().slice(0, 120) || "Watch party", s: Math.max(1, Math.min(99, Number(m.s) || 1)), e: Math.max(1, Math.min(999, Number(m.e) || 1)) };
+        return { mt: mt, id: id, title: String(m.title || "").replace(/[\u0000-\u001f<>]/g, " ").trim().slice(0, 120) || "Watch party", s: Math.max(1, Math.min(99, Number(m.s) || 1)), e: Math.max(1, Math.min(999, Number(m.e) || 1)), sv: /^[a-z0-9]{1,12}$/.test(String(m.sv || "")) ? String(m.sv) : "" };
       };
       const roster = async (code) => {
         const rows = (await env.DB.prepare("SELECT uid, name, joined, seen FROM party_members WHERE code = ? ORDER BY joined ASC").bind(code).all()).results || [];
@@ -4269,6 +4269,16 @@ textarea.ainp{min-height:72px;resize:vertical}
 #profiles{position:fixed;inset:0;z-index:70;background:#0b0b0c;display:none;flex-direction:column;align-items:center;justify-content:center;padding:24px;overflow:auto;text-align:center}
 #profiles.open{display:flex}
 #profiles h1{font-size:26px;margin:0 0 26px;font-weight:800}
+#profiles{justify-content:safe center;-webkit-overflow-scrolling:touch;touch-action:pan-y;overscroll-behavior:contain}
+@media (orientation:landscape) and (max-height:560px){
+  #profiles{justify-content:flex-start;padding:calc(env(safe-area-inset-top,0px) + 10px) calc(env(safe-area-inset-right,0px) + 16px) calc(env(safe-area-inset-bottom,0px) + 14px) calc(env(safe-area-inset-left,0px) + 16px)}
+  #profiles h1{font-size:20px;margin:4px 0 12px}
+  #profiles .who{width:84px;font-size:12px;gap:4px}
+  #profiles .pav{width:64px;height:64px;border-radius:14px;font-size:28px}
+  #profiles .pfgrid{gap:10px 12px;max-width:none}
+  #profiles .pfbtn{margin-top:12px;padding:10px 22px}
+  #profiles .pfbtn.ghost{margin-top:8px}
+}
 .pfgrid{display:flex;flex-wrap:wrap;gap:20px 16px;justify-content:center;max-width:380px}
 .who{background:none;border:0;color:#d4d4d8;display:flex;flex-direction:column;align-items:center;gap:8px;font-size:14px;font-weight:600;width:100px}
 .who.cur .pav{outline:3px solid #fff}
@@ -6152,6 +6162,13 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     }
   }
   function partyLiveT() { var P = PTY; if (!P || !P.live) return 0; return P.live.pos + (P.live.playing ? (Date.now() - P.live.at) / 1000 : 0); }
+  function pkey(u) {
+    var p = String(u || "").replace(/#.*$/, "").replace(/^https?:\/\/(www\.)?/i, ""), q = p.indexOf("?"), x = 5381, i;
+    if (q > -1 && /\.[a-z0-9]{2,5}$/i.test(p.slice(0, q))) p = p.slice(0, q);
+    p = p.replace(/\/+$/, "").toLowerCase();
+    for (i = 0; i < p.length; i++) x = ((x * 33) ^ p.charCodeAt(i)) >>> 0;
+    return x.toString(36);
+  }
   function partyKey(m) { return m ? m.mt + ":" + m.id + ":" + (m.mt === "tv" ? m.s + "x" + m.e : "") : ""; }
   function partyWord(n) { return n >= 2 ? n + " watching" : "Waiting for guests"; }
   function partyClean(c) { return String(c || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6); }
@@ -6211,7 +6228,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     if (!v || !isFinite(v.currentTime) || v.readyState < 1) return null;
     return { pos: Math.max(0, v.currentTime), playing: !v.paused && !v.ended };
   }
-  function partyMediaOf(c) { var x = c && c.ctx; return x && !x.live && x.id ? { mt: x.mt, id: x.id, title: x.title, s: x.s, e: x.e } : null; }
+  function partyMediaOf(c) { var x = c && c.ctx; return x && !x.live && x.id ? { mt: x.mt, id: x.id, title: x.title, s: x.s, e: x.e, sv: (window.__curKey && window.__curKey()) || "" } : null; }
   function partyStartState(j) {
     if (PTY) { var old = PTY.code; acctApi("/api/acct/party/leave", { code: old }, function () {}, true); }
     clearInterval(PTYT);
@@ -6291,10 +6308,14 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
       toast("The host moved to " + j.media.title);
       try { if (window.__closePlayer) window.__closePlayer(); } catch (e) {}
       P.pend = Date.now() + 90000;
-      openStreams(j.media.mt, j.media.id, j.media.title, j.media.s, j.media.e, {}, st.pos > 5 ? st.pos : 0, true);
+      openStreams(j.media.mt, j.media.id, j.media.title, j.media.s, j.media.e, { psv: j.media.sv || "" }, st.pos > 5 ? st.pos : 0, true);
       return;
     }
     var v = c.v;
+    if (j.media && j.media.sv && P.svSeen !== j.media.sv) {          // the host moved to another server: follow it once (if this phone has it and it plays here)
+      P.svSeen = j.media.sv;
+      try { if (window.__partySwitch && window.__partySwitch(j.media.sv)) return; } catch (e) {}
+    }
     if (!v || v.readyState < 1) return;
     var chg = !P.last || P.last.playing !== st.playing;
     if (chg) {
@@ -6329,7 +6350,8 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
       try { if (PTYCTL && window.__closePlayer) window.__closePlayer(); } catch (e2) {}
       PTY.pend = Date.now() + 90000;
       var m = j.media, st = j.state || {};
-      openStreams(m.mt, m.id, m.title, m.s, m.e, {}, st.pos > 5 ? st.pos : 0, true);
+      if (PTY) PTY.svSeen = m.sv || "";
+      openStreams(m.mt, m.id, m.title, m.s, m.e, { psv: m.sv || "" }, st.pos > 5 ? st.pos : 0, true);
     });
   }
   function partyShare() {
@@ -8710,6 +8732,26 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     if (root.parentNode !== document.body) document.body.appendChild(root);
     window.__vPlaying = function () { return !closed && !adActive && !v.paused && !v.ended; };
     window.__closePlayer = function () { try { closeP(); } catch (e) {} };
+    window.__curKey = function () { return closed ? "" : pkey(url); };
+    // the party host moved to another server: guests that have it switch (same second); one try per change, never a loop
+    window.__partySwitch = function (k) {
+      if (closed || !k || pkey(url) === k) return false;
+      var L = (ctx && ctx.servers) || [], i, j2;
+      for (i = 0; i < L.length; i++) {
+        var seq = [{ st: L[i].st, heavy: L[i].tier === "r", tor: L[i].tor }].concat(L[i].alts || []);
+        for (j2 = 0; j2 < seq.length; j2++) {
+          var za = seq[j2];
+          if (za.tor || failedU[za.st.url] || pkey(za.st.url) !== k || /\/embed\/|\.html?($|\?)/i.test(za.st.url)) continue;
+          var tp = resumeT(); if (tp > 1 && !isLive) seekAfter = tp;
+          curSt = za.st; url = za.st.url; relayed = false; retried = false; why = ""; curSrv = i; tried[i] = 1; bad[i] = 0; paintDots();
+          msg.className = "pmsg"; msg.textContent = "";
+          toast("Switching to the host's server");
+          startSource(url, false);
+          return true;
+        }
+      }
+      return false;
+    };
     // declared up here on purpose: a saved (offline) video starts the player at once, before the settings menu code further down has run
     var DSV = lsGet("boa_ds", "0") === "1", QSEL = lsGet("boa_qsel", "auto"), QINFO = { n: 0, h: 0, k: "" };
     if (["auto", "480", "720", "1080"].indexOf(QSEL) < 0) QSEL = "auto";
@@ -8718,12 +8760,18 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     var srcGen = 0, triedU = {}, autoN = 0, curSt = st, probed = {}, whyEl = null, failedU = {}, dead = false, hadFail = {}, upd = {}, chkAt = {}, rescueN = 0, relayTried = {}, hfd = {};
     var tried = {}, bad = {}, curSrv = -1, why = "", stallT = null, nextInfo = null, nextShown = false, nextDismissed = false, nextT = null, nextEl = null, wasPlaying = false;
     (function () { var L0 = (ctx && ctx.servers) || []; for (var i0 = 0; i0 < L0.length; i0++) if (L0[i0].urls.indexOf(url) > -1) { curSrv = i0; tried[i0] = 1; } })();
+    var skT = 0, skAt = 0, skTry = {}, skGone = {}, noHF = false, seekKeep = 0;
     var dash = null, menuEl = null, seekAfter = 0, BRI = 1, gestEnd = 0, rate = 1, fitI = 0, mqL = null;
     var dimEl = h("div", "pdim"), hud = h("div", "phud"), hudT = null;
     var amb = document.createElement("canvas");
     amb.className = "pamb"; amb.width = 32; amb.height = 18;
     root.appendChild(amb);
     var v = document.createElement("video");
+    var lastSet = -1, lastSetAt = 0;
+    try {                                                     // remember what position the app asked for: a server that ignores the skip makes the phone report 0
+      var cd = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "currentTime");
+      if (cd && cd.get && cd.set) Object.defineProperty(v, "currentTime", { configurable: true, get: function () { return cd.get.call(v); }, set: function (x) { lastSet = Number(x); lastSetAt = Date.now(); cd.set.call(v, x); } });
+    } catch (e) {}
     v.className = "pvid";
     v.setAttribute("playsinline", "");
     v.setAttribute("webkit-playsinline", "");
@@ -9015,7 +9063,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     function stepOrFail() {
       var L = (ctx && ctx.servers) || [];
       failedU[url] = 1;
-      if (!hfd[url]) { hfd[url] = 1; hostFail(url); }
+      if (!hfd[url] && !noHF) { hfd[url] = 1; hostFail(url); }
       var tp0 = resumeT(); if (tp0 > 1 && !isLive) seekAfter = tp0;     // every link / server switch resumes from the same second
       if (curSrv > -1) { bad[curSrv] = 1; hadFail[curSrv] = 1; upd[curSrv] = 0; paintDots(); }
       console.warn("[Boa] playback failed on", url, why);
@@ -9767,7 +9815,30 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     v.addEventListener("timeupdate", function () { paintTime(); watchTick(); midCheck(); nextCheck(); });
     v.addEventListener("progress", paintTime);
     v.addEventListener("durationchange", paintTime);
-    v.addEventListener("seeking", function () { if (v.currentTime < (v.duration || 1) * 0.9) finished = false; });
+    v.addEventListener("seeking", function () {
+      if (v.currentTime < (v.duration || 1) * 0.9) finished = false;
+      skT = v.currentTime; skAt = Date.now();
+      var want = Date.now() - lastSetAt < 1500 && lastSet >= 20 ? lastSet : skT, at = skAt;
+      // some servers ignore the skip and restart the movie from 0 while it keeps playing: notice it and move to a server that can skip
+      if (isLive || adActive || want < 20) return;
+      setTimeout(function () {
+        if (closed || adActive || skAt !== at || !(v.duration > 120) || v.currentTime > 4) return;
+        if (!skTry[url]) { skTry[url] = 1; try { v.currentTime = want; } catch (e) {} return; }
+        if (skGone[url]) return;
+        skGone[url] = 1;
+        var L = (ctx && ctx.servers) || [], left = false, q, z;
+        for (q = 0; q < L.length && !left; q++) {
+          if (L[q].tor || L[q].tier === "r" || triedU[L[q].st.url] || failedU[L[q].st.url]) { } else left = true;
+          var al = L[q].alts || [];
+          for (z = 0; z < al.length && !left; z++) if (!al[z].tor && !al[z].heavy && !triedU[al[z].st.url] && !failedU[al[z].st.url]) left = true;
+        }
+        if (!left) { toast("This server can't skip ahead. Try another server from Servers."); return; }
+        toast("This server can't skip ahead. Moving to another one\u2026");
+        seekKeep = want; seekAfter = want; noHF = true;
+        stepOrFail();
+        noHF = false;
+      }, 1600);
+    });
     v.addEventListener("ended", function () { finished = true; if (ctx) recordWatch(ctx, v.duration || 1, v.duration || 1, true); root.classList.remove("hide"); paintPlay(); nextEnded(); });
     v.addEventListener("loadedmetadata", function () {
       if (ctx && v.duration >= 120) {
@@ -9986,6 +10057,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
       v.style.objectFit = FITS[fitI][1]; bFit.textContent = FITS[fitI][0];
     };
     v.addEventListener("loadedmetadata", function () {
+      if (seekKeep > 0) { seekAfter = seekKeep; seekKeep = 0; }
       if (seekAfter > 0 && !(v.duration < 120 && seekAfter > v.duration - 30)) { try { v.currentTime = seekAfter; } catch (e) {} }   // a short error clip is never seeked to the movie position
       seekAfter = 0;
       v.playbackRate = rate;
@@ -12208,6 +12280,11 @@ $("smclose").onclick = function () {
         var firstPlay = null, firstPlay0 = null;
         function fireAuto() {
           qdone();
+          if (CUR && CUR.meta && CUR.meta.psv) {
+            var hp = null;
+            pool.forEach(function (e) { if (!hp && !e.sd.tor && e.sd.f !== "embed" && pkey(e.st.url) === CUR.meta.psv) hp = e; });
+            if (hp) { toast("Playing the same server as the host"); playStream(hp.st, h("div", "note", "")); return; }
+          }
           var PQ = lsGet("boa_ds", "0") === "1" && lsGet("boa_qsel", "auto") === "auto" ? 480 : (+lsGet("boa_pq", "720") || 720), best = null, bd = 1e9;
           if (CUR && CUR.mt === "movie") pool.forEach(function (e) {
             var s0 = e.sd;
