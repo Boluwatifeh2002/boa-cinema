@@ -1183,7 +1183,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-11-28.86";
+const APP_VERSION = "2026-11-29.87";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 self.addEventListener("install",function(e){self.skipWaiting();});
@@ -15533,7 +15533,11 @@ async function adminRoute(request, url, env) {
     }
     if (path === "/api/admin/provreport") {
       const q = "id=" + String(body.id || "").replace(/\D/g, "").slice(0, 9) + "&type=" + (body.type === "tv" ? "tv" : "movie") + "&s=" + (Number(body.s) || 1) + "&e=" + (Number(body.e) || 1);
-      if (!env.STREAM_BACKEND) return json({ have: false, nobackend: true });
+      if (!env.STREAM_BACKEND) {
+        // this copy of the code IS the stream server (the page is served from Render): answer from its own memory
+        if (globalThis.__providerReport) { try { return json(await globalThis.__providerReport(env, String(body.id || "").replace(/\D/g, "").slice(0, 9), body.type === "tv" ? "tv" : "movie", Number(body.s) || 1, Number(body.e) || 1)); } catch (err) { return json({ have: false, error: String((err && err.message) || err) }); } }
+        return json({ have: false, nobackend: true });
+      }
       try {
         const r = await fetch(env.STREAM_BACKEND.replace(/\/+$/, "") + "/api/provider-report?" + q, { headers: { "x-stream-key": env.STREAM_KEY || "" }, signal: AbortSignal.timeout(15000) });
         if (r.status === 401) return json({ have: false, denied: true });
