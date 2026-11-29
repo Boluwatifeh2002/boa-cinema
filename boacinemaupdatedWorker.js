@@ -1183,7 +1183,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-11-29.88";
+const APP_VERSION = "2026-11-29.90";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 self.addEventListener("install",function(e){self.skipWaiting();});
@@ -1248,6 +1248,43 @@ function offResp(r,u){
     return fileResp(r,d,it);
   });}).catch(function(){return new Response("offline store unavailable",{status:500});});
 }
+function bdb(){return new Promise(function(res,rej){var q=indexedDB.open("boa_dl");q.onsuccess=function(){res(q.result);};q.onerror=function(){rej(q.error);};});}
+function breq(r){return new Promise(function(res,rej){r.onsuccess=function(){res(r.result);};r.onerror=function(){rej(r.error);};});}
+function bput(d,st,val,key){return new Promise(function(res,rej){var t=d.transaction(st,"readwrite"),o=t.objectStore(st);if(key===undefined)o.put(val);else o.put(val,key);t.oncomplete=function(){res();};t.onerror=function(){rej(t.error);};});}
+function bclr(d,id){return new Promise(function(res){try{var t=d.transaction("chunks","readwrite");t.objectStore("chunks").delete(IDBKeyRange.bound(id+":",id+":￿"));t.oncomplete=function(){res();};t.onerror=function(){res();};}catch(x){res();}});}
+async function bsave(reg){
+  var id=reg.id.slice(4),d=await bdb(),it=await breq(d.transaction("items").objectStore("items").get(id));
+  if(!it||it.status==="done")return it;
+  try{
+    var recs=await reg.matchAll(),rs=await recs[0].responseReady;
+    if(!rs||!rs.ok)throw new Error("http");
+    var CH=it.ch||2097152,rd=rs.body.getReader(),buf=new Uint8Array(CH),fill=0,n=0,tot=0;
+    while(true){
+      var x=await rd.read();if(x.done)break;
+      var v=x.value,p=0;
+      while(p<v.length){var take=Math.min(CH-fill,v.length-p);buf.set(v.subarray(p,p+take),fill);fill+=take;p+=take;if(fill===CH){await bput(d,"chunks",buf.buffer,id+":"+n);n++;tot+=CH;buf=new Uint8Array(CH);fill=0;}}
+    }
+    if(fill>0){await bput(d,"chunks",buf.slice(0,fill).buffer,id+":"+n);n++;tot+=fill;}
+    if(it.total&&tot!==it.total)throw new Error("size");
+    it.status="done";it.done=Date.now();it.bytes=tot;it.cur=tot;it.n=n;it.total=tot;it.err="";it.bg=1;
+    await bput(d,"items",it);
+    return it;
+  }catch(x){
+    await bclr(d,id);
+    it.status="paused";it.bg=0;it.err="Background save failed. Tap Resume.";it.bytes=0;it.cur=0;it.n=0;
+    await bput(d,"items",it);
+    return null;
+  }
+}
+self.addEventListener("backgroundfetchsuccess",function(e){
+  e.waitUntil(bsave(e.registration).then(function(it){return e.updateUI({title:it&&it.status==="done"?((it.title||"Video")+" saved. Ready offline."):"Could not save this download"});}).catch(function(){}));
+});
+self.addEventListener("backgroundfetchfail",function(e){
+  e.waitUntil((async function(){try{var id=e.registration.id.slice(4),d=await bdb(),it=await breq(d.transaction("items").objectStore("items").get(id));if(it&&it.status!=="done"){it.status="paused";it.bg=0;it.err="Background save failed. Tap Resume.";it.bytes=0;it.n=0;await bput(d,"items",it);}await e.updateUI({title:"Download failed. Open Boa Cinema to retry."});}catch(x){}})());
+});
+self.addEventListener("backgroundfetchclick",function(e){
+  e.waitUntil(self.clients.matchAll({type:"window",includeUncontrolled:true}).then(function(cs){if(cs.length&&cs[0].focus)return cs[0].focus();return self.clients.openWindow("/app");}));
+});
 self.addEventListener("fetch",function(e){
   var r=e.request;
   if(r.method!=="GET")return;
@@ -4875,6 +4912,48 @@ body.amoled{--bg:#000;--card:#09090a;--card2:#111113;--line:#18181a}
   #tsform{top:76px;left:var(--gx);right:calc(var(--gx) + 52px);width:auto}
   #npop{top:122px}
 }
+
+/* ---- v.89: premium polish + Netflix-style downloads ---- */
+html{-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;text-rendering:optimizeLegibility}
+button,.card,.pill,.chip{-webkit-tap-highlight-color:transparent}
+button:not(:disabled):active{transform:scale(.97)}
+button:focus-visible,a:focus-visible,input:focus-visible{outline:2px solid rgba(255,255,255,.7);outline-offset:2px}
+.poster{border-radius:14px;border:1px solid rgba(255,255,255,.06)}
+#nav{background:rgba(18,18,20,.72);backdrop-filter:blur(26px) saturate(160%);-webkit-backdrop-filter:blur(26px) saturate(160%);border:1px solid rgba(255,255,255,.1);box-shadow:0 12px 36px rgba(0,0,0,.55),inset 0 1px 0 rgba(255,255,255,.06)}
+.pill.sel{box-shadow:0 4px 14px rgba(255,255,255,.14)}
+.acd{border-radius:20px;border:1px solid rgba(255,255,255,.08);background:linear-gradient(180deg,rgba(255,255,255,.06),rgba(255,255,255,.025))}
+.acb{border-radius:999px;font-weight:800;letter-spacing:.01em}
+.acb.pri{box-shadow:0 6px 20px rgba(var(--accent-rgb),.35)}
+::selection{background:rgba(var(--accent-rgb),.45)}
+*{scrollbar-width:none}*::-webkit-scrollbar{display:none}
+@media (prefers-reduced-motion:reduce){*{animation-duration:.01ms!important;transition-duration:.01ms!important}}
+#v-lib .libdl,#v-lib .dlc.libdl{margin:0 14px;padding:0;background:none!important;border:0!important;box-shadow:none!important}
+#v-lib .dlhead{margin:2px 0 12px;padding:14px 15px;border-radius:20px;background:linear-gradient(135deg,rgba(var(--accent-rgb),.22),rgba(255,255,255,.04));border:1px solid rgba(255,255,255,.1)}
+#v-lib .dlhead b{display:block;font-size:17px;color:#fff;letter-spacing:-.01em}
+#v-lib .dlhead span{display:block;font-size:12.5px;color:#c4c4c9;margin-top:3px}
+#v-lib .dlhead .dlbar{height:5px;margin-top:10px}
+#v-lib .dlnote{margin:0 0 12px;padding:10px 13px;border-radius:14px;background:rgba(251,191,36,.09);border:1px solid rgba(251,191,36,.26);font-size:12.5px;line-height:1.45;color:#e9d9a6}
+#v-lib .dlrow,#v-lib .dlgrp{display:flex;gap:13px;padding:11px;margin:0 0 10px;border:1px solid rgba(255,255,255,.08);border-radius:18px;background:linear-gradient(180deg,rgba(255,255,255,.065),rgba(255,255,255,.03))}
+#v-lib .dlrow:first-of-type{border-top:1px solid rgba(255,255,255,.08)}
+#v-lib .dlrow img,#v-lib .dlrow .dlph,#v-lib .dlgrp img,#v-lib .dlgrp .dlph{width:64px;height:96px;border-radius:12px;object-fit:cover;background:#18181b;flex:none;box-shadow:0 6px 16px rgba(0,0,0,.45)}
+#v-lib .dlrow b,#v-lib .dlgrp b{font-size:15px;font-weight:800;letter-spacing:-.01em}
+#v-lib .dlrow.ep{margin:0 0 8px 14px;padding:10px 12px;border-radius:14px;background:rgba(255,255,255,.04)}
+#v-lib .dlrow.ep .in{display:flex;flex-direction:column;justify-content:center}
+#v-lib .dlgrp{align-items:center;cursor:pointer;width:100%;font:inherit;text-align:left;color:#fff}
+#v-lib .dlgrp .in{flex:1;min-width:0}
+#v-lib .dlgrp .mt{font-size:12.5px;color:#a1a1aa;margin-top:4px}
+#v-lib .dlgrp .chev{font-size:22px;color:#a1a1aa;transition:transform .2s;flex:none}
+#v-lib .dlgrp.open .chev{transform:rotate(90deg)}
+#v-lib .dlbt{gap:8px;margin-top:8px}
+#v-lib .dlbt button{padding:9px 15px;font-size:12.5px}
+#v-lib .dlbt button.pri{box-shadow:0 4px 14px rgba(var(--accent-rgb),.35)}
+#v-lib .dlbar{height:5px;margin-top:8px}
+#v-lib .dlbadge{display:inline-block;font-size:10.5px;font-weight:800;letter-spacing:.05em;text-transform:uppercase;padding:2px 8px;border-radius:999px;margin-right:6px;background:rgba(255,255,255,.1);color:#d4d4d8}
+#v-lib .dlbadge.ok{background:rgba(70,211,105,.16);color:#46d369}
+#v-lib .dlbadge.run{background:rgba(var(--accent-rgb),.2);color:#fff}
+#v-lib .dlbadge.bad{background:rgba(255,107,107,.16);color:#ff6b6b}
+#dlpg .dlrow{padding:11px;margin:0 0 10px;border:1px solid rgba(255,255,255,.08);border-radius:18px;background:rgba(255,255,255,.045)}
+#dlpg .dlrow img,#dlpg .dlrow .dlph{width:64px;height:96px;border-radius:12px}
 </style>
 </head>
 <body>
@@ -6786,7 +6865,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
   // ================= offline downloads: stored in IndexedDB (never in the phone's Downloads or Gallery) =================
   // Admin / moderator first (DOWNLOADS_ENABLED_FOR_USERS on the Worker decides when regular signed-in users get it).
   var DLU = "@@DLU@@" === "1";
-  var DL = { items: {}, act: "", ctl: null, db: null, init: null, tick: 0, test: null, auto: 0, stop: "", tab: "list", sec: {}, open: 0 };
+  var DL = { exp: {}, items: {}, act: "", ctl: null, db: null, init: null, tick: 0, test: null, auto: 0, stop: "", tab: "list", sec: {}, open: 0 };
   var DLCH = 2097152;
   function fmtB(n) {
     n = +n || 0;
@@ -6847,7 +6926,8 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     if (!window.indexedDB) { DL.init = Promise.resolve(false); return DL.init; }
     DL.init = dlTx("items", "readonly", function (s) { return s.getAll(); }).then(function (all) {
       (all || []).forEach(function (it) {
-        if (it.status === "active") { it.status = "paused"; it.err = "Interrupted. Tap Resume."; dlSave(it); }
+        if (it.status === "active" && it.bg === 1) { it.status = "queued"; dlSave(it); setTimeout(dlPump, 900); }
+        else if (it.status === "active") { it.status = "paused"; it.err = "Interrupted. Tap Resume."; dlSave(it); }
         DL.items[it.id] = it;
       });
       setTimeout(dlHealth, 1500);
@@ -7018,7 +7098,8 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
             DL.items[it.id] = it;
             dlSave(it).then(function () {
               try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (x) {}
-              toast("Saving for offline" + (it.sub ? " with subtitles" : "") + ". Track it under Profile, Downloads.");
+              toast("Saving for offline" + (it.sub ? " with subtitles" : "") + ". Track it under Library, Downloads.");
+              try { if (window.Notification && Notification.permission === "default") Notification.requestPermission(); } catch (x) {}
               dlPaint(); dlPump();
             });
           });
@@ -7027,6 +7108,50 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     });
   }
   // ---- engine: one download at a time ----
+  // ---- background resilience ----
+  var DLWL = null, DLLK = 0;
+  function dlKeep() {
+    var act = false;
+    Object.keys(DL.items).forEach(function (k) { if (DL.items[k].status === "active") act = true; });
+    try {
+      if (act && !DLWL && !document.hidden && navigator.wakeLock && navigator.wakeLock.request) {
+        navigator.wakeLock.request("screen").then(function (w) { DLWL = w; w.addEventListener("release", function () { DLWL = null; }); }).catch(function () {});
+      } else if (!act && DLWL) { DLWL.release().catch(function () {}); DLWL = null; }
+    } catch (x) {}
+    try {
+      if (act && !DLLK && navigator.locks && navigator.locks.request) {
+        DLLK = 1;
+        navigator.locks.request("boa-dl", function () {
+          return new Promise(function (res) { var t = setInterval(function () { var a = false; Object.keys(DL.items).forEach(function (k) { if (DL.items[k].status === "active") a = true; }); if (!a) { clearInterval(t); res(); } }, 3000); });
+        }).then(function () { DLLK = 0; }, function () { DLLK = 0; });
+      }
+    } catch (x) { DLLK = 0; }
+  }
+  function dlAuto() {
+    if (!dlOn() || document.hidden) return;
+    var go = 0;
+    Object.keys(DL.items).forEach(function (k) {
+      var it = DL.items[k];
+      if (it.status === "paused" && it.err && !it.hard) { it.status = "queued"; it.err = ""; dlSave(it); go = 1; }
+    });
+    if (go) { dlPaint(); dlPump(); }
+    dlKeep();
+  }
+  function dlNotify(it) {
+    try {
+      if (!document.hidden) return;
+      if (!window.Notification || Notification.permission !== "granted") return;
+      var t = (it.title || "Your video") + (it.mt === "tv" ? " S" + it.s + " E" + it.e : ""), o = { body: "Saved. Ready to watch offline.", icon: it.pimg || undefined, tag: "boa-dl-" + it.id };
+      if (navigator.serviceWorker && navigator.serviceWorker.ready) navigator.serviceWorker.ready.then(function (r) { r.showNotification(t, o); }).catch(function () {});
+      else new Notification(t, o);
+    } catch (x) {}
+  }
+  try {
+    document.addEventListener("visibilitychange", function () { if (!document.hidden) dlAuto(); });
+    window.addEventListener("online", function () { setTimeout(dlAuto, 600); });
+    window.addEventListener("pageshow", function () { setTimeout(dlAuto, 300); });
+    window.addEventListener("focus", function () { setTimeout(dlAuto, 300); });
+  } catch (x) {}
   function dlTick() {
     var n = Date.now();
     if (n - DL.tick < 450) return;
@@ -7038,7 +7163,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     Object.keys(DL.items).forEach(function (k) { var it = DL.items[k]; if (!next && it.status === "queued") next = it; });
     if (!next) return;
     var it = next;
-    DL.act = it.id; it.status = "active"; it.err = ""; dlSave(it); dlPaint();
+    DL.act = it.id; it.status = "active"; it.err = ""; dlSave(it); dlPaint(); dlKeep();
     var run = it.kind === "hls" ? dlRunHls(it) : dlRunFile(it);
     run.catch(function (e) {
       var stop = DL.stop; DL.stop = "";
@@ -7050,7 +7175,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     }).then(function () {
       DL.act = ""; DL.ctl = null;
       if (it.status === "gone") { delete DL.items[it.id]; return dlDelChunks(it.id).catch(function () {}).then(function () { return dlTx("items", "readwrite", function (s) { s.delete(it.id); }); }).catch(function () {}); }
-    }).then(function () { dlPaint(); dlPump(); });
+    }).then(function () { if (it.status === "done") dlNotify(it); dlKeep(); dlPaint(); dlPump(); });
   }
   function dlResolve(it) {
     var u = dlHttps(it.url);
@@ -7060,7 +7185,50 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
       return x;
     });
   }
+  // Android Chrome can hand a plain file download to the system (notification-bar progress, keeps going when the app is closed)
+  function dlBgWait(it, br) {
+    return new Promise(function (res, rej) {
+      var tm = 0, fin = 0, t0 = Date.now();
+      function end(v, e) { if (fin) return; fin = 1; clearInterval(tm); if (e) rej(e); else res(v); }
+      DL.ctl = { abort: function () { try { br.abort(); } catch (x) {} var e = new Error("Stopped"); e.name = "AbortError"; end(0, e); } };
+      function look() {
+        it.cur = br.downloaded || it.cur || 0; dlTick();
+        dlTx("items", "readonly", function (s) { return s.get(it.id); }).then(function (row) {
+          if (fin) return;
+          if (row && row.status === "done") { Object.keys(row).forEach(function (k) { it[k] = row[k]; }); end(1); }
+          else if (row && row.bg === 0 && row.status === "paused") { it.bg = 0; it.bytes = 0; it.n = 0; end(0); }
+          else if (br.result === "failure" || br.failureReason) { it.bg = 0; end(0); }
+          else if (!document.hidden && !(br.downloaded > 0) && Date.now() - t0 > 25000) { try { br.abort(); } catch (x) {} it.bg = 0; end(0); }   // the phone never started it: use the normal download instead
+        }).catch(function () {});
+      }
+      br.addEventListener("progress", function () { it.cur = br.downloaded || 0; dlTick(); });
+      tm = setInterval(look, 1500); look();
+    });
+  }
+  function dlBgTry(it) {
+    if (it.bg === 0 || it.via !== "direct" || it.hdr || (it.bytes || 0) > 0 || !it.total || !window.BackgroundFetchManager || !navigator.serviceWorker) return Promise.resolve(0);
+    return navigator.serviceWorker.ready.then(function (reg) {
+      if (!reg || !reg.backgroundFetch) return null;
+      var id = "boa-" + it.id;
+      return dlTx("items", "readonly", function (s) { return s.get(it.id); }).then(function (row) {
+        if (row && row.status === "done") { Object.keys(row).forEach(function (k) { it[k] = row[k]; }); return "done"; }
+        return reg.backgroundFetch.get(id).then(function (old) {
+          if (old) return old;
+          var o = { title: (it.title || "Video") + (it.mt === "tv" ? " S" + it.s + " E" + it.e : ""), downloadTotal: it.total };
+          if (it.pimg && it.pimg.indexOf("data:") !== 0) o.icons = [{ src: it.pimg, sizes: "96x96" }];
+          return reg.backgroundFetch.fetch(id, [new Request(dlHttps(it.url))], o);
+        });
+      });
+    }).catch(function () { return null; }).then(function (br) {
+      if (!br) return 0;
+      if (br === "done") return 1;
+      it.bg = 1; return dlSave(it).then(function () { return dlBgWait(it, br); });
+    }).then(function (ok) { if (ok) dlVerify(it); return ok ? 1 : 0; });
+  }
   function dlRunFile(it) {
+    return dlBgTry(it).then(function (ok) { return ok ? null : dlRunFile2(it); });
+  }
+  function dlRunFile2(it) {
     var ctl = new AbortController(); DL.ctl = ctl;
     function attempt(restart) {
       if (restart) { it.bytes = 0; it.n = 0; }
@@ -7486,12 +7654,18 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     if (it.status === "paused") return "Paused • " + fmtB(it.bytes) + (it.err ? " • " + it.err : "");
     return "Failed" + (it.err ? ": " + it.err : "");
   }
-  function dlRow(it) {
-    var r = h("div", "dlrow");
-    if (it.pimg) { var im = h("img"); im.alt = ""; im.src = it.pimg; r.appendChild(im); } else r.appendChild(h("div", "dlph"));
+  function dlBadge(it) {
+    var k = it.status === "done" ? (it.bad ? "bad" : "ok") : it.status === "failed" ? "bad" : it.status === "active" ? "run" : "";
+    var t = it.status === "done" ? (it.bad ? "Can't play" : "Ready") : it.status === "active" ? "Downloading" : it.status === "queued" ? "Waiting" : it.status === "paused" ? "Paused" : it.status === "pick" ? "Choose audio" : "Failed";
+    return h("span", "dlbadge " + k, t);
+  }
+  function dlEpName(it) { return it.mt === "tv" ? "Season " + it.s + " \u2022 Episode " + it.e : (it.title || "Video"); }
+  function dlRow(it, ep) {
+    var r = h("div", "dlrow" + (ep ? " ep" : ""));
+    if (ep) {} else if (it.pimg) { var im = h("img"); im.alt = ""; im.src = it.pimg; r.appendChild(im); } else r.appendChild(h("div", "dlph"));
     var inn = h("div", "in");
-    inn.appendChild(h("b", null, it.title || "Video"));
-    inn.appendChild(h("div", "mt", dlStatusLine(it)));
+    inn.appendChild(h("b", null, ep ? dlEpName(it) : (it.mt === "tv" ? (it.title || "Video") + " \u2022 S" + it.s + " E" + it.e : (it.title || "Video"))));
+    var sl = h("div", "mt"); sl.appendChild(dlBadge(it)); sl.appendChild(document.createTextNode(dlStatusLine(it))); inn.appendChild(sl);
     if (it.prov) inn.appendChild(h("div", "mt", "From " + String(it.prov).slice(0, 40) + (it.q ? " \u2022 " + it.q + "p" : "")));       // which provider this copy came from
     if (it.status === "active" || it.status === "paused") {
       var pct = it.kind === "hls" && it.nseg ? 100 * (it.n + (it.na || 0)) / (it.nseg + (it.nsa || 0)) : it.total ? 100 * (it.cur || it.bytes) / it.total : 0;
@@ -11673,9 +11847,42 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     var n = 0, tot = 0;
     ls.forEach(function (x) { if (x.status === "done") { n++; tot += x.total || x.bytes || 0; } });
     c.textContent = "";
-    if (ls.length) c.appendChild(h("div", "libdlsum", n + (n === 1 ? " title" : " titles") + " saved \u2022 " + fmtB(tot) + " on this device"));
+    var hd = h("div", "dlhead");
+    hd.appendChild(h("b", null, n + (n === 1 ? " title" : " titles") + " ready to watch offline"));
+    var hs = h("span", null, fmtB(tot) + " saved on this device"); hd.appendChild(hs);
+    var hb = h("div", "dlbar"), hf = h("i"); hb.appendChild(hf); hb.style.display = "none"; hd.appendChild(hb);
+    c.appendChild(hd);
+    try {
+      if (navigator.storage && navigator.storage.estimate) navigator.storage.estimate().then(function (e) {
+        if (e && e.quota) { hb.style.display = ""; hf.style.width = Math.max(2, Math.min(100, 100 * (e.usage || 0) / e.quota)) + "%"; hs.textContent = fmtB(tot) + " saved \u2022 " + fmtB(Math.max(0, e.quota - (e.usage || 0))) + " free"; }
+      }).catch(function () {});
+    } catch (x) {}
+    var busy = ls.some(function (x) { return x.status === "active" || x.status === "queued"; });
+    if (busy) c.appendChild(h("div", "dlnote", dlIsIOS() ? "Keep Boa Cinema open while saving. iPhone pauses downloads when the app is closed, and they resume when you come back." : "Downloads keep going while you use other apps. If the connection drops they resume by themselves when you return."));
     if (!ls.length) c.appendChild(h("div", "dlempty", "Nothing saved yet. Open a title, pick a server and tap Save."));
-    ls.forEach(function (it) { c.appendChild(dlRow(it)); });
+    var groups = {}, order = [];
+    ls.forEach(function (it) {
+      var k = it.mt === "tv" ? "tv_" + it.tid : "one_" + it.id;
+      if (!groups[k]) { groups[k] = []; order.push(k); }
+      groups[k].push(it);
+    });
+    order.forEach(function (k) {
+      var g = groups[k];
+      if (g.length === 1) { c.appendChild(dlRow(g[0])); return; }
+      g.sort(function (a, b) { return (a.s || 0) - (b.s || 0) || (a.e || 0) - (b.e || 0); });
+      var f = g[0], size = 0, dn = 0;
+      g.forEach(function (x) { size += x.total || x.bytes || 0; if (x.status === "done") dn++; });
+      var open = !!DL.exp[k];
+      var gb = h("button", "dlgrp" + (open ? " open" : "")); gb.type = "button";
+      if (f.pimg) { var im = h("img"); im.alt = ""; im.src = f.pimg; gb.appendChild(im); } else gb.appendChild(h("div", "dlph"));
+      var gi = h("div", "in");
+      gi.appendChild(h("b", null, f.title || "Series"));
+      gi.appendChild(h("div", "mt", g.length + " episodes \u2022 " + dn + " ready \u2022 " + fmtB(size)));
+      gb.appendChild(gi); gb.appendChild(h("span", "chev", "\u203a"));
+      gb.onclick = function () { DL.exp[k] = !DL.exp[k]; paintLibDL(); };
+      c.appendChild(gb);
+      if (open) g.forEach(function (x) { c.appendChild(dlRow(x, true)); });
+    });
   }
   // a finished download of this title (a movie, or a series with exactly one saved episode) plays straight from the device
   function dlCopy(mt, id) {
