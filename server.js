@@ -428,8 +428,8 @@ if (!onRender) {
       passThroughOnException: () => {}
     };
 
-    // Accounts live in the Worker's D1 database, so sign-in and every /api/acct/* call (me, keys, get, sync, delete) go straight to the Worker.
-    if (reqUrl.pathname.startsWith('/api/auth') || reqUrl.pathname.startsWith('/api/acct')) {
+    // Accounts and Community live in the Worker's D1 database, so sign-in, every /api/acct/* call and every /api/community/* and /api/supporter/* call go straight to the Worker.
+    if (reqUrl.pathname.startsWith('/api/auth') || reqUrl.pathname.startsWith('/api/acct') || reqUrl.pathname.startsWith('/api/community/') || reqUrl.pathname.startsWith('/api/supporter/')) {
       const workerBase = WORKER_BASE;
       const targetUrl = `${workerBase}${reqUrl.pathname}${reqUrl.search}`;
       const fwdHeaders = new Headers(req.headers);
