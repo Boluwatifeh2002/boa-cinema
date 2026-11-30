@@ -1183,7 +1183,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-11-30.92";
+const APP_VERSION = "2026-11-30.98";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 self.addEventListener("install",function(e){self.skipWaiting();});
@@ -1830,6 +1830,21 @@ async function authSetup(env) {
   await env.DB.batch([
     env.DB.prepare("CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, name TEXT NOT NULL, salt TEXT NOT NULL, hash TEXT NOT NULL, iters INTEGER NOT NULL, created INTEGER NOT NULL)"),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS pw_resets (email TEXT PRIMARY KEY, th TEXT NOT NULL, exp INTEGER NOT NULL, at INTEGER NOT NULL)"),
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS cposts (id INTEGER PRIMARY KEY AUTOINCREMENT, uid TEXT NOT NULL, name TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL, mt TEXT NOT NULL DEFAULT '', tid TEXT NOT NULL DEFAULT '', ttl TEXT NOT NULL DEFAULT '', rof INTEGER NOT NULL DEFAULT 0, hidden INTEGER NOT NULL DEFAULT 0, likes INTEGER NOT NULL DEFAULT 0, loves INTEGER NOT NULL DEFAULT 0, shares INTEGER NOT NULL DEFAULT 0, cmts INTEGER NOT NULL DEFAULT 0)"),
+    env.DB.prepare("CREATE INDEX IF NOT EXISTS cposts_h ON cposts (hidden, id)"),
+    env.DB.prepare("CREATE INDEX IF NOT EXISTS cposts_u ON cposts (uid, id)"),
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS ccomments (id INTEGER PRIMARY KEY AUTOINCREMENT, post INTEGER NOT NULL, uid TEXT NOT NULL, name TEXT NOT NULL, body TEXT NOT NULL, at INTEGER NOT NULL, hidden INTEGER NOT NULL DEFAULT 0)"),
+    env.DB.prepare("CREATE INDEX IF NOT EXISTS ccom_p ON ccomments (post, id)"),
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS creact (post INTEGER NOT NULL, uid TEXT NOT NULL, kind INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (post, uid))"),
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS cfollow (a TEXT NOT NULL, b TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (a, b))"),
+    env.DB.prepare("CREATE INDEX IF NOT EXISTS cfollow_b ON cfollow (b)"),
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS creports (post INTEGER NOT NULL, uid TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (post, uid))"),
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS crequests (id INTEGER PRIMARY KEY AUTOINCREMENT, uid TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, mt TEXT NOT NULL DEFAULT '', tid TEXT NOT NULL DEFAULT '', ttl TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'open', votes INTEGER NOT NULL DEFAULT 0, hidden INTEGER NOT NULL DEFAULT 0)"),
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS creqvote (rid INTEGER NOT NULL, uid TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (rid, uid))"),
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS cnotif (id INTEGER PRIMARY KEY AUTOINCREMENT, uid TEXT NOT NULL, kind TEXT NOT NULL, actor TEXT NOT NULL, an TEXT NOT NULL DEFAULT '', ref INTEGER NOT NULL DEFAULT 0, txt TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL, seen INTEGER NOT NULL DEFAULT 0, UNIQUE (uid, kind, actor, ref))"),
+    env.DB.prepare("CREATE INDEX IF NOT EXISTS cnotif_u ON cnotif (uid, id)"),
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS cprofile (uid TEXT PRIMARY KEY, bio TEXT NOT NULL DEFAULT '', genres TEXT NOT NULL DEFAULT '', favm TEXT NOT NULL DEFAULT '', favs TEXT NOT NULL DEFAULT '', wl TEXT NOT NULL DEFAULT '', wlpub INTEGER NOT NULL DEFAULT 0, act TEXT NOT NULL DEFAULT '', actpub INTEGER NOT NULL DEFAULT 0, np TEXT NOT NULL DEFAULT '', supporter INTEGER NOT NULL DEFAULT 0, sfail INTEGER NOT NULL DEFAULT 0, sat INTEGER NOT NULL DEFAULT 0)"),
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS supp_codes (h TEXT PRIMARY KEY, label TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL, used_by TEXT, used_at INTEGER)"),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS kv (uid TEXT NOT NULL, k TEXT NOT NULL, v TEXT NOT NULL, u INTEGER NOT NULL, PRIMARY KEY (uid, k))"),
     // Moderation (v2.0): one row per sanctioned account, plus an audit log. Written only when staff act or a user appeals.
     env.DB.prepare("CREATE TABLE IF NOT EXISTS sanctions (uid TEXT PRIMARY KEY, email TEXT, status TEXT NOT NULL DEFAULT 'active', until INTEGER, reason TEXT, note TEXT, warns INTEGER NOT NULL DEFAULT 0, warn_note TEXT, warn_at INTEGER, ack_at INTEGER, appeal TEXT, appeal_at INTEGER, by TEXT, at INTEGER)"),
@@ -1858,6 +1873,349 @@ async function roomProxy(request, url, env) {
     const rr = await fetch(env.STREAM_BACKEND.replace(/\/+$/, "") + url.pathname + url.search, init);
     return new Response(await rr.text(), { status: rr.status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
   } catch (e) { return J({ error: "Live room unreachable." }, 502); }
+}
+// ============================================================================
+// COMMUNITY (v.93): feed, follows, requests, notifications, entertainment identity and the Supporter badge.
+// Own D1 tables only: it never touches streams, downloads, watch parties or offline files. Cloudflare KV is not used (free-plan write limit).
+// ============================================================================
+const CM_LINK_RE = /https?:|www\.|\bt\.me\b|\b[a-z0-9-]{2,}\.(com|net|org|io|xyz|ru|tk|ly|me|co|app|link|click|info|biz)\b/i;
+const CM_FEED = { m: new Map() };
+function cmClean(t, max) { return String(t == null ? "" : t).replace(/[\u0000-\u0009\u000b-\u001f<>]/g, " ").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim().slice(0, max); }
+function cmJson(v, fb) { try { const x = JSON.parse(String(v || "")); return x == null ? fb : x; } catch (e) { return fb; } }
+function cmTid(v) { return String(v || "").replace(/\D/g, "").slice(0, 9); }
+function cmMt(v) { return v === "tv" ? "tv" : v === "movie" ? "movie" : ""; }
+function cmPick(arr, n, f) { return (Array.isArray(arr) ? arr : []).slice(0, n).map(f).filter(Boolean); }
+function cmTitleItem(x) {
+  if (!x || typeof x !== "object") return null;
+  const mt = cmMt(x.mt || x.m), id = cmTid(x.id || x.i), t = cmClean(x.t, 80);
+  if (!mt || !id || !t) return null;
+  const p = String(x.p || "");
+  return { mt: mt, id: id, t: t, p: /^\/[A-Za-z0-9_.-]{4,60}$/.test(p) ? p : "" };
+}
+async function cmNotify(env, uid, kind, actor, an, ref, txt) {
+  if (!uid || uid === actor) return;
+  try {
+    const p = await env.DB.prepare("SELECT np FROM cprofile WHERE uid = ?").bind(uid).first();
+    const np = cmJson(p && p.np, {});
+    if (np[kind] === 0) return;
+    await env.DB.prepare("INSERT OR IGNORE INTO cnotif (uid,kind,actor,an,ref,txt,at) VALUES (?,?,?,?,?,?,?)").bind(uid, kind, actor, cmClean(an, 40), ref || 0, cmClean(txt, 80), Date.now()).run();
+  } catch (e) {}
+}
+async function communityApi(path, body, env, uid, ctx, request) {
+  const DB = env.DB, now = Date.now();
+  const me = await DB.prepare("SELECT u.name AS name, u.email AS email, s.status AS status, s.until AS until FROM users u LEFT JOIN sanctions s ON s.uid = u.id WHERE u.id = ?").bind(uid).first();
+  if (!me) return authJson({ error: "Account not found." }, 401);
+  const staff = roleFor(env, me.email) !== "user", sn = staff ? "active" : sanctionNow(me);
+  if (sn === "suspended" || sn === "blocked") return authJson({ error: "Your account is suspended, so Community is closed. Open Profile to read why and to appeal.", suspended: true }, 403);
+  const muted = sn === "muted";
+  const ip = String(request.headers.get("cf-connecting-ip") || (request.headers.get("x-forwarded-for") || "").split(",")[0] || "x").trim().slice(0, 60);
+  const needVoice = () => (muted ? authJson({ error: "You are muted right now, so you can read but not post, comment or reshare." }, 403) : null);
+  const hid = staff ? "(0,1)" : "(0)";
+  const J = authJson;
+  if (rlHit("cm:" + uid, 240, 60000)) return J({ error: "Slow down a little." }, 429);
+
+  // ---------- supporter (server-side check only) ----------
+  if (path === "/api/supporter/verify") {
+    const code = String(body.code || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 32);
+    if (code.length < 8) return J({ error: "Enter the full code." }, 400);
+    if (rlHit("sv:" + uid, 8, 15 * 60000) || rlHit("svi:" + ip, 25, 15 * 60000)) return J({ error: "Too many tries. Please wait 15 minutes." }, 429);
+    const pr = await DB.prepare("SELECT supporter, sfail, sat FROM cprofile WHERE uid = ?").bind(uid).first();
+    if (pr && pr.supporter) return J({ ok: true, supporter: true });
+    if (pr && pr.sfail >= 5 && now - pr.sat < 15 * 60000) return J({ error: "Too many wrong codes. Please wait 15 minutes." }, 429);
+    const h = await authHmac(env, "supp:" + code);
+    const r = await DB.prepare("UPDATE supp_codes SET used_by = ?, used_at = ? WHERE h = ? AND used_by IS NULL").bind(uid, now, h).run();
+    await DB.prepare("INSERT OR IGNORE INTO cprofile (uid) VALUES (?)").bind(uid).run();
+    if (!(r && r.meta && r.meta.changes > 0)) {
+      await DB.prepare("UPDATE cprofile SET sfail = CASE WHEN ? - sat > 900000 THEN 1 ELSE sfail + 1 END, sat = ? WHERE uid = ?").bind(now, now, uid).run();
+      return J({ error: "That code is not valid, or it was already used." }, 400);
+    }
+    await DB.prepare("UPDATE cprofile SET supporter = 1, sfail = 0 WHERE uid = ?").bind(uid).run();
+    CM_FEED.m.clear();
+    return J({ ok: true, supporter: true });
+  }
+  if (path === "/api/supporter/admin/new") {
+    if (roleFor(env, me.email) !== "admin") return J({ error: "Admins only." }, 403);
+    const n = Math.max(1, Math.min(10, parseInt(body.n, 10) || 1)), label = cmClean(body.label, 60), out = [];
+    for (let i = 0; i < n; i++) {
+      const raw = crypto.getRandomValues(new Uint8Array(8));
+      const A = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+      const code = [...raw].map((b) => A[b % A.length]).join("");
+      await DB.prepare("INSERT INTO supp_codes (h,label,at) VALUES (?,?,?)").bind(await authHmac(env, "supp:" + code), label, now).run();
+      out.push(code.slice(0, 4) + "-" + code.slice(4));
+    }
+    return J({ ok: true, codes: out });
+  }
+  if (path.indexOf("/api/community/") !== 0) return J({ error: "Not found" }, 404);
+  const sub = path.slice("/api/community/".length);
+
+  // ---------- my account ----------
+  if (sub === "me") {
+    const pr = (await DB.prepare("SELECT * FROM cprofile WHERE uid = ?").bind(uid).first()) || {};
+    const fc = await DB.prepare("SELECT (SELECT COUNT(*) FROM cfollow WHERE b = ?) AS fers, (SELECT COUNT(*) FROM cfollow WHERE a = ?) AS fing, (SELECT COUNT(*) FROM cnotif WHERE uid = ? AND seen = 0) AS unread").bind(uid, uid, uid).first();
+    const link = /^https:\/\//i.test(String(env.SUPPORT_LINK || "")) ? String(env.SUPPORT_LINK) : "";
+    return J({ id: uid, name: me.name, staff: staff, muted: muted, supporter: !!pr.supporter, bio: pr.bio || "", genres: cmJson(pr.genres, []), favm: cmJson(pr.favm, []), favs: cmJson(pr.favs, []), wlpub: !!pr.wlpub, actpub: !!pr.actpub, np: cmJson(pr.np, {}), followers: fc.fers, following: fc.fing, unread: fc.unread, link: link, admin: roleFor(env, me.email) === "admin" });
+  }
+  if (sub === "me/save") {
+    const bio = cmClean(body.bio, 160);
+    if (bio && CM_LINK_RE.test(bio)) return J({ error: "Links are not allowed in your bio." }, 400);
+    const genres = cmPick(body.genres, 6, (g) => (cmClean(g, 24) || null));
+    const favm = cmPick(body.favm, 6, cmTitleItem).filter((x) => x.mt === "movie"), favs = cmPick(body.favs, 6, cmTitleItem).filter((x) => x.mt === "tv");
+    const wlpub = body.wlpub ? 1 : 0, actpub = body.actpub ? 1 : 0;
+    await DB.prepare("INSERT OR IGNORE INTO cprofile (uid) VALUES (?)").bind(uid).run();
+    await DB.prepare("UPDATE cprofile SET bio = ?, genres = ?, favm = ?, favs = ?, wlpub = ?, actpub = ?, wl = CASE WHEN ? = 0 THEN '' ELSE wl END, act = CASE WHEN ? = 0 THEN '' ELSE act END WHERE uid = ?").bind(bio, JSON.stringify(genres), JSON.stringify(favm), JSON.stringify(favs), wlpub, actpub, wlpub, actpub, uid).run();
+    return J({ ok: true });
+  }
+  if (sub === "me/sync") {   // the app pushes a small copy of the watchlist / recent activity, but only when the user made it public
+    const pr = await DB.prepare("SELECT wlpub, actpub FROM cprofile WHERE uid = ?").bind(uid).first();
+    if (!pr) return J({ ok: true });
+    if (pr.wlpub && Array.isArray(body.wl)) await DB.prepare("UPDATE cprofile SET wl = ? WHERE uid = ?").bind(JSON.stringify(cmPick(body.wl, 40, cmTitleItem)), uid).run();
+    if (pr.actpub && Array.isArray(body.act)) await DB.prepare("UPDATE cprofile SET act = ? WHERE uid = ?").bind(JSON.stringify(cmPick(body.act, 10, (x) => { const t = cmTitleItem(x); return t ? Object.assign(t, { at: Math.min(now, Number(x.at) || now) }) : null; })), uid).run();
+    return J({ ok: true });
+  }
+  if (sub === "profile") {
+    const tu = String(body.uid || "").replace(/[^0-9a-f]/gi, "").slice(0, 40);
+    const u = tu ? await DB.prepare("SELECT id, name FROM users WHERE id = ?").bind(tu).first() : null;
+    if (!u) return J({ error: "That profile is not available." }, 404);
+    const tsn = await DB.prepare("SELECT status, until FROM sanctions WHERE uid = ?").bind(tu).first();
+    if (!staff && tu !== uid && tsn && (sanctionNow(tsn) === "suspended" || sanctionNow(tsn) === "blocked")) return J({ error: "That profile is not available." }, 404);
+    const pr = (await DB.prepare("SELECT * FROM cprofile WHERE uid = ?").bind(tu).first()) || {};
+    const own = tu === uid;
+    const c = await DB.prepare("SELECT (SELECT COUNT(*) FROM cfollow WHERE b = ?) AS fers, (SELECT COUNT(*) FROM cfollow WHERE a = ?) AS fing, (SELECT COUNT(*) FROM cfollow WHERE a = ? AND b = ?) AS iamf, (SELECT COUNT(*) FROM cposts WHERE uid = ? AND hidden = 0 AND rof = 0) AS posts").bind(tu, tu, uid, tu, tu).first();
+    const o = { id: u.id, name: u.name, supporter: !!pr.supporter, bio: pr.bio || "", genres: cmJson(pr.genres, []), favm: cmJson(pr.favm, []), favs: cmJson(pr.favs, []), followers: c.fers, following: c.fing, posts: c.posts, iFollow: c.iamf > 0, mine: own, wlpub: !!pr.wlpub, actpub: !!pr.actpub };
+    if (pr.wlpub || own) o.wl = cmJson(pr.wl, []);      // private lists are never sent to anyone else
+    if (pr.actpub || own) o.act = cmJson(pr.act, []);
+    return J(o);
+  }
+  if (sub === "follow") {
+    const tu = String(body.uid || "").replace(/[^0-9a-f]/gi, "").slice(0, 40);
+    if (!tu || tu === uid) return J({ error: "You can't follow yourself." }, 400);
+    const u = await DB.prepare("SELECT id FROM users WHERE id = ?").bind(tu).first();
+    if (!u) return J({ error: "That profile is not available." }, 404);
+    if (body.on === false || body.on === 0) { await DB.prepare("DELETE FROM cfollow WHERE a = ? AND b = ?").bind(uid, tu).run(); return J({ ok: true, on: false }); }
+    if (rlHit("fw:" + uid, 40, 3600000)) return J({ error: "You are following people very fast. Try again later." }, 429);
+    const r = await DB.prepare("INSERT OR IGNORE INTO cfollow (a,b,at) VALUES (?,?,?)").bind(uid, tu, now).run();
+    if (r && r.meta && r.meta.changes > 0) await cmNotify(env, tu, "follow", uid, me.name, 0, "started following you");
+    return J({ ok: true, on: true });
+  }
+  if (sub === "people") {   // followers / following list (names only)
+    const tu = String(body.uid || "").replace(/[^0-9a-f]/gi, "").slice(0, 40) || uid;
+    const col = body.kind === "following" ? "b" : "a", oth = col === "a" ? "b" : "a";
+    const rows = (await DB.prepare("SELECT u.id AS id, u.name AS name, c.supporter AS sup FROM cfollow f JOIN users u ON u.id = f." + col + " LEFT JOIN cprofile c ON c.uid = u.id WHERE f." + oth + " = ? ORDER BY f.at DESC LIMIT 50").bind(tu).all()).results || [];
+    return J({ list: rows.map((r) => ({ id: r.id, name: r.name, sup: !!r.sup })) });
+  }
+
+  // ---------- feed ----------
+  const mapPost = (r, fl) => ({ id: r.id, uid: r.uid, name: r.name, body: r.body, at: r.at, mt: r.mt, tid: r.tid, ttl: r.ttl, likes: r.likes, loves: r.loves, shares: r.shares, cmts: r.cmts, sup: !!r.sup, staff: roleFor(env, r.email) !== "user", mine: r.uid === uid, hidden: r.hidden === 1, k: fl.k[r.id] || 0, rs: !!fl.rs[r.id] });
+  const POSTCOLS = "p.id AS id, p.uid AS uid, p.name AS name, p.body AS body, p.at AS at, p.mt AS mt, p.tid AS tid, p.ttl AS ttl, p.rof AS rof, p.hidden AS hidden, p.likes AS likes, p.loves AS loves, p.shares AS shares, p.cmts AS cmts, c.supporter AS sup, u.email AS email";
+  const POSTJ = " FROM cposts p LEFT JOIN cprofile c ON c.uid = p.uid LEFT JOIN users u ON u.id = p.uid";
+  if (sub === "feed/list") {
+    const before = parseInt(body.before, 10) || 0, tab = body.tab === "following" ? "following" : body.tab === "user" ? "user" : "latest";
+    const tu = String(body.uid || "").replace(/[^0-9a-f]/gi, "").slice(0, 40);
+    let where = "p.hidden IN " + hid, args = [];
+    if (tab === "following") { where += " AND p.uid IN (SELECT b FROM cfollow WHERE a = ?)"; args.push(uid); }
+    if (tab === "user") { if (!tu) return J({ error: "Bad request" }, 400); where += " AND p.uid = ?"; args.push(tu); }
+    if (before) { where += " AND p.id < ?"; args.push(before); }
+    const ck = tab + "|" + hid + "|" + before + "|" + (tab === "latest" ? "" : tab === "user" ? tu : uid);
+    let c = CM_FEED.m.get(ck);
+    if (!c || c.t < now) {
+      const rows = (await DB.prepare("SELECT " + POSTCOLS + POSTJ + " WHERE " + where + " ORDER BY p.id DESC LIMIT 21").bind(...args).all()).results || [];
+      const ids = [...new Set(rows.filter((r) => r.rof).map((r) => r.rof))];
+      let origs = [];
+      if (ids.length) origs = (await DB.prepare("SELECT " + POSTCOLS + POSTJ + " WHERE p.id IN (" + ids.map(() => "?").join(",") + ") AND p.hidden IN " + hid).bind(...ids).all()).results || [];
+      c = { t: now + 15000, rows: rows, origs: origs };
+      if (CM_FEED.m.size > 200) CM_FEED.m.clear();
+      CM_FEED.m.set(ck, c);
+    }
+    const more = c.rows.length > 20, rows = c.rows.slice(0, 20);
+    const allIds = rows.map((r) => r.id).concat(c.origs.map((r) => r.id));
+    const fl = { k: {}, rs: {} };
+    if (allIds.length) {
+      const ph = allIds.map(() => "?").join(",");
+      for (const r of (await DB.prepare("SELECT post, kind FROM creact WHERE uid = ? AND post IN (" + ph + ")").bind(uid, ...allIds).all()).results || []) fl.k[r.post] = r.kind;
+      for (const r of (await DB.prepare("SELECT rof FROM cposts WHERE uid = ? AND hidden = 0 AND rof IN (" + ph + ")").bind(uid, ...allIds).all()).results || []) fl.rs[r.rof] = 1;
+    }
+    const om = {}; c.origs.forEach((r) => { om[r.id] = mapPost(r, fl); });
+    return J({ posts: rows.map((r) => { const o = mapPost(r, fl); if (r.rof) { o.rof = r.rof; o.orig = om[r.rof] || null; } return o; }), more: more });
+  }
+  if (sub === "feed/post") {
+    const mv = needVoice(); if (mv) return mv;
+    const text = cmClean(body.text, 400);
+    const mt = cmMt(body.mt), tid = mt ? cmTid(body.tid) : "", ttl = mt && tid ? cmClean(body.ttl, 80) : "";
+    if (text.length < 2 && !ttl) return J({ error: "Write a little more." }, 400);
+    if (CM_LINK_RE.test(text)) return J({ error: "Links aren't allowed. Mention a title instead." }, 400);
+    if (!staff) {
+      const last = await DB.prepare("SELECT MAX(at) AS t FROM cposts WHERE uid = ?").bind(uid).first();
+      if (last && last.t && now - Number(last.t) < 15000) return J({ error: "Slow down a little. Try again in a few seconds." }, 429);
+      const dup = await DB.prepare("SELECT id FROM cposts WHERE uid = ? AND body = ? AND at > ? LIMIT 1").bind(uid, text, now - 600000).first();
+      if (dup) return J({ error: "You already posted that." }, 429);
+      const n = await DB.prepare("SELECT COUNT(*) AS n FROM cposts WHERE uid = ? AND rof = 0 AND at > ?").bind(uid, now - 86400000).first();
+      if (n && n.n >= 10) return J({ error: "You can post 10 times a day. Comments and likes are still open." }, 429);
+    }
+    await DB.prepare("INSERT INTO cposts (uid,name,body,at,mt,tid,ttl) VALUES (?,?,?,?,?,?,?)").bind(uid, me.name, text, now, mt, tid, ttl).run();
+    CM_FEED.m.clear();
+    return J({ ok: true });
+  }
+  const pid = parseInt(body.id, 10) || 0;
+  if (sub === "feed/del") {
+    const r = staff ? await DB.prepare("UPDATE cposts SET hidden = 2 WHERE id = ? AND hidden != 2").bind(pid).run() : await DB.prepare("UPDATE cposts SET hidden = 2 WHERE id = ? AND uid = ? AND hidden != 2").bind(pid, uid).run();
+    CM_FEED.m.clear();
+    return J({ ok: true });
+  }
+  if (sub === "feed/react") {
+    const kind = body.kind === 2 ? 2 : 1;
+    const p = await DB.prepare("SELECT id, uid, hidden, likes, loves FROM cposts WHERE id = ? AND rof = 0").bind(pid).first();
+    if (!p || p.hidden === 2 || (p.hidden === 1 && !staff)) return J({ error: "That post is no longer available." }, 404);
+    if (rlHit("rx:" + uid, 120, 3600000)) return J({ error: "Easy there. Try again in a while." }, 429);
+    const old = await DB.prepare("SELECT kind FROM creact WHERE post = ? AND uid = ?").bind(pid, uid).first();
+    const st = []; let nk = kind;
+    const col = (k) => (k === 2 ? "loves" : "likes");
+    if (old && old.kind === kind) { nk = 0; st.push(DB.prepare("DELETE FROM creact WHERE post = ? AND uid = ?").bind(pid, uid)); st.push(DB.prepare("UPDATE cposts SET " + col(kind) + " = MAX(0, " + col(kind) + " - 1) WHERE id = ?").bind(pid)); }
+    else if (old) { st.push(DB.prepare("UPDATE creact SET kind = ?, at = ? WHERE post = ? AND uid = ?").bind(kind, now, pid, uid)); st.push(DB.prepare("UPDATE cposts SET " + col(old.kind) + " = MAX(0, " + col(old.kind) + " - 1), " + col(kind) + " = " + col(kind) + " + 1 WHERE id = ?").bind(pid)); }
+    else { st.push(DB.prepare("INSERT INTO creact (post,uid,kind,at) VALUES (?,?,?,?)").bind(pid, uid, kind, now)); st.push(DB.prepare("UPDATE cposts SET " + col(kind) + " = " + col(kind) + " + 1 WHERE id = ?").bind(pid)); }
+    await DB.batch(st);
+    CM_FEED.m.clear();
+    if (nk) await cmNotify(env, p.uid, nk === 2 ? "love" : "like", uid, me.name, pid, nk === 2 ? "loved your post" : "liked your post");
+    const f = await DB.prepare("SELECT likes, loves FROM cposts WHERE id = ?").bind(pid).first();
+    return J({ ok: true, k: nk, likes: f.likes, loves: f.loves });
+  }
+  if (sub === "feed/reshare") {
+    const mv = needVoice(); if (mv) return mv;
+    const p = await DB.prepare("SELECT id, uid, hidden FROM cposts WHERE id = ? AND rof = 0").bind(pid).first();
+    if (!p || p.hidden !== 0) return J({ error: "That post is no longer available." }, 404);
+    const have = await DB.prepare("SELECT id FROM cposts WHERE uid = ? AND rof = ? AND hidden = 0").bind(uid, pid).first();
+    if (have) {
+      await DB.batch([DB.prepare("UPDATE cposts SET hidden = 2 WHERE id = ?").bind(have.id), DB.prepare("UPDATE cposts SET shares = MAX(0, shares - 1) WHERE id = ?").bind(pid)]);
+      CM_FEED.m.clear();
+      return J({ ok: true, on: false });
+    }
+    if (p.uid === uid) return J({ error: "You can't reshare your own post." }, 400);
+    if (rlHit("rs:" + uid, 20, 3600000)) return J({ error: "That's a lot of reshares. Try again later." }, 429);
+    const text = cmClean(body.text, 200);
+    if (text && CM_LINK_RE.test(text)) return J({ error: "Links aren't allowed." }, 400);
+    await DB.batch([DB.prepare("INSERT INTO cposts (uid,name,body,at,rof) VALUES (?,?,?,?,?)").bind(uid, me.name, text, now, pid), DB.prepare("UPDATE cposts SET shares = shares + 1 WHERE id = ?").bind(pid)]);
+    CM_FEED.m.clear();
+    await cmNotify(env, p.uid, "reshare", uid, me.name, pid, "reshared your post");
+    return J({ ok: true, on: true });
+  }
+  if (sub === "feed/comments") {
+    const p = await DB.prepare("SELECT id, hidden FROM cposts WHERE id = ?").bind(pid).first();
+    if (!p || p.hidden === 2 || (p.hidden === 1 && !staff)) return J({ error: "That post is no longer available." }, 404);
+    const before = parseInt(body.before, 10) || 0;
+    const rows = (await DB.prepare("SELECT c.id AS id, c.uid AS uid, c.name AS name, c.body AS body, c.at AS at, c.hidden AS hidden, u.email AS email, f.supporter AS sup FROM ccomments c LEFT JOIN users u ON u.id = c.uid LEFT JOIN cprofile f ON f.uid = c.uid WHERE c.post = ? AND c.hidden IN " + hid + (before ? " AND c.id < ?" : "") + " ORDER BY c.id DESC LIMIT 21").bind(...(before ? [pid, before] : [pid])).all()).results || [];
+    return J({ comments: rows.slice(0, 20).reverse().map((r) => ({ id: r.id, uid: r.uid, name: r.name, body: r.body, at: r.at, mine: r.uid === uid, staff: roleFor(env, r.email) !== "user", sup: !!r.sup })), more: rows.length > 20 });
+  }
+  if (sub === "feed/comment") {
+    const mv = needVoice(); if (mv) return mv;
+    const text = cmClean(body.text, 300);
+    if (text.length < 2) return J({ error: "Write a little more." }, 400);
+    if (CM_LINK_RE.test(text)) return J({ error: "Links aren't allowed." }, 400);
+    const p = await DB.prepare("SELECT id, uid, hidden FROM cposts WHERE id = ? AND rof = 0").bind(pid).first();
+    if (!p || p.hidden !== 0) return J({ error: "That post is no longer available." }, 404);
+    if (!staff) {
+      const last = await DB.prepare("SELECT MAX(at) AS t FROM ccomments WHERE uid = ?").bind(uid).first();
+      if (last && last.t && now - Number(last.t) < 6000) return J({ error: "Slow down a little." }, 429);
+      const n = await DB.prepare("SELECT COUNT(*) AS n FROM ccomments WHERE uid = ? AND at > ?").bind(uid, now - 3600000).first();
+      if (n && n.n >= 30) return J({ error: "That's a lot of comments. Please try again later." }, 429);
+    }
+    await DB.batch([DB.prepare("INSERT INTO ccomments (post,uid,name,body,at) VALUES (?,?,?,?,?)").bind(pid, uid, me.name, text, now), DB.prepare("UPDATE cposts SET cmts = cmts + 1 WHERE id = ?").bind(pid)]);
+    CM_FEED.m.clear();
+    await cmNotify(env, p.uid, "comment", uid, me.name, pid, "commented on your post");
+    return J({ ok: true });
+  }
+  if (sub === "feed/report") {
+    const p = await DB.prepare("SELECT id, uid, hidden FROM cposts WHERE id = ?").bind(pid).first();
+    if (!p || p.hidden === 2) return J({ error: "That post is no longer available." }, 404);
+    if (p.uid === uid) return J({ error: "You can't report your own post." }, 400);
+    await DB.prepare("INSERT OR IGNORE INTO creports (post,uid,at) VALUES (?,?,?)").bind(pid, uid, now).run();
+    const n = await DB.prepare("SELECT COUNT(*) AS n FROM creports WHERE post = ?").bind(pid).first();
+    // only the POST is hidden for review. Reports never suspend or block an account: only a moderator can, after a real violation.
+    if (n && n.n >= 3 && p.hidden === 0) { await DB.prepare("UPDATE cposts SET hidden = 1 WHERE id = ? AND hidden = 0").bind(pid).run(); CM_FEED.m.clear(); }
+    return J({ ok: true });
+  }
+  if (sub === "mod/post") {
+    if (!staff) return J({ error: "Staff only." }, 403);
+    const op = body.op === "unhide" ? "unhide" : "hide";
+    const p = await DB.prepare("SELECT id, uid, body, hidden FROM cposts WHERE id = ?").bind(pid).first();
+    if (!p || p.hidden === 2) return J({ error: "That post is no longer available." }, 404);
+    const st = [DB.prepare("UPDATE cposts SET hidden = ? WHERE id = ? AND hidden != 2").bind(op === "hide" ? 1 : 0, pid)];
+    if (op === "unhide") st.push(DB.prepare("DELETE FROM creports WHERE post = ?").bind(pid));
+    st.push(DB.prepare("INSERT INTO modlog (at,actor,arole,uid,target,action,reason,note) VALUES (?,?,?,?,?,?,?,?)").bind(now, me.email, roleFor(env, me.email), p.uid, "community post " + pid, op === "hide" ? "hide_post" : "unhide_post", "", String(p.body || "").slice(0, 120)));
+    await DB.batch(st);
+    CM_FEED.m.clear();
+    return J({ ok: true });
+  }
+
+  // ---------- requests / suggestions / reports ----------
+  const rmap = (r, mine) => ({ id: r.id, uid: r.uid, name: r.name, kind: r.kind, mt: r.mt, tid: r.tid, ttl: r.ttl, body: r.body, at: r.at, status: r.status, votes: r.votes, mine: r.uid === uid, voted: !!r.voted });
+  if (sub === "req/list") {
+    const tab = body.tab === "mine" ? "mine" : body.tab === "reports" && staff ? "reports" : "public";
+    const before = parseInt(body.before, 10) || 0;
+    const where = tab === "mine" ? "r.uid = ? AND r.hidden = 0" : tab === "reports" ? "r.kind = 'report' AND r.hidden = 0 AND ? != ''" : "r.kind IN ('request','suggestion') AND r.hidden IN " + hid + " AND ? != ''";
+    const rows = (await DB.prepare("SELECT r.*, (SELECT 1 FROM creqvote v WHERE v.rid = r.id AND v.uid = ?) AS voted FROM crequests r WHERE " + where + (before ? " AND r.id < ?" : "") + " ORDER BY r.id DESC LIMIT 21").bind(...[uid, uid].concat(before ? [before] : [])).all()).results || [];
+    return J({ list: rows.slice(0, 20).map((r) => rmap(r)), more: rows.length > 20, staff: staff });
+  }
+  if (sub === "req/new") {
+    const mv = needVoice(); if (mv) return mv;
+    const kind = body.kind === "report" ? "report" : body.kind === "suggestion" ? "suggestion" : "request";
+    const text = cmClean(body.text, 400), mt = cmMt(body.mt), tid = mt ? cmTid(body.tid) : "", ttl = mt && tid ? cmClean(body.ttl, 80) : "";
+    if (text.length < 4 && !ttl) return J({ error: "Tell us a little more." }, 400);
+    if (CM_LINK_RE.test(text)) return J({ error: "Links aren't allowed here." }, 400);
+    if (!staff) {
+      const n = await DB.prepare("SELECT COUNT(*) AS n FROM crequests WHERE uid = ? AND at > ?").bind(uid, now - 86400000).first();
+      if (n && n.n >= 6) return J({ error: "You can send 6 a day. Thank you for the help!" }, 429);
+      const dup = await DB.prepare("SELECT id FROM crequests WHERE uid = ? AND body = ? AND ttl = ? AND at > ? LIMIT 1").bind(uid, text, ttl, now - 3600000).first();
+      if (dup) return J({ error: "You already sent that." }, 429);
+    }
+    await DB.prepare("INSERT INTO crequests (uid,name,kind,mt,tid,ttl,body,at) VALUES (?,?,?,?,?,?,?,?)").bind(uid, me.name, kind, mt, tid, ttl, text, now).run();
+    return J({ ok: true });
+  }
+  if (sub === "req/vote") {
+    const r = await DB.prepare("SELECT id, uid, kind, hidden FROM crequests WHERE id = ?").bind(pid).first();
+    if (!r || r.hidden !== 0 || r.kind === "report") return J({ error: "That request is no longer available." }, 404);
+    const have = await DB.prepare("SELECT 1 AS x FROM creqvote WHERE rid = ? AND uid = ?").bind(pid, uid).first();
+    if (have) await DB.batch([DB.prepare("DELETE FROM creqvote WHERE rid = ? AND uid = ?").bind(pid, uid), DB.prepare("UPDATE crequests SET votes = MAX(0, votes - 1) WHERE id = ?").bind(pid)]);
+    else await DB.batch([DB.prepare("INSERT INTO creqvote (rid,uid,at) VALUES (?,?,?)").bind(pid, uid, now), DB.prepare("UPDATE crequests SET votes = votes + 1 WHERE id = ?").bind(pid)]);
+    const f = await DB.prepare("SELECT votes FROM crequests WHERE id = ?").bind(pid).first();
+    return J({ ok: true, voted: !have, votes: f.votes });
+  }
+  if (sub === "req/status") {
+    if (!staff) return J({ error: "Staff only." }, 403);
+    const stt = ["open", "planned", "done", "declined"].indexOf(body.status) > -1 ? body.status : "";
+    if (!stt) return J({ error: "Unknown status." }, 400);
+    const r = await DB.prepare("SELECT id, uid, ttl, body FROM crequests WHERE id = ?").bind(pid).first();
+    if (!r) return J({ error: "Not found" }, 404);
+    await DB.prepare("UPDATE crequests SET status = ? WHERE id = ?").bind(stt, pid).run();
+    await cmNotify(env, r.uid, "request", "s" + pid + stt, "Boa Cinema", pid, "Your request is now: " + stt + (r.ttl ? " (" + r.ttl + ")" : ""));
+    return J({ ok: true });
+  }
+  if (sub === "req/del") {
+    if (staff) await DB.prepare("UPDATE crequests SET hidden = 2 WHERE id = ?").bind(pid).run();
+    else await DB.prepare("UPDATE crequests SET hidden = 2 WHERE id = ? AND uid = ?").bind(pid, uid).run();
+    return J({ ok: true });
+  }
+
+  // ---------- notifications ----------
+  if (sub === "notif/list") {
+    const before = parseInt(body.before, 10) || 0;
+    const rows = (await DB.prepare("SELECT id, kind, actor, an, ref, txt, at, seen FROM cnotif WHERE uid = ?" + (before ? " AND id < ?" : "") + " ORDER BY id DESC LIMIT 31").bind(...(before ? [uid, before] : [uid])).all()).results || [];
+    return J({ list: rows.slice(0, 30), more: rows.length > 30 });
+  }
+  if (sub === "notif/count") {
+    const c = await DB.prepare("SELECT COUNT(*) AS n FROM cnotif WHERE uid = ? AND seen = 0").bind(uid).first();
+    return J({ unread: c.n });
+  }
+  if (sub === "notif/read") {
+    await DB.prepare("UPDATE cnotif SET seen = 1 WHERE uid = ? AND seen = 0").bind(uid).run();
+    return J({ ok: true });
+  }
+  if (sub === "notif/prefs") {
+    const np = {};
+    ["like", "love", "comment", "reshare", "follow", "request"].forEach((k) => { if (body.np && body.np[k] === false) np[k] = 0; });
+    await DB.prepare("INSERT OR IGNORE INTO cprofile (uid) VALUES (?)").bind(uid).run();
+    await DB.prepare("UPDATE cprofile SET np = ? WHERE uid = ?").bind(JSON.stringify(np), uid).run();
+    return J({ ok: true });
+  }
+  return J({ error: "Not found" }, 404);
 }
 // ---- Email (HTTPS API only: SendGrid, or Resend when the key starts with re_). Keys come from environment variables, never from code. ----
 const MAIL_RE = /^[^\s@<>"]{1,64}@[^\s@<>"]{1,255}\.[a-z]{2,}$/i;
@@ -2078,9 +2436,10 @@ async function authHandle(request, url, env, ctx) {
       if (me) { const m = await env.DB.prepare("SELECT kind FROM reactions WHERE mt = ? AND id = ? AND uid = ?").bind(mt, id, me).first(); mine = m ? m.kind : 0; }
       return authJson({ like, love, mine });
     }
-    if (path.indexOf("/api/acct/") !== 0) return authJson({ error: "Not found" }, 404);
+    if (path.indexOf("/api/acct/") !== 0 && path.indexOf("/api/community/") !== 0 && path.indexOf("/api/supporter/") !== 0) return authJson({ error: "Not found" }, 404);
     const uid = await authUid(env, request);
     if (!uid) return authJson({ error: "Session expired. Please sign in again." }, 401);
+    if (path.indexOf("/api/acct/") !== 0) return communityApi(path, body, env, uid, ctx, request);
     if (path === "/api/acct/mail-event" && request.method === "POST") {
       const me = await env.DB.prepare("SELECT email FROM users WHERE id = ?").bind(uid).first();
       if (!me || roleFor(env, me.email) !== "admin") return authJson({ error: "Not allowed." }, 403);
@@ -2513,7 +2872,6 @@ const MOD_REASONS = { harassment: "Harassment or hate", spam: "Spam or advertisi
 // status of a sanction row right now: a suspension whose date has passed counts as active again
 function sanctionNow(r) {
   if (!r || !r.status) return "active";
-  if (r.status === "suspended" && r.until && Number(r.until) < Date.now()) return "active";
   if (r.status === "muted" && r.until && Number(r.until) < Date.now()) return "active";
   return r.status;
 }
@@ -2589,18 +2947,23 @@ function wallPage() {
 }
 function legalPage(kind) {
   const priv = kind === "privacy";
+  const legal = kind === "legal";
   const B = BRAND;
-  const body = priv
+  const body = legal
+    ? "<h1>Legal and Takedown</h1>\n<p>" + B + " does not host any media files. Streams and metadata come from online sources, TMDB and installed plugins. We do not own or control those sources.</p>\n<h2>Rights holders</h2>\n<p>If you own rights to a work and believe a link or listing should not appear, email boacinema001@gmail.com with: the title and where it appears, a way to contact you, and a statement that you are the rights holder or authorised to act for them. We review every request and act on valid ones promptly.</p>\n<h2>Support is optional</h2>\n<p>" + B + " never charges for streams. Optional support unlocks nothing you need to watch. If nobody supports the site, it stays as it is. Any support goes into keeping the site stable and stronger.</p>\n<h2>Community</h2>\n<p>Posts that break the rules can be hidden, and accounts that abuse the service can be muted, suspended or blocked by the team.</p>\n<h2>Other concerns</h2>\n<p>For privacy, account or safety questions, write to the same address.</p>"
+    : priv
     ? `<h1>Privacy Policy</h1>
 <p>${B} does not host any media files. Streams and metadata come from online sources.</p>
 <h2>Why You sign in & What We Store</h2>
 <p>Purpose of Signing In: Guests may browse the catalog only. Signing in enables you to sync your watchlist/library across devices and access saved offline downloads in the app.</p>
 <p>Minimal Personal Info: Please do not enter real personal details (such as your real name, legal identity, phone number, or sensitive info). Email is the only personal field used for your account (alongside a hashed password we cannot read).
 </p>
-<p>No Password Reset: We do not offer password resets—if you forget your password, you will need to create a new account.</p>
+<p>Password Reset: If you forget your password, use Forgot password on the sign in screen. We email a one-time link (valid for 15 minutes) to your account email.</p>
 <p>Watchlist & Offline Cache: Your synced watchlist/progress is stored for your account, and downloaded media is cached locally on your device for in-app offline playback.</p>
 <h2>What we do not do</h2>
-<p>We do not sell your data, and we do not send marketing email. We do not currently send any email at all.</p>
+<p>We do not sell your data, and we do not send marketing email. We email you only for account purposes: a welcome message, password reset links, and occasional account notices.</p>
+<h2>Community</h2>
+<p>If you use Community, your display name, posts, comments, reactions and requests are visible to other signed in users. Your private watchlist and activity are not shown to others unless you choose to share. Reported posts may be hidden and staff may review them.</p>
 <h2>Ads and third parties</h2>
 <p>Third-party ad networks and external stream/metadata providers may use their own cookies, identifiers, or policies outside our control..</p>
 <h2>Deleting your data</h2>
@@ -2622,7 +2985,7 @@ function legalPage(kind) {
 <p>To the extent allowed by law, ${B} is not liable for losses arising from use of the service.</p>
 <h2>Changes</h2>
 <p>We may update these terms. Continued use means you accept the updated terms.</p>`;
-  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${priv ? "Privacy Policy" : "Terms of Use"} · ${B}</title><style>body{margin:0;background:#0a0a0a;color:#e4e4e7;font:16px/1.65 -apple-system,system-ui,Segoe UI,Roboto,sans-serif;padding:max(22px,env(safe-area-inset-top)) 20px 60px}main{max-width:680px;margin:0 auto}h1{font-size:28px;color:#fff;margin:8px 0 14px}h2{font-size:17px;color:#fff;margin:26px 0 6px}p{margin:0 0 10px;color:#c4c4c9}a{color:#fff}.nav{margin-bottom:18px;font-size:14px}</style></head><body><main><div class="nav"><a href="/app">&larr; Back to ${B}</a> &nbsp;·&nbsp; <a href="${priv ? "/terms" : "/privacy"}">${priv ? "Terms of Use" : "Privacy Policy"}</a></div>${body}</main></body></html>`;
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${legal ? "Legal and Takedown" : priv ? "Privacy Policy" : "Terms of Use"} · ${B}</title><style>body{margin:0;background:#0a0a0a;color:#e4e4e7;font:16px/1.65 -apple-system,system-ui,Segoe UI,Roboto,sans-serif;padding:max(22px,env(safe-area-inset-top)) 20px 60px}main{max-width:680px;margin:0 auto}h1{font-size:28px;color:#fff;margin:8px 0 14px}h2{font-size:17px;color:#fff;margin:26px 0 6px}p{margin:0 0 10px;color:#c4c4c9}a{color:#fff}.nav{margin-bottom:18px;font-size:14px}</style></head><body><main><div class="nav"><a href="/app">&larr; Back to ${B}</a> &nbsp;·&nbsp; <a href="${priv ? "/terms" : "/privacy"}">${priv ? "Terms of Use" : "Privacy Policy"}</a></div>${body}</main></body></html>`;
   return new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=3600" } });
 }
 
@@ -5172,6 +5535,125 @@ button:focus-visible,a:focus-visible,input:focus-visible{outline:2px solid rgba(
 .dloff span{flex:1;min-width:0}
 .dloff button{border:0;border-radius:999px;background:rgba(255,255,255,.14);color:#fff;font:inherit;font-size:12px;font-weight:800;padding:8px 14px}
 @media (max-width:380px){#v-lib .dlth,#dlpg .dlth{width:104px;height:60px}}
+/* ---- v.93: Community mode ---- */
+#modesw{position:absolute;top:calc(var(--sat) + 58px);left:14px;z-index:7;display:flex;padding:3px;border-radius:999px;background:rgba(20,20,22,.62);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);border:1px solid rgba(255,255,255,.12)}
+#modesw button{border:0;background:none;color:#d4d4d8;font:inherit;font-size:12px;font-weight:800;letter-spacing:.02em;padding:6px 14px;border-radius:999px}
+#modesw button.on{background:var(--accent);color:var(--on-accent)}
+#cm{position:fixed;inset:0;z-index:55;background:var(--bg);display:none;flex-direction:column}
+#cm.on{display:flex}
+body.cmode{overflow:hidden}
+#cmh{display:flex;align-items:center;gap:8px;padding:calc(var(--sat) + 10px) 14px 10px;background:rgba(14,14,16,.82);-webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px);border-bottom:1px solid var(--line);flex:none}
+#cmh b{flex:1;font-size:20px;font-weight:800;letter-spacing:-.01em;color:#fff;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#cmh button{border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.08);color:#fff;font:inherit;font-size:12.5px;font-weight:800;border-radius:999px;height:36px;padding:0 14px;position:relative}
+#cmback{width:36px;padding:0!important;font-size:22px!important;line-height:1}
+#cmbell{width:36px;padding:0!important;font-size:16px!important}
+#cmdot{position:absolute;top:-4px;right:-4px;min-width:17px;height:17px;border-radius:9px;background:var(--accent);color:var(--on-accent);font-size:10px;font-style:normal;font-weight:800;display:none;align-items:center;justify-content:center;padding:0 4px}
+#cmb{flex:1;overflow-y:auto;overflow-x:hidden;-webkit-overflow-scrolling:touch;padding:14px 14px calc(96px + env(safe-area-inset-bottom));width:100%;max-width:680px;margin:0 auto;box-sizing:border-box}
+#cmnav{position:absolute;left:50%;transform:translateX(-50%);bottom:calc(12px + env(safe-area-inset-bottom));display:flex;gap:4px;padding:6px;width:min(92%,420px);border-radius:26px;background:rgba(18,18,20,.78);-webkit-backdrop-filter:blur(26px) saturate(160%);backdrop-filter:blur(26px) saturate(160%);border:1px solid rgba(255,255,255,.1);box-shadow:0 12px 36px rgba(0,0,0,.55)}
+.cmni{flex:1;border:0;background:none;color:#a1a1aa;font:inherit;font-size:11px;font-weight:700;display:flex;flex-direction:column;align-items:center;gap:3px;padding:8px 4px;border-radius:20px}
+.cmni svg{width:22px;height:22px}
+.cmni.on{color:#fff;background:rgba(255,255,255,.12)}
+.cmnote{padding:26px 10px;text-align:center;color:var(--muted);font-size:14px}.cmnote.sm{padding:10px}
+.cmsub{color:var(--muted);font-size:13px;margin:4px 0 12px;line-height:1.45}
+.cmbtn{border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.09);color:#fff;font:inherit;font-size:14px;font-weight:800;border-radius:999px;padding:12px 20px}
+.cmbtn.pri{background:var(--accent);color:var(--on-accent);border-color:transparent}
+.cmbtn.sm{padding:8px 14px;font-size:12.5px}.cmbtn:disabled{opacity:.55}
+.cmpost,.cmcomp,.cmsec,.cmprof,.cmsupcard{border-radius:20px;border:1px solid var(--line);background:linear-gradient(180deg,rgba(255,255,255,.07),rgba(255,255,255,.03));padding:13px 14px;margin:0 0 12px}
+.cmcomp textarea,.cminp{width:100%;box-sizing:border-box;background:rgba(0,0,0,.35);border:1px solid var(--line);border-radius:14px;color:#fff;font:inherit;font-size:15px;padding:11px 12px;resize:none}
+.cmrow2{display:flex;align-items:center;gap:10px;margin-top:9px}.cmcnt{flex:1;text-align:right;font-size:12px;color:var(--muted)}
+.cmerr{color:#ff6b6b;font-size:13px;margin:6px 0 0}.cmerr:empty{display:none}
+.cmpills,.cmchips{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 12px;align-items:center}
+.cmpill{border:1px solid var(--line);background:rgba(255,255,255,.06);color:#fff;border-radius:999px;padding:8px 15px;font:inherit;font-size:13px;font-weight:700}
+.cmpill.sel{background:var(--accent);color:var(--on-accent);border-color:transparent}
+.cmrqtop{display:flex;align-items:flex-start;gap:10px}.cmrqtop .cmpills{flex:1}
+.cmhd{display:flex;align-items:center;gap:10px;margin-bottom:8px}
+.cmav{flex:none;width:38px;height:38px;border-radius:50%;display:flex;align-items:center;justify-content:center;color:#fff;font-weight:800;font-size:16px}
+.cmav.big{width:72px;height:72px;font-size:30px;margin:0 auto 8px}
+.cmnm{flex:1;min-width:0}.cml1{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.cmtm{font-size:12px;color:var(--muted)}
+.cmlink{background:none;border:0;color:#fff;font:inherit;padding:0;text-align:left}.cmlink.b{font-weight:800;font-size:14.5px}
+.cmmenu{border:0;background:none;color:#a1a1aa;font-size:20px;padding:4px 8px}
+.cmbd{margin:0 0 9px;white-space:pre-wrap;word-wrap:break-word;overflow-wrap:anywhere;color:#e4e4e7;font-size:15px;line-height:1.5}
+.cmbd.mut{color:var(--muted)}
+.cmrs{font-size:12.5px;color:var(--muted);margin-bottom:8px}
+.cmq{border:1px solid var(--line);border-radius:16px;padding:11px 12px;background:rgba(0,0,0,.2)}
+.cmchip{display:inline-flex;align-items:center;gap:7px;max-width:100%;border:1px solid rgba(var(--accent-rgb),.5);background:rgba(var(--accent-rgb),.14);color:#fff;font:inherit;font-size:13px;font-weight:700;border-radius:999px;padding:6px 13px 6px 9px;margin:0 0 8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cmchip.fav{padding-right:6px}.cmic{font-size:10px;opacity:.85}
+.cmx{border:0;background:rgba(255,255,255,.14);color:#fff;border-radius:50%;width:22px;height:22px;font-size:14px;line-height:1;padding:0;margin-left:4px}
+.cmchiphost{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:8px}
+.cmacts{display:flex;gap:6px;flex-wrap:wrap}
+.cmact{display:inline-flex;align-items:center;gap:6px;border:0;background:rgba(255,255,255,.07);color:#d4d4d8;border-radius:999px;font:inherit;font-size:13px;font-weight:700;padding:7px 13px;min-height:34px}
+.cmact.on{background:rgba(var(--accent-rgb),.28);color:#fff}.cmact.dng{color:#ff6b6b}
+.cmsup{display:inline-block;font-size:10.5px;font-weight:800;letter-spacing:.04em;padding:2px 8px;border-radius:999px;background:linear-gradient(135deg,#f6d365,#fda085);color:#3a2300}
+.cmsup.big{font-size:13px;padding:5px 12px}
+.cmstaff,.cmtag{font-size:10.5px;font-weight:800;letter-spacing:.04em;text-transform:uppercase;padding:2px 8px;border-radius:999px;background:var(--accent);color:var(--on-accent)}
+.cmtag{background:rgba(255,255,255,.12);color:#fff}.cmtag.st.planned{background:#2563eb}.cmtag.st.done{background:#16a34a}.cmtag.st.declined{background:#6b7280}.cmtag.report{background:#b45309}
+.cmprof{text-align:center}.cmpn1{display:flex;gap:8px;justify-content:center;align-items:center;margin-bottom:6px}.cmpn1 b{font-size:20px;color:#fff}
+.cmbio{margin:4px 0 10px;color:#d4d4d8;font-size:14px}
+.cmstats{display:flex;justify-content:center;gap:10px;margin:10px 0}
+.cmstat{border:0;background:rgba(255,255,255,.07);border-radius:14px;padding:9px 16px;color:#fff;font:inherit;min-width:84px}.cmstat b{display:block;font-size:17px}.cmstat span{font-size:12px;color:var(--muted)}
+.cmh3{font-size:14px;font-weight:800;color:#fff;margin:2px 0 10px}
+.cmlbl{display:block;font-size:12.5px;font-weight:800;color:#d4d4d8;margin:14px 0 8px;letter-spacing:.02em}
+.cmg{font-size:12.5px;font-weight:700;padding:5px 12px;border-radius:999px;background:rgba(255,255,255,.1);color:#fff}
+.cmactrow{display:flex;align-items:center;gap:8px;width:100%}
+.cmsw{display:flex;align-items:center;gap:12px;padding:10px 0;border-top:1px solid var(--line)}
+.cmsw .in{flex:1;min-width:0}.cmsw b{display:block;font-size:14px;color:#fff}.cmsw span{font-size:12px;color:var(--muted)}
+.cmsw input{position:absolute;opacity:0;pointer-events:none}
+.cmtg{flex:none;width:46px;height:28px;border-radius:14px;background:rgba(255,255,255,.18);position:relative;transition:background .2s}
+.cmtg::after{content:"";position:absolute;top:3px;left:3px;width:22px;height:22px;border-radius:50%;background:#fff;transition:transform .2s}
+.cmsw input:checked+.cmtg{background:var(--accent)}.cmsw input:checked+.cmtg::after{transform:translateX(18px)}
+.cmsupcard{filter:grayscale(1);opacity:.85}.cmsupcard.on{filter:none;opacity:1;border-color:rgba(246,211,101,.5)}
+.cmsupcard p{color:#d4d4d8;font-size:13.5px;margin:10px 0}
+.cmcode{font:800 26px/1.2 ui-monospace,Menlo,monospace;letter-spacing:.12em;text-align:center;padding:16px;border-radius:14px;background:rgba(255,255,255,.08);color:#fff;user-select:all}
+.cmcover{margin:8px 0 4px}.cmcv{padding:9px 12px;border-radius:12px;background:rgba(255,255,255,.06);margin:0 0 6px;font-size:13.5px;color:#e4e4e7}
+.cmmore{display:block;width:100%;margin:6px 0 0;padding:13px;border-radius:14px;border:1px solid var(--line);background:rgba(255,255,255,.06);color:#fff;font:inherit;font-weight:700}
+.cmblock{padding:30px 10px;text-align:center}.cmblock b{font-size:20px;color:#fff}.cmblock p{color:#d4d4d8;line-height:1.5}.cmblock .cmbtn{display:block;width:100%;max-width:300px;margin:10px auto 0}
+#cmsh{position:fixed;inset:0;z-index:58;display:flex;align-items:flex-end;justify-content:center}
+.cmbd2{position:absolute;inset:0;background:rgba(0,0,0,.6)}
+.cmpn{position:relative;width:100%;max-width:560px;max-height:84vh;display:flex;flex-direction:column;background:#141416;border:1px solid var(--line);border-radius:24px 24px 0 0;padding-bottom:env(safe-area-inset-bottom)}
+.cmph{display:flex;align-items:center;padding:14px 16px 8px}.cmph b{flex:1;font-size:17px;color:#fff}
+.cmph button{border:0;background:rgba(255,255,255,.1);color:#fff;border-radius:50%;width:32px;height:32px;font-size:20px;line-height:1}
+.cmpb{padding:4px 16px 18px;overflow-y:auto}
+.cmrow{display:flex;align-items:center;gap:12px;width:100%;border:0;background:none;color:#fff;font:inherit;text-align:left;padding:10px 4px;border-bottom:1px solid var(--line)}
+.cmrow .in{flex:1;min-width:0}.cmrow b{display:block;font-size:14.5px}.cmrow .in span{font-size:12px;color:var(--muted)}
+.cmrow.unread{background:rgba(var(--accent-rgb),.1);border-radius:12px}
+.cmnic{font-size:20px;width:34px;text-align:center}
+.cmpo{flex:none;width:40px;height:58px;border-radius:8px;background:#222;overflow:hidden}.cmpo img{width:100%;height:100%;object-fit:cover}
+.cmopt{display:block;width:100%;text-align:left;border:0;background:rgba(255,255,255,.07);color:#fff;font:inherit;font-size:15px;font-weight:700;padding:14px;border-radius:14px;margin:0 0 8px}.cmopt.dng{color:#ff6b6b}
+.cmcm{display:flex;gap:10px;padding:8px 0;align-items:flex-start}.cmcm .in{flex:1;min-width:0}.cmcm .cmbd{margin:2px 0 0;font-size:14px}
+.cmsend{display:flex;gap:8px;margin-top:10px}
+@media (min-width:900px){#cmb{padding-top:20px}}
+
+
+/* v.98: saved-title info sheet, settings page, pause on cards */
+.dlic{position:relative;height:170px;border-radius:16px;overflow:hidden;background:#18181b;margin:0 0 12px}
+.dlic img{position:absolute!important;inset:0;width:100%!important;height:100%!important;max-width:none!important}
+.dlic .dlph{position:absolute;inset:0}
+.dlit{font-size:19px;font-weight:800;letter-spacing:-.01em;color:#fff;margin:0 0 4px}
+.dlis{font-size:13px;color:var(--muted);margin:0 0 8px}
+.dlio{font-size:14px;line-height:1.5;color:#d4d4d8;margin:0 0 12px;max-height:150px;overflow-y:auto}
+.dlia{display:flex;gap:8px;flex-wrap:wrap;margin-top:6px}
+.dlia button{flex:1;min-width:110px;border:0;border-radius:999px;padding:12px 14px;font:inherit;font-size:14px;font-weight:800;background:rgba(255,255,255,.12);color:#fff}
+.dlia button.pri{background:var(--accent,#fff);color:#000}
+.dlia button.dng{background:rgba(239,68,68,.16);color:#fca5a5}
+.dlq{margin:0}.dlq .dloff{margin-top:10px}
+.dlgrp .dlact{display:flex;align-items:center;margin-left:auto;padding-left:6px}
+#setpg{position:fixed;inset:0;z-index:52;display:none;flex-direction:column;background:var(--bg)}
+#setpg.open{display:flex}
+#seth{display:flex;align-items:center;gap:10px;padding:calc(var(--sat) + 10px) 14px 10px;background:rgba(14,14,16,.82);-webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px);border-bottom:1px solid var(--line);flex:none}
+#seth b{flex:1;font-size:20px;font-weight:800;color:#fff}
+#seth button{border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.08);color:#fff;font:inherit;font-size:20px;font-weight:800;border-radius:999px;height:36px;width:40px}
+#setb{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:4px 0 calc(40px + env(safe-area-inset-bottom));width:100%;max-width:680px;margin:0 auto;box-sizing:border-box}
+#setb .megrp .li span{color:var(--muted);font-weight:500;font-size:14px}
+.mesm{margin-top:6px}
+/* v.95: thumbnails always fill their box; buttons stack so nothing spills off the card */
+#v-lib .dlth img,#dlpg .dlth img{position:absolute!important;inset:0;width:100%!important;height:100%!important;max-width:none!important;border-radius:0!important;box-shadow:none!important;display:block}
+#v-lib .dlth img.dlcov,#dlpg .dlth img.dlcov{object-fit:cover!important;object-position:center 25%}
+#v-lib .dlth img.dlfit,#dlpg .dlth img.dlfit{object-fit:contain!important;z-index:1}
+#v-lib .dlth img.dlbg,#dlpg .dlth img.dlbg{object-fit:cover!important;filter:blur(14px) brightness(.55);transform:scale(1.35)}
+.dlplay{z-index:2}
+.dlcard .dlact{flex-direction:column;align-items:center;gap:6px}
+.dlcard .dlrm{padding:6px 12px}
 </style>
 </head>
 <body>
@@ -5562,6 +6044,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
 </div>
 <div id="v-home" class="view on">
   <button id="brand" aria-label="Boa Cinema"><b>Boa</b>-cinema</button>
+  <div id="modesw" role="tablist" aria-label="Mode"><button id="mdc" class="on" role="tab" type="button">Cinema</button><button id="mdm" role="tab" type="button">Community</button></div>
   <form id="tsform" role="search" autocomplete="off"><input id="tsearch" type="search" placeholder="Search movies/ TV shows" aria-label="Search movies and TV shows" enterkeyhint="search" autocomplete="off"><button type="submit" aria-label="Search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/></svg></button></form>
   <button id="bell" aria-label="Notices" aria-haspopup="dialog" aria-expanded="false" aria-controls="npop"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9a6 6 0 0 1 12 0c0 6 2.5 7.5 2.5 7.5h-17S6 15 6 9z"/><path d="M10 20a2 2 0 0 0 4 0"/></svg><i class="bdot"></i></button>
   <div id="hero" class="sk">
@@ -5611,6 +6094,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
 
 <div id="v-me" class="view"></div>
 
+<div id="cm" role="region" aria-label="Community"><div id="cmh"><button id="cmback" type="button" aria-label="Back" style="display:none">‹</button><b id="cmt">Feed</b><button id="cmbell" type="button" aria-label="Notifications">🔔<i id="cmdot"></i></button><button id="cmexit" type="button">Cinema</button></div><div id="cmb"></div><nav id="cmnav" aria-label="Community"></nav></div>
 <nav id="nav" aria-label="Main">
   <button class="ni on" data-tab="home"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 3.1 3 10.4V21h6.5v-6h5v6H21V10.4z"/></svg>Home</button>
   <button class="ni" data-tab="search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/></svg>Search</button>
@@ -7147,7 +7631,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     el.appendChild(box);
   }
   function closeAuth() { var el = $("authpg"); if (el) { el.className = ""; el.textContent = ""; } }
-  function acctCard(sess) {
+  function acctCard(sess, nolinks) {
     var c = h("div", "acd");
     if (!sess) {
       var t = h("h4", null, ACC ? (ACC.name || "Account") : "Sign in to watch");
@@ -7168,8 +7652,9 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
       btn("Sign in", "", function () { openAuth("login"); });
     }
     c.appendChild(row);
+    if (nolinks) return c;
     var lk = h("div", "lk");
-    [["Terms", "/terms"], ["Privacy", "/privacy"]].forEach(function (l) {
+    [["Terms", "/terms"], ["Privacy", "/privacy"], ["Legal", "/legal"]].forEach(function (l) {
       var a = document.createElement("a"); a.href = l[1]; a.target = "_blank"; a.rel = "noopener"; a.textContent = l[0]; lk.appendChild(a);
     });
     c.appendChild(lk);
@@ -7179,6 +7664,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
   // ================= offline downloads: stored in IndexedDB (never in the phone's Downloads or Gallery) =================
   // Admin / moderator first (DOWNLOADS_ENABLED_FOR_USERS on the Worker decides when regular signed-in users get it).
   var DLU = "@@DLU@@" === "1";
+  var DETAILQ = null;
   var DL = { edit: 0, exp: {}, items: {}, act: "", ctl: null, db: null, init: null, tick: 0, test: null, auto: 0, stop: "", tab: "list", sec: {}, open: 0 };
   var DLCH = 2097152;
   function fmtB(n) {
@@ -8017,13 +8503,47 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     b.onclick = function (ev) { ev.stopPropagation(); fn(); };
     return b;
   }
+  // a saved title opens its information first; playing is one tap away
+  function dlInfo(it) {
+    if (!it) return;
+    cmSheet(it.mt === "tv" ? "Saved episode" : "Saved movie", function (bx, close) {
+      var cv = h("div", "dlic"), src = it.bimg || it.pimg;
+      if (src) {
+        if (!it.bimg) { var bg = h("img", "dlbg"); bg.alt = ""; bg.src = src; cv.appendChild(bg); }
+        var im = h("img", it.bimg ? "dlcov" : "dlfit"); im.alt = ""; im.src = src; cv.appendChild(im);
+      } else cv.appendChild(h("div", "dlph"));
+      bx.appendChild(cv);
+      bx.appendChild(h("div", "dlit", it.mt === "tv" ? (it.title || "Series") : (it.title || "Video")));
+      var sub = [];
+      if (it.mt === "tv") sub.push("Season " + (it.s || 1) + " \u2022 Episode " + (it.e || 1) + (it.en ? " \u2022 " + it.en : ""));
+      sub.push(fmtB(it.total || it.bytes));
+      if (it.q) sub.push(it.q + "p");
+      if (it.sub) sub.push("subtitles");
+      var left = dlLeft(it); if (left) sub.push(left);
+      bx.appendChild(h("div", "dlis", sub.join(" \u2022 ")));
+      bx.appendChild(h("p", "dlio", it.ov || "No synopsis saved for this title yet. It fills in the next time you are online."));
+      var row = h("div", "dlia");
+      var ready = dlReady(it);
+      if (ready) {
+        row.appendChild(dlBtn(it.pos > 10 && !it.fin ? "Resume" : "Play", "pri", function () { close(); dlPlay(it); }));
+      }
+      if (navigator.onLine !== false && it.tid) row.appendChild(dlBtn("More details", "", function () { close(); try { if (DL.open) closeDL(); } catch (e) {} openTitle(it.mt, it.tid); }));
+      var del = dlBtn("Remove", "dng", function () {});
+      dlSure(del, "", function () { close(); dlRemove(it.id); });
+      row.appendChild(del);
+      bx.appendChild(row);
+    });
+  }
   function dlRow(it, ep, tag) {
     var ready = dlReady(it);
     var r = h("div", "dlrow dlcard" + (ep ? " dlep" : "") + (ready ? " rdy" : "") + (tag ? " tg-" + tag : ""));
     if (!ep) {
       var th = h("div", "dlth");
       var src = it.bimg || it.pimg;
-      if (src) { var im = h("img"); im.alt = ""; im.src = src; th.appendChild(im); } else th.appendChild(h("div", "dlph"));
+      if (src) {
+        if (!it.bimg) { var bg = h("img", "dlbg"); bg.alt = ""; bg.src = src; th.appendChild(bg); }
+        var im = h("img", it.bimg ? "dlcov" : "dlfit"); im.alt = ""; im.src = src; th.appendChild(im);
+      } else th.appendChild(h("div", "dlph"));
       if (ready) th.appendChild(h("span", "dlplay", "▶"));
       r.appendChild(th);
     } else r.appendChild(h("div", "dlnum", String(it.e || 1)));
@@ -8072,7 +8592,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
       }
     }
     r.appendChild(act);
-    if (ready) r.onclick = function () { dlPlay(it); };
+    if (ready) r.onclick = function () { dlInfo(it); };
     return r;
   }
   // ---- synopses: saved on the record when queued; older records are filled in quietly when online (video chunks are never touched) ----
@@ -8124,6 +8644,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     })();
   }
   function dlPaint() {
+    if (DETAILQ) { try { DETAILQ(); } catch (e) {} }
     if (tab === "lib" && LIBVIEW === "dl") paintLibDL();
     if (!DL.open) return;
     var S = DL.sec;
@@ -11683,6 +12204,643 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     };
   });
 
+  // ---------- COMMUNITY mode: its own state and API. It never touches the player, watch parties, downloads or offline files. ----------
+  var CM = { on: false, tab: "feed", ftab: "latest", me: null, posts: [], more: false, rq: "public", sus: false, poll: 0, sync: 0 };
+  var CM_TABS = [["feed", "Feed", "M4 5h16v11H8l-4 4z"], ["req", "Requests", "M12 3v18M3 12h18"], ["me", "My Account", "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4 21a8 8 0 0 1 16 0"]];
+  var CM_GENRES = ["Action", "Adventure", "Animation", "Anime", "Comedy", "Crime", "Documentary", "Drama", "Family", "Fantasy", "Horror", "Mystery", "Romance", "Sci-Fi", "Thriller", "War"];
+  var CM_NP = [["like", "Likes"], ["love", "Loves"], ["comment", "Comments"], ["reshare", "Reshares"], ["follow", "New followers"], ["request", "Request updates"]];
+  function cmApi(path, body, cb) {
+    if (navigator.onLine === false) { cb({ s: 0, m: "You are offline. Community needs internet. Your saved downloads still play." }, null); return; }
+    acctApi(path, body || {}, function (e, j) {
+      if (e && e.s === 403 && /suspended/i.test(e.m || "")) { cmSuspended(e.m); return; }
+      cb(e, j);
+    });
+  }
+  function cmAgo(ms) {
+    var s = Math.max(1, Math.round((Date.now() - ms) / 1000));
+    if (s < 60) return "just now";
+    var m = Math.round(s / 60); if (m < 60) return m + "m";
+    var hh = Math.round(m / 60); if (hh < 24) return hh + "h";
+    var d = Math.round(hh / 24); if (d < 30) return d + "d";
+    try { return new Date(ms).toLocaleDateString(undefined, { day: "numeric", month: "short" }); } catch (e) { return ""; }
+  }
+  function cmBody() { return $("cmb"); }
+  function cmTitle(t, back) {
+    $("cmt").textContent = t;
+    $("cmback").style.display = back ? "" : "none";
+    $("cmback").onclick = back || null;
+  }
+  function cmModeSync() {
+    var on = CM.on;
+    $("mdc").className = on ? "" : "on"; $("mdm").className = on ? "on" : "";
+  }
+  function cmNote(txt, cls) { return h("div", "cmnote" + (cls ? " " + cls : ""), txt); }
+  function cmSuspended(msg) {
+    CM.sus = true;
+    var b = cmBody(); b.textContent = "";
+    var bx = h("div", "cmblock");
+    bx.appendChild(h("b", null, "Community is closed for now"));
+    bx.appendChild(h("p", null, msg || "Your account is suspended. Open Profile to read why and to appeal. Your saved downloads still play."));
+    var a = h("button", "cmbtn pri", "Back to Cinema"); a.type = "button"; a.onclick = cmLeave; bx.appendChild(a);
+    var d = h("button", "cmbtn", "Open my downloads"); d.type = "button"; d.onclick = function () { cmLeave(); LIBVIEW = "dl"; showTab("lib"); }; bx.appendChild(d);
+    b.appendChild(bx);
+    $("cmnav").style.display = "none"; $("cmbell").style.display = "none";
+  }
+  function cmEnter() {
+    if (!canWatch()) { needAuth("Sign in to join the Community."); return; }
+    if (CM.on) return;
+    CM.on = true; CM.sus = false;
+    document.body.classList.add("cmode"); $("cm").className = "on";
+    $("cmnav").style.display = ""; $("cmbell").style.display = "";
+    cmModeSync(); cmNavDraw();
+    var b = cmBody(); b.textContent = ""; b.appendChild(cmNote("Loading..."));
+    cmApi("/api/community/me", {}, function (e, j) {
+      if (!CM.on) return;
+      if (e) { b.textContent = ""; b.appendChild(cmNote(e.m)); var rb = h("button", "cmbtn", "Try again"); rb.type = "button"; rb.onclick = function () { CM.on = false; cmEnter(); }; b.appendChild(rb); return; }
+      CM.me = j; cmDot(j.unread); cmShow(CM.tab); cmSyncMaybe(); cmPollStart();
+    });
+  }
+  function cmLeave() {
+    CM.on = false;
+    document.body.classList.remove("cmode"); $("cm").className = "";
+    try { var s = $("cmsh"); if (s) s.remove(); } catch (e) {}
+    cmModeSync();
+  }
+  function cmDot(n) { var d = $("cmdot"); d.textContent = n > 9 ? "9+" : String(n || ""); d.style.display = n > 0 ? "" : "none"; }
+  function cmPollStart() {
+    if (CM.poll) return;
+    CM.poll = setInterval(function () {
+      if (!CM.on || CM.sus || document.hidden || navigator.onLine === false) return;
+      cmApi("/api/community/notif/count", {}, function (e, j) { if (!e && j) cmDot(j.unread); });
+    }, 90000);
+  }
+  // public copies of the watchlist / recent activity are pushed only when the user turned them on
+  function cmSyncMaybe(force) {
+    var me = CM.me;
+    if (!me || (!me.wlpub && !me.actpub)) return;
+    var last = +lsGet("boa_cmsync", "0");
+    if (!force && Date.now() - last < 1800000) return;
+    var o = {};
+    if (me.wlpub) o.wl = LIB.slice(0, 40).map(function (x) { return { mt: x.m, id: x.i, t: x.t, p: x.p && x.p.charAt(0) === "/" ? x.p : "" }; });
+    if (me.actpub) o.act = WATCH.slice(0, 10).map(function (w) { return { mt: w.m, id: w.i, t: w.t, p: w.p && w.p.charAt(0) === "/" ? w.p : "", at: w.a || Date.now() }; });
+    lsSet("boa_cmsync", String(Date.now()));
+    cmApi("/api/community/me/sync", o, function () {});
+  }
+  function cmNavDraw() {
+    var nv = $("cmnav"); nv.textContent = "";
+    CM_TABS.forEach(function (t) {
+      var b = h("button", "cmni" + (CM.tab === t[0] ? " on" : "")); b.type = "button"; b.setAttribute("data-t", t[0]);
+      b.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="' + t[2] + '"/></svg>';
+      b.appendChild(document.createTextNode(t[1]));
+      b.onclick = function () { cmShow(t[0]); };
+      nv.appendChild(b);
+    });
+  }
+  function cmShow(t) {
+    if (CM.sus) return;
+    CM.tab = t; cmNavDraw();
+    $("cmb").scrollTop = 0;
+    if (t === "feed") cmFeed(); else if (t === "req") cmReq(); else cmMine();
+  }
+  // ----- generic bottom sheet -----
+  function cmSheet(title, build) {
+    var old = $("cmsh"); if (old) old.remove();
+    var ov = h("div"); ov.id = "cmsh";
+    var bd = h("div", "cmbd2"); ov.appendChild(bd);
+    var pn = h("div", "cmpn");
+    var hd = h("div", "cmph"); hd.appendChild(h("b", null, title));
+    var x = h("button", null, "×"); x.type = "button"; x.setAttribute("aria-label", "Close"); hd.appendChild(x);
+    pn.appendChild(hd);
+    var bx = h("div", "cmpb"); pn.appendChild(bx); ov.appendChild(pn);
+    var host = document.fullscreenElement || document.webkitFullscreenElement || document.body;
+    host.appendChild(ov);
+    function close() { try { ov.remove(); } catch (e) {} }
+    bd.onclick = close; x.onclick = close;
+    build(bx, close);
+    return close;
+  }
+  function cmPickTitle(cb) {
+    cmSheet("Pick a movie or series", function (bx, close) {
+      var inp = document.createElement("input"); inp.type = "search"; inp.placeholder = "Search a title"; inp.className = "cminp"; inp.autocomplete = "off";
+      bx.appendChild(inp);
+      var res = h("div", "cmres"); bx.appendChild(res);
+      var tm = 0, seq = 0;
+      function go() {
+        var v = inp.value.trim();
+        if (v.length < 2) { res.textContent = ""; return; }
+        var my = ++seq; res.textContent = ""; res.appendChild(cmNote("Searching..."));
+        api("/api/search?q=" + encodeURIComponent(v)).then(function (list) {
+          if (my !== seq) return;
+          res.textContent = "";
+          if (!list.length) { res.appendChild(cmNote("No results.")); return; }
+          list.slice(0, 12).forEach(function (m) {
+            var r = h("button", "cmrow"); r.type = "button";
+            var im = h("div", "cmpo"); if (m.p) { var i2 = h("img"); i2.alt = ""; i2.src = imgUrl(m.p, "w92"); im.appendChild(i2); }
+            r.appendChild(im);
+            var tx = h("div", "in"); tx.appendChild(h("b", null, m.t)); tx.appendChild(h("span", null, (m.mt === "tv" ? "Series" : "Movie") + (m.y ? " • " + m.y : "")));
+            r.appendChild(tx);
+            r.onclick = function () { close(); cb({ mt: m.mt, id: String(m.id), t: m.t, p: m.p && m.p.charAt(0) === "/" ? m.p : "" }); };
+            res.appendChild(r);
+          });
+        }).catch(function () { if (my === seq) { res.textContent = ""; res.appendChild(cmNote("Search failed. Check your connection.")); } });
+      }
+      inp.oninput = function () { clearTimeout(tm); tm = setTimeout(go, 350); };
+      setTimeout(function () { try { inp.focus(); } catch (e) {} }, 200);
+    });
+  }
+  function cmOpenTitle(mt, id) { openTitle(mt, id); }
+  function cmChip(mt, id, ttl) {
+    var c = h("button", "cmchip"); c.type = "button";
+    c.appendChild(h("span", "cmic", mt === "tv" ? "▦" : "▶"));
+    c.appendChild(document.createTextNode(ttl));
+    c.onclick = function (ev) { ev.stopPropagation(); cmOpenTitle(mt, id); };
+    return c;
+  }
+  function cmAvatar(name, uid) {
+    var a = h("span", "cmav", String(name || "?").charAt(0).toUpperCase());
+    var n = 0; for (var i = 0; i < String(uid || "").length; i++) n = (n * 31 + String(uid).charCodeAt(i)) % 360;
+    a.style.background = "hsl(" + n + ",55%,38%)";
+    return a;
+  }
+  function cmBadges(o) {
+    var f = document.createDocumentFragment();
+    if (o.sup) f.appendChild(h("span", "cmsup", "★ Supporter"));
+    if (o.staff) f.appendChild(h("span", "cmstaff", "Staff"));
+    return f;
+  }
+  // ----- feed -----
+  function cmFeed() {
+    var b = cmBody(); b.textContent = ""; cmTitle("Feed");
+    b.appendChild(cmComposer());
+    var pl = h("div", "cmpills");
+    [["latest", "Latest"], ["following", "Following"]].forEach(function (f) {
+      var x = h("button", "cmpill" + (CM.ftab === f[0] ? " sel" : ""), f[1]); x.type = "button";
+      x.onclick = function () { CM.ftab = f[0]; cmFeed(); };
+      pl.appendChild(x);
+    });
+    b.appendChild(pl);
+    var list = h("div", "cmlist"); b.appendChild(list);
+    CM.list = list; CM.posts = []; CM.more = false;
+    cmLoadFeed(list, { tab: CM.ftab }, true);
+  }
+  function cmLoadFeed(list, q, first) {
+    var last = CM.posts.length ? CM.posts[CM.posts.length - 1].id : 0;
+    var old = list.querySelector(".cmmore"); if (old) old.remove();
+    if (first) list.appendChild(cmNote("Loading..."));
+    var body = { tab: q.tab, uid: q.uid || "", before: last };
+    cmApi("/api/community/feed/list", body, function (e, j) {
+      var ln = list.querySelector(".cmnote"); if (ln) ln.remove();
+      if (e) { list.appendChild(cmNote(e.m)); return; }
+      CM.posts = CM.posts.concat(j.posts || []);
+      if (!CM.posts.length) list.appendChild(cmNote(q.tab === "following" ? "Follow people to see their posts here." : "Nothing here yet. Be the first to post."));
+      (j.posts || []).forEach(function (p) { list.appendChild(cmPostCard(p)); });
+      if (j.more) { var mb = h("button", "cmmore", "Load more"); mb.type = "button"; mb.onclick = function () { cmLoadFeed(list, q, false); }; list.appendChild(mb); }
+    });
+  }
+  function cmComposer() {
+    var box = h("div", "cmcomp");
+    if (CM.me && CM.me.muted) { box.appendChild(cmNote("You are muted right now, so you can read but not post.")); return box; }
+    var ta = document.createElement("textarea"); ta.maxLength = 400; ta.rows = 2; ta.placeholder = "Share what you are watching...";
+    box.appendChild(ta);
+    var pick = null, chipHost = h("div", "cmchiphost"); box.appendChild(chipHost);
+    var row = h("div", "cmrow2");
+    var mb = h("button", "cmbtn sm", "🎬 Mention a title"); mb.type = "button";
+    var cnt = h("span", "cmcnt", "0 / 400");
+    var go = h("button", "cmbtn pri sm", "Post"); go.type = "button";
+    row.appendChild(mb); row.appendChild(cnt); row.appendChild(go); box.appendChild(row);
+    var er = h("div", "cmerr"); box.appendChild(er);
+    function drawPick() {
+      chipHost.textContent = "";
+      if (!pick) return;
+      var c = cmChip(pick.mt, pick.id, pick.t);
+      var xx = h("button", "cmx", "×"); xx.type = "button"; xx.onclick = function () { pick = null; drawPick(); };
+      chipHost.appendChild(c); chipHost.appendChild(xx);
+    }
+    mb.onclick = function () { cmPickTitle(function (t) { pick = t; drawPick(); }); };
+    ta.oninput = function () { cnt.textContent = ta.value.length + " / 400"; };
+    go.onclick = function () {
+      er.textContent = "";
+      var v = ta.value.trim();
+      if (v.length < 2 && !pick) { er.textContent = "Write a little more."; return; }
+      go.disabled = true; go.textContent = "Posting...";
+      var o = { text: v }; if (pick) { o.mt = pick.mt; o.tid = pick.id; o.ttl = pick.t; }
+      cmApi("/api/community/feed/post", o, function (e) {
+        go.disabled = false; go.textContent = "Post";
+        if (e) { er.textContent = e.m; return; }
+        toast("Posted"); cmFeed();
+      });
+    };
+    return box;
+  }
+  function cmActBtn(txt, n, on, fn) {
+    var b = h("button", "cmact" + (on ? " on" : "")); b.type = "button";
+    b.appendChild(h("span", "ci", txt)); var c = h("span", "cn", n ? String(n) : ""); b.appendChild(c);
+    b.onclick = function (ev) { ev.stopPropagation(); fn(b, c); };
+    return b;
+  }
+  function cmPostCard(p) {
+    var c = h("div", "cmpost");
+    var core = p;
+    if (p.rof) {
+      var rl = h("div", "cmrs"); rl.appendChild(document.createTextNode("↻ "));
+      var rn = h("button", "cmlink", p.name); rn.type = "button"; rn.onclick = function () { cmProfile(p.uid); }; rl.appendChild(rn); rl.appendChild(document.createTextNode(" reshared • " + cmAgo(p.at)));
+      c.appendChild(rl);
+      if (p.body) c.appendChild(h("p", "cmbd", p.body));
+      if (!p.orig) { c.appendChild(cmNote("The original post is no longer available.", "sm")); return c; }
+      core = p.orig;
+      var q = h("div", "cmq"); c.appendChild(q); cmPostInner(core, q); return c;
+    }
+    cmPostInner(core, c);
+    return c;
+  }
+  function cmPostInner(p, c) {
+    var hd = h("div", "cmhd");
+    var av = cmAvatar(p.name, p.uid); av.onclick = function () { cmProfile(p.uid); }; hd.appendChild(av);
+    var nm = h("div", "cmnm");
+    var l1 = h("div", "cml1"); var nb = h("button", "cmlink b", p.name); nb.type = "button"; nb.onclick = function () { cmProfile(p.uid); };
+    l1.appendChild(nb); l1.appendChild(cmBadges(p)); nm.appendChild(l1);
+    nm.appendChild(h("div", "cmtm", cmAgo(p.at) + (p.hidden ? " • hidden" : "")));
+    hd.appendChild(nm);
+    var mn = h("button", "cmmenu", "⋯"); mn.type = "button"; mn.setAttribute("aria-label", "More"); mn.onclick = function () { cmPostMenu(p, c); };
+    hd.appendChild(mn);
+    c.appendChild(hd);
+    if (p.body) c.appendChild(h("p", "cmbd", p.body));
+    if (p.mt && p.tid && p.ttl) c.appendChild(cmChip(p.mt, p.tid, p.ttl));
+    var ac = h("div", "cmacts");
+    var muted = !!(CM.me && CM.me.muted);
+    var likeB = cmActBtn("👍", p.likes, p.k === 1, function (b, cn) { cmReact(p, 1, likeB, loveB); });
+    var loveB = cmActBtn("❤️", p.loves, p.k === 2, function (b, cn) { cmReact(p, 2, likeB, loveB); });
+    var rsB = cmActBtn("🔁", p.shares, p.rs, function (b, cn) {
+      if (muted) { toast("You are muted, so you can't reshare right now."); return; }
+      cmApi("/api/community/feed/reshare", { id: p.id }, function (e, j) {
+        if (e) { toast(e.m); return; }
+        p.rs = j.on; p.shares = Math.max(0, (p.shares || 0) + (j.on ? 1 : -1));
+        b.className = "cmact" + (p.rs ? " on" : ""); cn.textContent = p.shares ? String(p.shares) : "";
+        toast(j.on ? "Reshared to your followers" : "Reshare removed");
+      });
+    });
+    var cmB = cmActBtn("💬", p.cmts, false, function (b, cn) { cmComments(p, function (n) { p.cmts = n; cn.textContent = n ? String(n) : ""; }); });
+    ac.appendChild(likeB); ac.appendChild(loveB); ac.appendChild(rsB); ac.appendChild(cmB);
+    c.appendChild(ac);
+  }
+  function cmReact(p, kind, likeB, loveB) {
+    cmApi("/api/community/feed/react", { id: p.id, kind: kind }, function (e, j) {
+      if (e) { toast(e.m); return; }
+      p.k = j.k; p.likes = j.likes; p.loves = j.loves;
+      likeB.className = "cmact" + (j.k === 1 ? " on" : ""); likeB.lastChild.textContent = j.likes ? String(j.likes) : "";
+      loveB.className = "cmact" + (j.k === 2 ? " on" : ""); loveB.lastChild.textContent = j.loves ? String(j.loves) : "";
+    });
+  }
+  function cmPostMenu(p, card) {
+    cmSheet("Post options", function (bx, close) {
+      function opt(txt, cls, fn) { var b = h("button", "cmopt " + (cls || ""), txt); b.type = "button"; b.onclick = function () { close(); fn(); }; bx.appendChild(b); }
+      if (!p.mine) opt("Report this post", "", function () { cmApi("/api/community/feed/report", { id: p.id }, function (e) { toast(e ? e.m : "Thanks. A moderator will take a look."); }); });
+      if (p.mine || (CM.me && CM.me.staff)) opt("Delete post", "dng", function () { cmApi("/api/community/feed/del", { id: p.id }, function (e) { if (e) { toast(e.m); return; } toast("Deleted"); if (card && card.parentNode) card.parentNode.removeChild(card); }); });
+      if (CM.me && CM.me.staff) opt(p.hidden ? "Unhide (staff)" : "Hide (staff)", "", function () { cmApi("/api/community/mod/post", { id: p.id, op: p.hidden ? "unhide" : "hide" }, function (e) { toast(e ? e.m : "Done"); if (!e) cmShow(CM.tab); }); });
+      if (bx.childNodes.length === 0) bx.appendChild(cmNote("Nothing to do here."));
+    });
+  }
+  function cmComments(p, onCount) {
+    cmSheet("Comments", function (bx, close) {
+      var list = h("div", "cmcl"); bx.appendChild(list);
+      var muted = !!(CM.me && CM.me.muted);
+      function load() {
+        list.textContent = ""; list.appendChild(cmNote("Loading..."));
+        cmApi("/api/community/feed/comments", { id: p.id }, function (e, j) {
+          list.textContent = "";
+          if (e) { list.appendChild(cmNote(e.m)); return; }
+          if (!j.comments.length) list.appendChild(cmNote("No comments yet. Start the conversation."));
+          j.comments.forEach(function (x) {
+            var r = h("div", "cmcm");
+            r.appendChild(cmAvatar(x.name, x.uid));
+            var bd = h("div", "in");
+            var l = h("div", "cml1"); var nb = h("button", "cmlink b", x.name); nb.type = "button"; nb.onclick = function () { close(); cmProfile(x.uid); };
+            l.appendChild(nb); l.appendChild(cmBadges(x)); l.appendChild(h("span", "cmtm", cmAgo(x.at)));
+            bd.appendChild(l); bd.appendChild(h("p", "cmbd", x.body)); r.appendChild(bd); list.appendChild(r);
+          });
+          if (onCount) onCount(Math.max(p.cmts || 0, j.comments.length));
+        });
+      }
+      load();
+      if (muted) { bx.appendChild(cmNote("You are muted right now, so you can read but not comment.", "sm")); return; }
+      var row = h("div", "cmsend"); var inp = document.createElement("input"); inp.type = "text"; inp.maxLength = 300; inp.placeholder = "Write a comment"; inp.className = "cminp";
+      var go = h("button", "cmbtn pri sm", "Send"); go.type = "button";
+      row.appendChild(inp); row.appendChild(go); bx.appendChild(row);
+      var er = h("div", "cmerr"); bx.appendChild(er);
+      function send() {
+        var v = inp.value.trim(); er.textContent = "";
+        if (v.length < 2) { er.textContent = "Write a little more."; return; }
+        go.disabled = true;
+        cmApi("/api/community/feed/comment", { id: p.id, text: v }, function (e) {
+          go.disabled = false;
+          if (e) { er.textContent = e.m; return; }
+          inp.value = ""; p.cmts = (p.cmts || 0) + 1; load();
+        });
+      }
+      go.onclick = send; inp.onkeydown = function (ev) { if (ev.key === "Enter") send(); };
+    });
+  }
+  // ----- profiles -----
+  function cmProfile(uid) {
+    var b = cmBody(); b.textContent = ""; cmTitle("Profile", function () { cmShow(CM.tab); });
+    b.appendChild(cmNote("Loading..."));
+    cmApi("/api/community/profile", { uid: uid }, function (e, o) {
+      b.textContent = "";
+      if (e) { b.appendChild(cmNote(e.m)); return; }
+      var top = h("div", "cmprof");
+      var av = cmAvatar(o.name, o.id); av.className += " big"; top.appendChild(av);
+      var nl = h("div", "cmpn1"); nl.appendChild(h("b", null, o.name)); nl.appendChild(cmBadges(o)); top.appendChild(nl);
+      if (o.bio) top.appendChild(h("p", "cmbio", o.bio));
+      var st = h("div", "cmstats");
+      function stat(n, l, fn) { var s = h("button", "cmstat"); s.type = "button"; s.appendChild(h("b", null, String(n))); s.appendChild(h("span", null, l)); if (fn) s.onclick = fn; else s.disabled = true; st.appendChild(s); }
+      stat(o.posts, "Posts"); stat(o.followers, "Followers", function () { cmPeople(o.id, "followers"); }); stat(o.following, "Following", function () { cmPeople(o.id, "following"); });
+      top.appendChild(st);
+      if (!o.mine) {
+        var fb = h("button", "cmbtn " + (o.iFollow ? "" : "pri"), o.iFollow ? "Following" : "Follow"); fb.type = "button";
+        fb.onclick = function () {
+          cmApi("/api/community/follow", { uid: o.id, on: !o.iFollow }, function (e2, j) {
+            if (e2) { toast(e2.m); return; }
+            o.iFollow = j.on; o.followers += j.on ? 1 : -1; cmProfile(uid);
+          });
+        };
+        top.appendChild(fb);
+      } else {
+        var eb = h("button", "cmbtn", "Edit my profile"); eb.type = "button"; eb.onclick = function () { cmShow("me"); }; top.appendChild(eb);
+      }
+      b.appendChild(top);
+      if (o.genres && o.genres.length) { var gs = h("div", "cmchips"); o.genres.forEach(function (g) { gs.appendChild(h("span", "cmg", g)); }); cmSec(b, "Favourite genres", gs); }
+      function titles(arr) { var w = h("div", "cmchips"); arr.forEach(function (t) { w.appendChild(cmChip(t.mt, t.id, t.t)); }); return w; }
+      if (o.favm && o.favm.length) cmSec(b, "Favourite movies", titles(o.favm));
+      if (o.favs && o.favs.length) cmSec(b, "Favourite series", titles(o.favs));
+      if (o.wl !== undefined) cmSec(b, o.mine && !o.wlpub ? "My watchlist (only you can see this)" : "Watchlist", o.wl.length ? titles(o.wl) : cmNote("Nothing here yet.", "sm"));
+      else b.appendChild(cmNote("This member keeps their watchlist private.", "sm"));
+      if (o.act !== undefined) {
+        var al = h("div", "cmchips");
+        (o.act || []).forEach(function (t) { var w = h("div", "cmactrow"); w.appendChild(cmChip(t.mt, t.id, t.t)); w.appendChild(h("span", "cmtm", cmAgo(t.at))); al.appendChild(w); });
+        cmSec(b, o.mine && !o.actpub ? "Recently watched (only you can see this)" : "Recently watched", (o.act || []).length ? al : cmNote("Nothing yet.", "sm"));
+      }
+      var pl = h("div", "cmlist"); b.appendChild(h("h3", "cmh3", "Posts")); b.appendChild(pl);
+      CM.posts = []; cmLoadFeed(pl, { tab: "user", uid: o.id }, true);
+    });
+  }
+  function cmSec(b, title, node) { var s = h("div", "cmsec"); s.appendChild(h("h3", "cmh3", title)); s.appendChild(node); b.appendChild(s); }
+  function cmPeople(uid, kind) {
+    cmSheet(kind === "followers" ? "Followers" : "Following", function (bx, close) {
+      bx.appendChild(cmNote("Loading..."));
+      cmApi("/api/community/people", { uid: uid, kind: kind }, function (e, j) {
+        bx.textContent = "";
+        if (e) { bx.appendChild(cmNote(e.m)); return; }
+        if (!j.list.length) { bx.appendChild(cmNote("Nobody yet.")); return; }
+        j.list.forEach(function (u) {
+          var r = h("button", "cmrow"); r.type = "button"; r.appendChild(cmAvatar(u.name, u.id));
+          var tx = h("div", "in"); tx.appendChild(h("b", null, u.name)); r.appendChild(tx);
+          if (u.sup) r.appendChild(h("span", "cmsup", "★ Supporter"));
+          r.onclick = function () { close(); cmProfile(u.id); };
+          bx.appendChild(r);
+        });
+      });
+    });
+  }
+  // ----- my account -----
+  function cmSwitch(label, sub, val, fn) {
+    var r = h("label", "cmsw");
+    var t = h("div", "in"); t.appendChild(h("b", null, label)); if (sub) t.appendChild(h("span", null, sub)); r.appendChild(t);
+    var i = document.createElement("input"); i.type = "checkbox"; i.checked = !!val; i.onchange = function () { fn(i.checked); };
+    r.appendChild(i); r.appendChild(h("span", "cmtg"));
+    return r;
+  }
+  function cmMine() {
+    var b = cmBody(); b.textContent = ""; cmTitle("My Account");
+    var me = CM.me; if (!me) { b.appendChild(cmNote("Loading...")); return; }
+    var top = h("div", "cmprof");
+    var av = cmAvatar(me.name, me.id); av.className += " big"; top.appendChild(av);
+    var nl = h("div", "cmpn1"); nl.appendChild(h("b", null, me.name)); nl.appendChild(cmBadges({ sup: me.supporter, staff: me.staff })); top.appendChild(nl);
+    var st = h("div", "cmstats");
+    [[me.followers, "Followers", "followers"], [me.following, "Following", "following"]].forEach(function (x) {
+      var s = h("button", "cmstat"); s.type = "button"; s.appendChild(h("b", null, String(x[0]))); s.appendChild(h("span", null, x[1])); s.onclick = function () { cmPeople(me.id, x[2]); }; st.appendChild(s);
+    });
+    top.appendChild(st);
+    var vb = h("button", "cmbtn", "View my public profile"); vb.type = "button"; vb.onclick = function () { cmProfile(me.id); }; top.appendChild(vb);
+    b.appendChild(top);
+    // supporter
+    var sp = h("div", "cmsupcard" + (me.supporter ? " on" : ""));
+    sp.appendChild(h("span", "cmsup big", "★ Supporter"));
+    sp.appendChild(h("p", null, me.supporter ? "Thank you for keeping Boa Cinema running. Your badge shows on your posts and profile." : "Optional. Boa Cinema stays free for everyone. Supporting helps pay for servers and a custom domain."));
+    var sb = h("button", "cmbtn " + (me.supporter ? "" : "pri"), me.supporter ? "See what support covers" : "Learn more / activate code"); sb.type = "button"; sb.onclick = cmSupporter; sp.appendChild(sb);
+    b.appendChild(sp);
+    // entertainment identity
+    var f = { bio: me.bio || "", genres: (me.genres || []).slice(), favm: (me.favm || []).slice(), favs: (me.favs || []).slice(), wlpub: me.wlpub, actpub: me.actpub };
+    var ed = h("div", "cmsec"); ed.appendChild(h("h3", "cmh3", "Your entertainment profile"));
+    var ta = document.createElement("textarea"); ta.maxLength = 160; ta.rows = 2; ta.className = "cminp"; ta.placeholder = "A short bio (optional)"; ta.value = f.bio; ta.oninput = function () { f.bio = ta.value; };
+    ed.appendChild(ta);
+    ed.appendChild(h("div", "cmlbl", "Favourite genres (up to 6)"));
+    var gw = h("div", "cmchips");
+    function drawG() {
+      gw.textContent = "";
+      CM_GENRES.forEach(function (g) {
+        var on = f.genres.indexOf(g) > -1, x = h("button", "cmpill" + (on ? " sel" : ""), g); x.type = "button";
+        x.onclick = function () { if (on) f.genres.splice(f.genres.indexOf(g), 1); else if (f.genres.length < 6) f.genres.push(g); else toast("Pick up to 6."); drawG(); };
+        gw.appendChild(x);
+      });
+    }
+    drawG(); ed.appendChild(gw);
+    function favList(key, mt, label) {
+      ed.appendChild(h("div", "cmlbl", label));
+      var w = h("div", "cmchips");
+      function draw() {
+        w.textContent = "";
+        f[key].forEach(function (t, i) {
+          var cc = h("span", "cmchip fav"); cc.appendChild(document.createTextNode(t.t));
+          var x = h("button", "cmx", "×"); x.type = "button"; x.onclick = function () { f[key].splice(i, 1); draw(); }; cc.appendChild(x); w.appendChild(cc);
+        });
+        if (f[key].length < 5) {
+          var ad = h("button", "cmpill", "+ Add"); ad.type = "button";
+          ad.onclick = function () { cmPickTitle(function (t) { if (t.mt !== mt) { toast(mt === "tv" ? "Pick a series." : "Pick a movie."); return; } if (f[key].some(function (z) { return z.id === t.id; })) return; f[key].push(t); draw(); }); };
+          w.appendChild(ad);
+        }
+      }
+      draw(); ed.appendChild(w);
+    }
+    favList("favm", "movie", "Favourite movies (up to 5)"); favList("favs", "tv", "Favourite series (up to 5)");
+    ed.appendChild(h("div", "cmlbl", "Privacy"));
+    ed.appendChild(cmSwitch("Show my watchlist on my profile", "Off keeps it private. Only you can see it.", f.wlpub, function (v) { f.wlpub = v; }));
+    ed.appendChild(cmSwitch("Show what I recently watched", "Off keeps your viewing private.", f.actpub, function (v) { f.actpub = v; }));
+    var er = h("div", "cmerr"); ed.appendChild(er);
+    var sv = h("button", "cmbtn pri", "Save profile"); sv.type = "button";
+    sv.onclick = function () {
+      er.textContent = ""; sv.disabled = true; sv.textContent = "Saving...";
+      cmApi("/api/community/me/save", { bio: f.bio, genres: f.genres, favm: f.favm, favs: f.favs, wlpub: f.wlpub, actpub: f.actpub }, function (e) {
+        sv.disabled = false; sv.textContent = "Save profile";
+        if (e) { er.textContent = e.m; return; }
+        me.bio = f.bio; me.genres = f.genres; me.favm = f.favm; me.favs = f.favs; me.wlpub = f.wlpub; me.actpub = f.actpub;
+        toast("Profile saved"); cmSyncMaybe(true);
+      });
+    };
+    ed.appendChild(sv); b.appendChild(ed);
+    // notification preferences
+    var nf = h("div", "cmsec"); nf.appendChild(h("h3", "cmh3", "Notifications"));
+    nf.appendChild(h("p", "cmsub", "Choose what you want to hear about."));
+    CM_NP.forEach(function (n) {
+      nf.appendChild(cmSwitch(n[1], "", me.np[n[0]] !== 0, function (v) {
+        if (v) delete me.np[n[0]]; else me.np[n[0]] = 0;
+        var o = {}; CM_NP.forEach(function (k) { o[k[0]] = me.np[k[0]] !== 0; });
+        cmApi("/api/community/notif/prefs", { np: o }, function (e) { if (e) toast(e.m); });
+      }));
+    });
+    b.appendChild(nf);
+    if (me.admin) {
+      var ad = h("div", "cmsec"); ad.appendChild(h("h3", "cmh3", "Admin: supporter codes"));
+      var gb = h("button", "cmbtn", "Create a supporter code"); gb.type = "button";
+      gb.onclick = function () {
+        cmApi("/api/supporter/admin/new", { n: 1, label: "" }, function (e, j) {
+          if (e) { toast(e.m); return; }
+          cmSheet("New supporter code", function (bx) { bx.appendChild(h("p", "cmsub", "Give this to the supporter. It works once. It is shown only now.")); bx.appendChild(h("div", "cmcode", j.codes[0])); });
+        });
+      };
+      ad.appendChild(gb); b.appendChild(ad);
+    }
+  }
+  function cmSupporter() {
+    cmSheet("Supporter", function (bx, close) {
+      var me = CM.me || {};
+      bx.appendChild(h("p", "cmsub", "Boa Cinema is free for everyone. Supporting is completely optional, there is no pressure, and it never unlocks anything you need to watch. If nobody supports, the site simply stays as it is. If support comes in, it goes into making the site stronger."));
+      bx.appendChild(h("b", "cmlbl", "What support helps pay for"));
+      var ul = h("div", "cmcover");
+      ["A custom domain, so the site has its own address", "Upgrading Cloudflare for more speed and capacity", "Upgrading Render so servers stay awake and fast", "Keeping those plans running for longer periods", "More reliable stream sources and faster fixes"].forEach(function (t) { ul.appendChild(h("div", "cmcv", t)); });
+      bx.appendChild(ul);
+      if (me.link) { var a = h("a", "cmbtn pri", "How to support"); a.href = me.link; a.target = "_blank"; a.rel = "noopener noreferrer"; a.style.cssText = "display:block;text-align:center;text-decoration:none;margin:12px 0 0"; bx.appendChild(a); }
+      if (me.supporter) { bx.appendChild(cmNote("Your Supporter badge is active. Thank you!", "sm")); return; }
+      bx.appendChild(h("b", "cmlbl", "Have a supporter code?"));
+      var inp = document.createElement("input"); inp.type = "text"; inp.className = "cminp"; inp.placeholder = "XXXX-XXXX"; inp.maxLength = 20; inp.autocomplete = "off"; inp.setAttribute("autocapitalize", "characters");
+      bx.appendChild(inp);
+      var er = h("div", "cmerr"); bx.appendChild(er);
+      var go = h("button", "cmbtn pri", "Activate badge"); go.type = "button"; bx.appendChild(go);
+      function act() {
+        er.textContent = ""; go.disabled = true; go.textContent = "Checking...";
+        cmApi("/api/supporter/verify", { code: inp.value }, function (e, j) {
+          go.disabled = false; go.textContent = "Activate badge";
+          if (e) { er.textContent = e.m; return; }
+          CM.me.supporter = true; close(); toast("Supporter badge activated. Thank you!"); if (CM.tab === "me") cmMine();
+        });
+      }
+      go.onclick = act; inp.onkeydown = function (ev) { if (ev.key === "Enter") act(); };
+    });
+  }
+  // ----- requests -----
+  function cmReq() {
+    var b = cmBody(); b.textContent = ""; cmTitle("Requests");
+    var top = h("div", "cmrqtop");
+    var pl = h("div", "cmpills");
+    var tabs = [["public", "Requests"], ["mine", "Mine"]]; if (CM.me && CM.me.staff) tabs.push(["reports", "Reports"]);
+    tabs.forEach(function (f) { var x = h("button", "cmpill" + (CM.rq === f[0] ? " sel" : ""), f[1]); x.type = "button"; x.onclick = function () { CM.rq = f[0]; cmReq(); }; pl.appendChild(x); });
+    top.appendChild(pl);
+    var nb = h("button", "cmbtn pri sm", "+ New"); nb.type = "button"; nb.onclick = cmReqNew; top.appendChild(nb);
+    b.appendChild(top);
+    b.appendChild(h("p", "cmsub", "Ask for a movie or series, share a suggestion, or report a problem. Staff reply here."));
+    var list = h("div", "cmlist"); b.appendChild(list);
+    cmReqLoad(list, 0, true);
+  }
+  function cmReqLoad(list, before, first) {
+    var old = list.querySelector(".cmmore"); if (old) old.remove();
+    if (first) list.appendChild(cmNote("Loading..."));
+    cmApi("/api/community/req/list", { tab: CM.rq, before: before }, function (e, j) {
+      var ln = list.querySelector(".cmnote"); if (ln) ln.remove();
+      if (e) { list.appendChild(cmNote(e.m)); return; }
+      if (first && !j.list.length) list.appendChild(cmNote(CM.rq === "mine" ? "You have not sent anything yet." : "No requests yet. Be the first."));
+      j.list.forEach(function (r) { list.appendChild(cmReqCard(r)); });
+      if (j.more && j.list.length) { var mb = h("button", "cmmore", "Load more"); mb.type = "button"; mb.onclick = function () { cmReqLoad(list, j.list[j.list.length - 1].id, false); }; list.appendChild(mb); }
+    });
+  }
+  function cmReqCard(r) {
+    var c = h("div", "cmpost");
+    var hd = h("div", "cmhd"); hd.appendChild(h("span", "cmtag " + r.kind, r.kind === "report" ? "Report" : r.kind === "suggestion" ? "Suggestion" : "Request"));
+    hd.appendChild(h("span", "cmtag st " + r.status, r.status));
+    hd.appendChild(h("span", "cmtm", r.name + " • " + cmAgo(r.at)));
+    c.appendChild(hd);
+    if (r.ttl && r.tid) c.appendChild(cmChip(r.mt, r.tid, r.ttl));
+    if (r.body) c.appendChild(h("p", "cmbd", r.body));
+    var ac = h("div", "cmacts");
+    if (r.kind !== "report") {
+      var vb = cmActBtn("▲", r.votes, r.voted, function (b, cn) {
+        cmApi("/api/community/req/vote", { id: r.id }, function (e, j) { if (e) { toast(e.m); return; } r.voted = j.voted; r.votes = j.votes; b.className = "cmact" + (j.voted ? " on" : ""); cn.textContent = j.votes ? String(j.votes) : ""; });
+      });
+      ac.appendChild(vb);
+    }
+    if (CM.me && CM.me.staff) {
+      ["open", "planned", "done", "declined"].forEach(function (s) {
+        var sb = h("button", "cmact" + (r.status === s ? " on" : ""), s); sb.type = "button";
+        sb.onclick = function () { cmApi("/api/community/req/status", { id: r.id, status: s }, function (e) { if (e) { toast(e.m); return; } toast("Updated"); cmReq(); }); };
+        ac.appendChild(sb);
+      });
+    }
+    if (r.mine || (CM.me && CM.me.staff)) {
+      var db = h("button", "cmact dng", "Delete"); db.type = "button";
+      db.onclick = function () { cmApi("/api/community/req/del", { id: r.id }, function (e) { if (e) { toast(e.m); return; } if (c.parentNode) c.parentNode.removeChild(c); }); };
+      ac.appendChild(db);
+    }
+    c.appendChild(ac);
+    return c;
+  }
+  function cmReqNew() {
+    if (CM.me && CM.me.muted) { toast("You are muted right now, so you can read but not send."); return; }
+    cmSheet("New request", function (bx, close) {
+      var kind = "request", pick = null;
+      var pl = h("div", "cmpills");
+      [["request", "Request a title"], ["suggestion", "Suggestion"], ["report", "Report a problem"]].forEach(function (k) {
+        var x = h("button", "cmpill" + (kind === k[0] ? " sel" : ""), k[1]); x.type = "button";
+        x.onclick = function () { kind = k[0]; Array.prototype.forEach.call(pl.childNodes, function (n) { n.className = "cmpill"; }); x.className = "cmpill sel"; };
+        pl.appendChild(x);
+      });
+      bx.appendChild(pl);
+      var host = h("div", "cmchiphost");
+      var mb = h("button", "cmbtn sm", "🎬 Pick a title (optional)"); mb.type = "button";
+      function drawPick() { host.textContent = ""; host.appendChild(mb); if (pick) { host.appendChild(cmChip(pick.mt, pick.id, pick.t)); var x = h("button", "cmx", "×"); x.type = "button"; x.onclick = function () { pick = null; drawPick(); }; host.appendChild(x); } }
+      mb.onclick = function () { cmPickTitle(function (t) { pick = t; drawPick(); }); };
+      drawPick(); bx.appendChild(host);
+      var ta = document.createElement("textarea"); ta.maxLength = 400; ta.rows = 4; ta.className = "cminp"; ta.placeholder = "Tell us more (for a report: which title, which server, what happened)"; bx.appendChild(ta);
+      var er = h("div", "cmerr"); bx.appendChild(er);
+      var go = h("button", "cmbtn pri", "Send"); go.type = "button"; bx.appendChild(go);
+      go.onclick = function () {
+        er.textContent = ""; var v = ta.value.trim();
+        if (v.length < 4 && !pick) { er.textContent = "Tell us a little more."; return; }
+        go.disabled = true; go.textContent = "Sending...";
+        var o = { kind: kind, text: v }; if (pick) { o.mt = pick.mt; o.tid = pick.id; o.ttl = pick.t; }
+        cmApi("/api/community/req/new", o, function (e) {
+          go.disabled = false; go.textContent = "Send";
+          if (e) { er.textContent = e.m; return; }
+          close(); toast("Sent. Thank you!"); CM.rq = kind === "report" ? "mine" : "public"; cmReq();
+        });
+      };
+    });
+  }
+  // ----- notifications -----
+  var CM_NTXT = { like: "👍", love: "❤️", comment: "💬", reshare: "🔁", follow: "👤", request: "📋" };
+  function cmNotifs() {
+    var b = cmBody(); b.textContent = ""; cmTitle("Notifications", function () { cmShow(CM.tab); });
+    b.appendChild(cmNote("Loading..."));
+    cmApi("/api/community/notif/list", {}, function (e, j) {
+      b.textContent = "";
+      if (e) { b.appendChild(cmNote(e.m)); return; }
+      if (!j.list.length) { b.appendChild(cmNote("No notifications yet.")); return; }
+      j.list.forEach(function (n) {
+        var r = h("button", "cmrow" + (n.seen ? "" : " unread")); r.type = "button";
+        r.appendChild(h("span", "cmnic", CM_NTXT[n.kind] || "🔔"));
+        var tx = h("div", "in"); tx.appendChild(h("b", null, (n.kind === "request" ? "" : n.an + " ") + n.txt)); tx.appendChild(h("span", null, cmAgo(n.at))); r.appendChild(tx);
+        r.onclick = function () {
+          if (n.kind === "follow") cmProfile(n.actor);
+          else if (n.kind === "request") { CM.rq = "mine"; cmShow("req"); }
+          else cmComments({ id: n.ref, cmts: 0 }, null);
+        };
+        b.appendChild(r);
+      });
+      cmApi("/api/community/notif/read", {}, function () { cmDot(0); });
+    });
+  }
+  $("mdm").onclick = cmEnter;
+  $("mdc").onclick = function () { if (CM.on) cmLeave(); };
+  $("cmexit").onclick = cmLeave;
+  $("cmbell").onclick = cmNotifs;
+
   // ---------- Live TV & Shows (own page: #/live-tv). Open to guests; the list comes from the admin-managed directory. ----------
   var LV = { items: [], cats: ["Live TV", "Shows", "News", "Sports", "Movies", "Entertainment", "Kids"], cat: "All", q: "", at: 0, loading: false, err: "" };
   var lvBuilt = false, lvRef = null, lvSearch = null, lvPills = null, lvGrid = null, lvNote = null, lvHashT = null;
@@ -11845,7 +13003,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     plBadge.onclick = function (ev) {
       ev.stopPropagation();
       var dcp = opts.nolib ? dlCopy(m.mt, m.id) : null;
-      if (dcp && dlPlay(dcp)) return;
+      if (dcp) { dlInfo(dcp); return; }
       if (unrelC) { toast("Not released yet" + (m.d ? ": " + fmtDate(m.d) : "")); return; }
       openStreams(m.mt, m.id, m.t, 1, 1, { p: m.p, y: m.y, b: m.b });
     };
@@ -11853,7 +13011,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     b.appendChild(p);
     b.appendChild(h("div", "ct", m.t));
     b.appendChild(h("div", "cy", opts.soon ? (m.d ? fmtDate(m.d) : "Coming soon") : (m.y || "")));
-    b.onclick = function () { var dcp = opts.nolib ? dlCopy(m.mt, m.id) : null; if (dcp && dlPlay(dcp)) return; openTitle(m.mt, m.id); };
+    b.onclick = function () { var dcp = opts.nolib ? dlCopy(m.mt, m.id) : null; if (dcp) { dlInfo(dcp); return; } openTitle(m.mt, m.id); };
     return b;
   }
   function skeletonStrip(n) {
@@ -12312,7 +13470,10 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
       var open = !!DL.exp[k];
       var gb = h("div", "dlgrp dlcard" + (open ? " open" : "")); gb.setAttribute("role", "button"); gb.tabIndex = 0;
       var th = h("div", "dlth"), src = f.bimg || f.pimg;
-      if (src) { var im = h("img"); im.alt = ""; im.src = src; th.appendChild(im); } else th.appendChild(h("div", "dlph"));
+      if (src) {
+        if (!f.bimg) { var bg = h("img", "dlbg"); bg.alt = ""; bg.src = src; th.appendChild(bg); }
+        var im = h("img", f.bimg ? "dlcov" : "dlfit"); im.alt = ""; im.src = src; th.appendChild(im);
+      } else th.appendChild(h("div", "dlph"));
       gb.appendChild(th);
       var gi = h("div", "in");
       gi.appendChild(h("b", null, f.title || "Series"));
@@ -12324,7 +13485,16 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
       }
       gb.appendChild(gi);
       if (DL.edit) gb.appendChild(dlX(function () { g.slice().forEach(function (x) { dlRemove(x.id); }); }));
-      else gb.appendChild(h("span", "chev", "›"));
+      else {
+        var gAct = g.filter(function (x) { return x.status === "active"; })[0], gPz = g.filter(function (x) { return x.status === "paused"; })[0];
+        if (gAct || gPz) {
+          var gw = h("div", "dlact");
+          if (gAct) gw.appendChild(dlRound("Pause", "Pause", "", function () { dlPause(gAct.id); }));
+          else gw.appendChild(dlRound("Resume", "Resume", "pri", function () { dlResume(gPz.id); }));
+          gb.appendChild(gw);
+        }
+        gb.appendChild(h("span", "chev", "›"));
+      }
       gb.onclick = function () { DL.exp[k] = !DL.exp[k]; paintLibDL(); };
       c.appendChild(gb);
       if (open) { var eps = h("div", "dleps"); g.forEach(function (x) { eps.appendChild(dlRow(x, true, T.tags[x.id] || "")); }); c.appendChild(eps); }
@@ -12461,42 +13631,107 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
       b.onclick = fn;
       list.appendChild(b);
     }
-    // 1. Account & Viewing
-    var g1 = group(box, "Account & Viewing");
+    // 1. Account (short summary; sign in / out and the rest live in Settings)
+    var g1 = group(box, "Account");
     g1.appendChild(acctCard(false));
-    var l1 = mkList(g1);
-    if (canWatch()) item(l1, "Who's watching", curProfile().n, function () { openProfiles(true); });
-    item(l1, "Library", canWatch() ? LIB.length + (LIB.length === 1 ? " title" : " titles") : "Sign in", function () { showTab("lib"); });
-    if (myCC) item(l1, "Your region", flag(myCC) + " " + cname(myCC), function () {});
-    var icd = installCard();
-    if (icd) { icd.style.margin = "10px 16px 0"; g1.appendChild(icd); }
-    // 2. Appearance
-    var g2 = group(box, "Appearance");
-    g2.appendChild(themeCard());
-    // 3. Media & Add-ons
-    var g3 = group(box, "Media & Add-ons");
-    var l3 = mkList(g3);
-    item(l3, "Open the bot", "@Boa_entertainment_bot", function () {
+    if (!ACC) {
+      var gr = h("div", "row"); gr.style.cssText = "margin:0 16px 4px;display:flex;gap:8px";
+      var gb1 = h("button", "acb pri", "Create account"), gb2 = h("button", "acb", "Sign in");
+      gb1.type = "button"; gb2.type = "button"; gb1.onclick = function () { openAuth("signup"); }; gb2.onclick = function () { openAuth("login"); };
+      gr.appendChild(gb1); gr.appendChild(gb2); g1.appendChild(gr);
+    }
+    // 2. Your space
+    var g2 = group(box, "Your space");
+    var l2 = mkList(g2);
+    if (canWatch()) item(l2, "Who's watching", curProfile().n, function () { openProfiles(true); });
+    item(l2, "Library", canWatch() ? LIB.length + (LIB.length === 1 ? " title" : " titles") : "Sign in", function () { showTab("lib"); });
+    if (dlOn()) item(l2, "Downloads", dlCount() + " saved", function () { LIBVIEW = "dl"; showTab("lib"); });
+    if (ACC && ACC.role !== "blocked") item(l2, "Watch party", PTY ? partyWord(PTY.count) : "Join with a code", function () { partySheet(); });
+    if (ACC && ACC.role !== "blocked") item(l2, "Community wall", "Share & reply", function () { location.href = "/wall"; });
+    // 3. Staff tools (only for people who have them)
+    var staffTools = dlAdmin() || isStaff() || IS_OWNER || (ACC && (ACC.ao || ACC.role === "admin"));
+    if (staffTools) {
+      var g3 = group(box, "Tools");
+      var l3 = mkList(g3);
+      if (dlAdmin()) item(l3, "Download dashboard", "Admin", function () { openDL("dash"); });
+      if (ACC && ACC.role === "admin") item(l3, "Send an update", "Alert your users", openSendUpdate);
+      if (isStaff()) item(l3, "Moderation", ACC.role === "admin" ? "Admin" : "Moderator", openMod);
+      if (IS_OWNER) item(l3, "Owner panel", "Only you", openAdmin);
+      else if (ACC && ACC.ao) item(l3, "Add-ons & Plugins", "Admin", openAdmin);
+    }
+    // 4. Settings
+    var g4 = group(box, "Settings");
+    var l4 = mkList(g4);
+    item(l4, "Settings", "Account, appearance, privacy", openSettings);
+    var bot = h("div", "mebot");
+    var f = h("footer");
+    f.appendChild(h("p", null, "Movie data and images by TMDB. Streaming availability by JustWatch. This product uses the TMDB API but is not endorsed or certified by TMDB. Boa Entertainment is a discovery platform and does not host or stream any media. Netflix is a trademark of Netflix, Inc. Boa Entertainment is not affiliated with Netflix."));
+    bot.appendChild(f);
+    box.appendChild(bot);
+    try { paintSettings(); } catch (e) {}
+  }
+  // ---------- Settings page: account information, sign in / out, appearance, data, privacy and terms ----------
+  function openSettings() {
+    var el = $("setpg");
+    if (!el) {
+      el = h("div"); el.id = "setpg"; el.setAttribute("role", "region"); el.setAttribute("aria-label", "Settings");
+      var hd = h("div"); hd.id = "seth";
+      var bk = h("button", null, "\u2039"); bk.type = "button"; bk.setAttribute("aria-label", "Back"); bk.onclick = closeSettings;
+      hd.appendChild(bk); hd.appendChild(h("b", null, "Settings")); el.appendChild(hd);
+      var bd = h("div"); bd.id = "setb"; el.appendChild(bd);
+      document.body.appendChild(el);
+    }
+    el.className = "open"; document.body.style.overflow = "hidden";
+    var sb = $("setb"); if (sb) sb.scrollTop = 0;
+    paintSettings();
+  }
+  function closeSettings() {
+    var el = $("setpg"); if (el) el.className = "";
+    document.body.style.overflow = "";
+  }
+  function paintSettings() {
+    var pg = $("setpg"), bd = $("setb");
+    if (!pg || !bd || pg.className !== "open") return;
+    var keep = bd.scrollTop;
+    bd.textContent = "";
+    function group(title) { var g = h("div", "megrp"); g.appendChild(h("div", "meh", title)); bd.appendChild(g); return g; }
+    function mkList(g) { var l = h("div", "list"); g.appendChild(l); return l; }
+    function item(list, label, val, fn, cls) {
+      var b = h("button", "li" + (cls ? " " + cls : ""), label);
+      if (val) b.appendChild(h("span", null, val));
+      b.onclick = fn;
+      list.appendChild(b);
+    }
+    // Account information
+    var ga = group("Account information");
+    ga.appendChild(acctCard(false));
+    var la = mkList(ga);
+    if (ACC) item(la, "Email", ACC.email, function () {});
+    if (canWatch()) item(la, "Who's watching", curProfile().n, function () { closeSettings(); openProfiles(true); });
+    if (myCC) item(la, "Your region", flag(myCC) + " " + cname(myCC), function () {});
+    var sa = acctCard(true, true); sa.style.marginTop = "10px"; ga.appendChild(sa);
+    var rowB = sa.querySelectorAll("button");
+    Array.prototype.forEach.call(rowB, function (b) { var o = b.onclick; b.onclick = function (ev) { if (/Sign in|Create account|Delete/.test(b.textContent)) closeSettings(); return o.call(b, ev); }; });
+    // Appearance
+    var gp = group("Appearance");
+    gp.appendChild(themeCard());
+    // Notifications and add-ons
+    var gn = group("Notifications & add-ons");
+    var ln = mkList(gn);
+    if (pushOK() || !(ACC && ACC.role === "blocked")) item(ln, "Notifications", "Release alerts on this device", function () { pushToggle(); });
+    item(ln, "Open the bot", "@Boa_entertainment_bot", function () {
       var url = "https://t.me/Boa_entertainment_bot";
       if (tg && tg.openTelegramLink) { try { tg.openTelegramLink(url); return; } catch (e) {} }
       openLink(url);
     });
-    if (dlOn()) item(l3, "Downloads", dlCount() + " saved", function () { LIBVIEW = "dl"; showTab("lib"); });
-    if (dlAdmin()) item(l3, "Download dashboard", "Admin", function () { openDL("dash"); });
-    if (pushOK() || !(ACC && ACC.role === "blocked")) item(l3, "Notifications", "Release alerts on this device", function () { pushToggle(); });
-    if (ACC && ACC.role === "admin") item(l3, "Send an update", "Alert your users", openSendUpdate);
-    if (ACC && ACC.role !== "blocked") item(l3, "Watch party", PTY ? partyWord(PTY.count) : "Join with a code", function () { partySheet(); });
-    if (ACC && ACC.role !== "blocked") item(l3, "Community wall", "Share & reply", function () { location.href = "/wall"; });
-    if (isStaff()) item(l3, "Moderation", ACC.role === "admin" ? "Admin" : "Moderator", openMod);
-    if (IS_OWNER) item(l3, "Owner panel", "Only you", openAdmin);
-    else if (ACC && ACC.ao) item(l3, "Add-ons & Plugins", "Admin", openAdmin);
-    item(l3, "Get the add-on", "Stremio style", function () { openLink(location.origin + "/addon"); });
-    // 4. Data & Session (anchored to the bottom of the page)
-    var bot = h("div", "mebot");
-    var g4 = group(bot, "Data & Session");
+    item(ln, "Get the add-on", "Stremio style", function () { openLink(location.origin + "/addon"); });
+    var icd = installCard();
+    if (icd) { icd.style.margin = "10px 16px 0"; gn.appendChild(icd); }
+    // Data
+    var gd = group("Your data");
     var hasData = (canWatch() && WATCH.length) || LIB.length;
     if (hasData) {
-      var l4 = mkList(g4);
+      var l4 = mkList(gd);
       if (canWatch() && WATCH.length) item(l4, "Clear watch history", WATCH.length + "", function () { watchClear(); renderMe(); toast("History cleared"); }, "danger");
       if (LIB.length) item(l4, "Clear library", LIB.length + "", function () {
         function wipe() {
@@ -12511,12 +13746,14 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
         if (window.confirm("Remove every saved title?")) wipe();
       }, "danger");
     }
-    var sc = acctCard(true); sc.style.marginTop = hasData ? "12px" : "0";
-    g4.appendChild(sc);
-    var f = h("footer");
-    f.appendChild(h("p", null, "Movie data and images by TMDB. Streaming availability by JustWatch. This product uses the TMDB API but is not endorsed or certified by TMDB. Boa Entertainment is a discovery platform and does not host or stream any media. Netflix is a trademark of Netflix, Inc. Boa Entertainment is not affiliated with Netflix."));
-    bot.appendChild(f);
-    box.appendChild(bot);
+    if (!hasData) gd.appendChild(h("div", "note", "Nothing to clear right now."));
+    // About, privacy and terms
+    var gz = group("About");
+    var lz = mkList(gz);
+    item(lz, "Privacy Policy", "", function () { openLink(location.origin + "/privacy"); });
+    item(lz, "Terms of Use", "", function () { openLink(location.origin + "/terms"); });
+    item(lz, "Legal & takedown", "", function () { openLink(location.origin + "/legal"); });
+    bd.scrollTop = keep;
   }
   function paintNavAvatar() {
     var u = tg && tg.initDataUnsafe && tg.initDataUnsafe.user;
@@ -13332,6 +14569,22 @@ $("smclose").onclick = function () {
           ob.onclick = function () { if (d.mt === "tv" || sv.length > 1) { LIBVIEW = "dl"; try { closeDetailUI(); } catch (x) {} showTab("lib"); } else dlPlay(sv[0]); };
           oc.appendChild(ob); info.appendChild(oc);
         }
+        var mtq = d.mt === "tv" ? "tv" : "movie", qbox = h("div", "dlq");
+        info.appendChild(qbox);
+        var q1 = 1;
+        var qpaint = function () {
+          if (!q1 && !document.body.contains(qbox)) { if (DETAILQ === qpaint) DETAILQ = null; return; }
+          q1 = 0;
+          qbox.textContent = "";
+          dlMine().filter(function (x) { return String(x.tid) === String(d.id) && x.mt === mtq && (x.status === "active" || x.status === "queued" || x.status === "paused"); }).forEach(function (x) {
+            var rw = h("div", "dloff");
+            rw.appendChild(h("span", null, (x.mt === "tv" ? "S" + (x.s || 1) + " E" + (x.e || 1) + " \u2022 " : "") + dlStatusLine(x)));
+            if (x.status === "active") { var pb1 = h("button", null, "Pause"); pb1.type = "button"; pb1.onclick = function () { dlPause(x.id); }; rw.appendChild(pb1); }
+            else if (x.status === "paused") { var pb2 = h("button", null, "Resume"); pb2.type = "button"; pb2.onclick = function () { dlResume(x.id); }; rw.appendChild(pb2); }
+            qbox.appendChild(rw);
+          });
+        };
+        DETAILQ = qpaint; qpaint();
       }
     } catch (x) {}
     info.appendChild(reactRow(d));
@@ -16639,7 +17892,7 @@ export default {
       const tk = String(url.searchParams.get("token") || "").replace(/[^0-9a-f]/gi, "").slice(0, 64), em = String(url.searchParams.get("email") || "").slice(0, 120);
       return new Response(null, { status: 302, headers: { location: "/app#rt=" + tk + "&re=" + encodeURIComponent(em), "cache-control": "no-store", "referrer-policy": "no-referrer" } });
     }
-    if (url.pathname.startsWith("/api/auth/") || url.pathname.startsWith("/api/acct/")) return authHandle(request, url, env, ctx);
+    if (url.pathname.startsWith("/api/auth/") || url.pathname.startsWith("/api/acct/") || url.pathname.startsWith("/api/community/") || url.pathname.startsWith("/api/supporter/")) return authHandle(request, url, env, ctx);
     env = kvEnv(env, url.pathname.startsWith("/api/admin/"));
     // The Mini App and trailer player must open from this Worker's own https address
     if (url.protocol === "https:") {
@@ -16661,7 +17914,7 @@ export default {
       const addonRes = await addonRoute(request, url, env, ctx);
       if (addonRes) return addonRes;
       { const pw = pwaResponse(url.pathname); if (pw) return pw; }
-      if (url.pathname === "/privacy" || url.pathname === "/terms") return legalPage(url.pathname.slice(1));
+      if (url.pathname === "/privacy" || url.pathname === "/terms" || url.pathname === "/legal") return legalPage(url.pathname.slice(1));
       if (url.pathname === "/wall") return wallPage();
       if (url.pathname === "/" || url.pathname === "/app") return sharePage(request, env, url);
       const asset = siteAsset(url.pathname);
