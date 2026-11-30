@@ -1183,7 +1183,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-11-29.90";
+const APP_VERSION = "2026-11-30.92";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 self.addEventListener("install",function(e){self.skipWaiting();});
@@ -1829,6 +1829,7 @@ async function authSetup(env) {
   if (authReady) return;
   await env.DB.batch([
     env.DB.prepare("CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, name TEXT NOT NULL, salt TEXT NOT NULL, hash TEXT NOT NULL, iters INTEGER NOT NULL, created INTEGER NOT NULL)"),
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS pw_resets (email TEXT PRIMARY KEY, th TEXT NOT NULL, exp INTEGER NOT NULL, at INTEGER NOT NULL)"),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS kv (uid TEXT NOT NULL, k TEXT NOT NULL, v TEXT NOT NULL, u INTEGER NOT NULL, PRIMARY KEY (uid, k))"),
     // Moderation (v2.0): one row per sanctioned account, plus an audit log. Written only when staff act or a user appeals.
     env.DB.prepare("CREATE TABLE IF NOT EXISTS sanctions (uid TEXT PRIMARY KEY, email TEXT, status TEXT NOT NULL DEFAULT 'active', until INTEGER, reason TEXT, note TEXT, warns INTEGER NOT NULL DEFAULT 0, warn_note TEXT, warn_at INTEGER, ack_at INTEGER, appeal TEXT, appeal_at INTEGER, by TEXT, at INTEGER)"),
@@ -1858,7 +1859,118 @@ async function roomProxy(request, url, env) {
     return new Response(await rr.text(), { status: rr.status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
   } catch (e) { return J({ error: "Live room unreachable." }, 502); }
 }
-async function authHandle(request, url, env) {
+// ---- Email (HTTPS API only: SendGrid, or Resend when the key starts with re_). Keys come from environment variables, never from code. ----
+const MAIL_RE = /^[^\s@<>"]{1,64}@[^\s@<>"]{1,255}\.[a-z]{2,}$/i;
+const PW_RL = new Map();   // in-memory rate limit buckets (per isolate: cheap, no D1 writes)
+function rlHit(key, max, windowMs) {
+  const now = Date.now();
+  let b = PW_RL.get(key);
+  if (!b || b.t < now) { b = { n: 0, t: now + windowMs }; PW_RL.set(key, b); }
+  b.n++;
+  if (PW_RL.size > 3000) { for (const [k, v] of PW_RL) { if (v.t < now) PW_RL.delete(k); } }
+  return b.n > max;
+}
+function mailOn(env) { return !!((env.SENDGRID_API_KEY || env.MAIL_API_KEY) && env.MAIL_FROM); }
+function mailEsc(t) { return String(t == null ? "" : t).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]); }
+function mailParse(a) {
+  const m = /^\s*(.*?)\s*<([^>]+)>\s*$/.exec(String(a || ""));
+  return m ? { name: m[1].replace(/^"|"$/g, ""), email: m[2].trim() } : { name: "", email: String(a || "").trim() };
+}
+async function sendMail(env, m) {
+  try {
+    const key = String(env.SENDGRID_API_KEY || env.MAIL_API_KEY || "");
+    const from = String(env.MAIL_FROM || "");
+    const to = String((m && m.to) || "").trim();
+    if (!key || !from) return { ok: false, why: "not-configured" };
+    if (!MAIL_RE.test(to) || to.length > 160) return { ok: false, why: "bad-recipient" };
+    const subject = String(m.subject || "").replace(/[\r\n]+/g, " ").slice(0, 150);
+    const reply = String(m.replyTo || env.MAIL_REPLY_TO || "").trim();
+    const resend = /^re_/.test(key) || String(env.MAIL_PROVIDER || "") === "resend";
+    const fp = mailParse(from), rp = reply ? mailParse(reply) : null;
+    let url, init;
+    if (resend) {
+      url = String(env.MAIL_API_URL || "https://api.resend.com/emails");
+      const o = { from: from, to: [to], subject: subject, html: String(m.html || ""), text: String(m.text || "") };
+      if (reply) o.reply_to = reply;
+      init = { method: "POST", headers: { authorization: "Bearer " + key, "content-type": "application/json" }, body: JSON.stringify(o) };
+    } else {
+      url = String(env.MAIL_API_URL || "https://api.sendgrid.com/v3/mail/send");
+      const o = { personalizations: [{ to: [{ email: to }] }], from: fp.name ? { email: fp.email, name: fp.name } : { email: fp.email }, subject: subject, content: [{ type: "text/plain", value: String(m.text || " ") }, { type: "text/html", value: String(m.html || "<p></p>") }] };
+      if (rp) o.reply_to = rp.name ? { email: rp.email, name: rp.name } : { email: rp.email };
+      init = { method: "POST", headers: { authorization: "Bearer " + key, "content-type": "application/json" }, body: JSON.stringify(o) };
+    }
+    init.signal = AbortSignal.timeout(8000);
+    const r = await fetch(url, init);
+    if (!r.ok) { console.log("mail: provider answered " + r.status); return { ok: false, why: "provider-" + r.status }; }
+    return { ok: true };
+  } catch (e) { console.log("mail: send failed"); return { ok: false, why: "network" }; }
+}
+// Many recipients = one separate message each, paced. Capped per call so a request never hits Worker subrequest or provider limits.
+async function sendMailMany(env, list, opt) {
+  const cap = Math.min(40, (opt && opt.cap) || 40), gap = (opt && opt.gap) || 300;
+  let sent = 0, failed = 0;
+  const seen = new Set();
+  for (const m of (list || [])) {
+    if (sent + failed >= cap) break;
+    const to = String((m && m.to) || "").trim().toLowerCase();
+    if (!to || seen.has(to)) continue;
+    seen.add(to);
+    const r = await sendMail(env, m);
+    if (r.ok) sent++; else { failed++; if (r.why === "not-configured") break; }
+    await new Promise((res) => setTimeout(res, gap));
+  }
+  return { sent, failed };
+}
+function mailBg(ctx, p) {
+  const q = Promise.resolve(p).catch(() => {});
+  try { if (ctx && ctx.waitUntil) ctx.waitUntil(q); } catch (e) {}
+}
+function mailShell(title, bodyHtml, btn, note) {
+  return '<div style="background:#0a0a0a;padding:28px 14px;font-family:-apple-system,Segoe UI,Roboto,Arial,sans-serif"><div style="max-width:480px;margin:0 auto;background:#141416;border:1px solid #2b2b2e;border-radius:18px;padding:26px 24px;color:#e4e4e7">'
+    + '<div style="font-size:13px;font-weight:800;letter-spacing:.12em;text-transform:uppercase;color:#e50914;margin-bottom:14px">Boa Cinema</div>'
+    + '<h1 style="font-size:22px;line-height:1.25;color:#fff;margin:0 0 12px">' + mailEsc(title) + '</h1>'
+    + '<div style="font-size:15px;line-height:1.6;color:#d4d4d8">' + bodyHtml + '</div>'
+    + (btn ? '<p style="margin:22px 0 6px"><a href="' + mailEsc(btn.url) + '" style="display:inline-block;background:#e50914;color:#fff;text-decoration:none;font-weight:800;padding:13px 24px;border-radius:999px">' + mailEsc(btn.label) + '</a></p>' : "")
+    + (note ? '<p style="font-size:12.5px;line-height:1.5;color:#a1a1aa;margin:16px 0 0">' + note + '</p>' : "")
+    + '</div></div>';
+}
+function mailAppUrl(env, url) {
+  const b = String(env.APP_URL || env.APP_BASE_URL || "").replace(/\/+$/, "");
+  return /^https?:\/\//i.test(b) ? b : url.origin;
+}
+async function sendPasswordResetEmail(env, to, name, link) {
+  const nm = mailEsc(String(name || "there").slice(0, 40));
+  return sendMail(env, {
+    to: to,
+    subject: "Reset your Boa Cinema password",
+    html: mailShell("Reset your password", "<p>Hi " + nm + ",</p><p>We got a request to reset your password. This link works once and expires in 15 minutes.</p>", { url: link, label: "Choose a new password" }, "If the button does not open, copy this link into your browser:<br>" + mailEsc(link) + "<br><br>Did not ask for this? You can ignore this email. Your password stays the same."),
+    text: "Hi " + String(name || "there") + ",\n\nReset your Boa Cinema password with this link (works once, expires in 15 minutes):\n" + link + "\n\nDid not ask for this? Ignore this email and your password stays the same.",
+  });
+}
+function mailWelcome(env, to, name, base) {
+  const nm = mailEsc(String(name || "there").slice(0, 40));
+  return sendMail(env, {
+    to: to,
+    subject: "Welcome to Boa Cinema",
+    html: mailShell("Welcome, " + nm, "<p>Your account is ready. Your list, progress and profiles now follow you on every device.</p>", { url: base + "/app", label: "Open Boa Cinema" }, "Forgot your password one day? Use Forgot password on the sign in screen."),
+    text: "Welcome to Boa Cinema, " + String(name || "") + ". Your account is ready: " + base + "/app",
+  });
+}
+async function sha256Hex(t) {
+  const d = await crypto.subtle.digest("SHA-256", authEnc.encode(t));
+  return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+const PW_COMMON = new Set(["password", "password1", "password123", "12345678", "123456789", "1234567890", "qwerty123", "qwertyuiop", "iloveyou", "11111111", "abc12345", "welcome1", "letmein123", "admin1234", "football1"]);
+function pwWeak(pw, email) {
+  if (pw.length < 8) return "Password must be at least 8 characters.";
+  if (pw.length > 100) return "Password is too long.";
+  if (!/[a-z]/i.test(pw) || !/\d/.test(pw)) return "Use at least one letter and one number.";
+  if (/^(.)\1+$/.test(pw) || PW_COMMON.has(pw.toLowerCase())) return "That password is too easy to guess. Pick another.";
+  const local = String(email || "").split("@")[0];
+  if (local.length >= 4 && pw.toLowerCase().indexOf(local.toLowerCase()) >= 0) return "Do not put your email name inside your password.";
+  return "";
+}
+async function authHandle(request, url, env, ctx) {
   if (!env.DB || !env.AUTH_SECRET || String(env.AUTH_SECRET).length < 32) return authJson({ error: "Accounts are not switched on yet." }, 503);
   const path = url.pathname;
   try {
@@ -1888,6 +2000,7 @@ async function authHandle(request, url, env) {
       try {
         await env.DB.prepare("INSERT INTO users (id,email,name,salt,hash,iters,created) VALUES (?,?,?,?,?,?,?)").bind(id, email, name, b64uEnc(saltB), hash, iters, Date.now()).run();
       } catch (e) { return authJson({ error: "That email already has an account. Try signing in." }, 409); }
+      if (mailOn(env)) mailBg(ctx, mailWelcome(env, email, name, mailAppUrl(env, url)));
       return authJson({ token: await authToken(env, id), user: { name, email, role: roleFor(env, email) } });
     }
     if (path === "/api/auth/login" && request.method === "POST") {
@@ -1898,6 +2011,52 @@ async function authHandle(request, url, env) {
       const got = await authHash(pw, salt, row ? row.iters : authIters(env));
       if (!row || !authSame(got, row.hash)) return authJson({ error: "Wrong email or password." }, 401);
       return authJson({ token: await authToken(env, row.id), user: { name: row.name, email: row.email, role: roleFor(env, row.email) } });
+    }
+    if (path === "/api/auth/forgot-password" && request.method === "POST") {
+      const GEN = { ok: true, message: "If that email has a Boa Cinema account, a reset link is on its way. It expires in 15 minutes." };
+      const email = String(body.email || "").trim().toLowerCase().slice(0, 120);
+      if (!MAIL_RE.test(email)) return authJson({ error: "Enter a valid email address." }, 400);
+      const ip = String(request.headers.get("cf-connecting-ip") || (request.headers.get("x-forwarded-for") || "").split(",")[0] || "x").trim().slice(0, 60);
+      if (rlHit("fi:" + ip, 6, 15 * 60000)) return authJson({ error: "Too many attempts. Please wait a few minutes and try again." }, 429);
+      if (rlHit("fe:" + email, 3, 60 * 60000)) return authJson(GEN);
+      if (!mailOn(env)) { console.log("forgot-password: mail is not configured"); return authJson(GEN); }
+      const row = await env.DB.prepare("SELECT id,name FROM users WHERE email = ?").bind(email).first();
+      if (row) {
+        const old = await env.DB.prepare("SELECT at FROM pw_resets WHERE email = ?").bind(email).first();
+        if (!old || Date.now() - old.at > 60000) {
+          const raw = crypto.getRandomValues(new Uint8Array(32));
+          const token = [...raw].map((b) => b.toString(16).padStart(2, "0")).join("");
+          await env.DB.prepare("INSERT OR REPLACE INTO pw_resets (email,th,exp,at) VALUES (?,?,?,?)").bind(email, await sha256Hex(token), Date.now() + 15 * 60000, Date.now()).run();
+          const link = mailAppUrl(env, url) + "/reset-password?token=" + token + "&email=" + encodeURIComponent(email);
+          mailBg(ctx, sendPasswordResetEmail(env, email, row.name, link));
+        }
+      }
+      return authJson(GEN);
+    }
+    if (path === "/api/auth/reset-password" && request.method === "POST") {
+      const email = String(body.email || "").trim().toLowerCase().slice(0, 120);
+      const token = String(body.token || "").trim().toLowerCase();
+      const pw = String(body.password || "");
+      const ip = String(request.headers.get("cf-connecting-ip") || (request.headers.get("x-forwarded-for") || "").split(",")[0] || "x").trim().slice(0, 60);
+      if (rlHit("ri:" + ip, 12, 15 * 60000)) return authJson({ error: "Too many attempts. Please wait a few minutes and try again." }, 429);
+      const BAD = "This reset link is invalid or has expired. Ask for a new one.";
+      if (!MAIL_RE.test(email) || !/^[0-9a-f]{64}$/.test(token)) return authJson({ error: BAD, code: "bad-token" }, 400);
+      const weak = pwWeak(pw, email);
+      if (weak) return authJson({ error: weak, code: "weak" }, 400);
+      const rr = await env.DB.prepare("SELECT th,exp FROM pw_resets WHERE email = ?").bind(email).first();
+      if (!rr) return authJson({ error: BAD, code: "bad-token" }, 400);
+      if (!(rr.exp > Date.now())) { await env.DB.prepare("DELETE FROM pw_resets WHERE email = ?").bind(email).run(); return authJson({ error: BAD, code: "bad-token" }, 400); }
+      if (!authSame(await sha256Hex(token), rr.th)) return authJson({ error: BAD, code: "bad-token" }, 400);
+      const u = await env.DB.prepare("SELECT id,name FROM users WHERE email = ?").bind(email).first();
+      if (!u) { await env.DB.prepare("DELETE FROM pw_resets WHERE email = ?").bind(email).run(); return authJson({ error: BAD, code: "bad-token" }, 400); }
+      const saltB = crypto.getRandomValues(new Uint8Array(16)), iters = authIters(env);
+      const hash = await authHash(pw, saltB, iters);
+      await env.DB.batch([
+        env.DB.prepare("DELETE FROM pw_resets WHERE email = ?").bind(email),
+        env.DB.prepare("UPDATE users SET salt = ?, hash = ?, iters = ? WHERE id = ?").bind(b64uEnc(saltB), hash, iters, u.id),
+      ]);
+      if (mailOn(env)) mailBg(ctx, sendMail(env, { to: email, subject: "Your Boa Cinema password was changed", html: mailShell("Password changed", "<p>Hi " + mailEsc(u.name) + ", your password was just changed.</p><p>If this was not you, reset it again right away.</p>", null, ""), text: "Your Boa Cinema password was just changed. If this was not you, reset it again right away." }));
+      return authJson({ ok: true, message: "Password updated. You can sign in now." });
     }
     if (path === "/api/auth/push/key" && request.method === "GET") {
       return authJson({ key: env.VAPID_PUBLIC_KEY && env.VAPID_PRIVATE_KEY ? String(env.VAPID_PUBLIC_KEY) : "" });
@@ -1922,6 +2081,21 @@ async function authHandle(request, url, env) {
     if (path.indexOf("/api/acct/") !== 0) return authJson({ error: "Not found" }, 404);
     const uid = await authUid(env, request);
     if (!uid) return authJson({ error: "Session expired. Please sign in again." }, 401);
+    if (path === "/api/acct/mail-event" && request.method === "POST") {
+      const me = await env.DB.prepare("SELECT email FROM users WHERE id = ?").bind(uid).first();
+      if (!me || roleFor(env, me.email) !== "admin") return authJson({ error: "Not allowed." }, 403);
+      if (!mailOn(env)) return authJson({ error: "Email is not set up on this server yet." }, 503);
+      if (rlHit("me:" + uid, 6, 60 * 60000)) return authJson({ error: "Slow down: too many email batches this hour." }, 429);
+      const subject = String(body.subject || "").trim().slice(0, 120), text = String(body.text || "").trim().slice(0, 1500);
+      const to = (Array.isArray(body.to) ? body.to : []).map((x) => String(x || "").trim().toLowerCase()).filter((x) => MAIL_RE.test(x)).slice(0, 40);
+      if (!subject || !text || !to.length) return authJson({ error: "Add a subject, a message and 1 to 40 recipients." }, 400);
+      const ph = to.map(() => "?").join(",");
+      const have = (await env.DB.prepare("SELECT email,name FROM users WHERE email IN (" + ph + ")").bind(...to).all()).results || [];
+      const base = mailAppUrl(env, url);
+      const list = have.map((r) => ({ to: r.email, subject: subject, text: "Hi " + r.name + ",\n\n" + text + "\n\n" + base + "/app", html: mailShell(subject, "<p>Hi " + mailEsc(r.name) + ",</p><p>" + mailEsc(text).replace(/\n/g, "<br>") + "</p>", { url: base + "/app", label: "Open Boa Cinema" }, "") }));
+      mailBg(ctx, sendMailMany(env, list, {}));
+      return authJson({ ok: true, queued: list.length });
+    }
     if (path === "/api/acct/me") {
       const u = await env.DB.prepare("SELECT u.name AS name, u.email AS email, s.status AS status, s.until AS until, s.reason AS reason, s.warns AS warns, s.warn_note AS warn_note, s.warn_at AS warn_at, s.ack_at AS ack_at, s.appeal AS appeal FROM users u LEFT JOIN sanctions s ON s.uid = u.id WHERE u.id = ?").bind(uid).first();
       if (!u) return authJson({ error: "Account not found." }, 401);
@@ -4937,8 +5111,6 @@ button:focus-visible,a:focus-visible,input:focus-visible{outline:2px solid rgba(
 #v-lib .dlrow:first-of-type{border-top:1px solid rgba(255,255,255,.08)}
 #v-lib .dlrow img,#v-lib .dlrow .dlph,#v-lib .dlgrp img,#v-lib .dlgrp .dlph{width:64px;height:96px;border-radius:12px;object-fit:cover;background:#18181b;flex:none;box-shadow:0 6px 16px rgba(0,0,0,.45)}
 #v-lib .dlrow b,#v-lib .dlgrp b{font-size:15px;font-weight:800;letter-spacing:-.01em}
-#v-lib .dlrow.ep{margin:0 0 8px 14px;padding:10px 12px;border-radius:14px;background:rgba(255,255,255,.04)}
-#v-lib .dlrow.ep .in{display:flex;flex-direction:column;justify-content:center}
 #v-lib .dlgrp{align-items:center;cursor:pointer;width:100%;font:inherit;text-align:left;color:#fff}
 #v-lib .dlgrp .in{flex:1;min-width:0}
 #v-lib .dlgrp .mt{font-size:12.5px;color:#a1a1aa;margin-top:4px}
@@ -4954,6 +5126,52 @@ button:focus-visible,a:focus-visible,input:focus-visible{outline:2px solid rgba(
 #v-lib .dlbadge.bad{background:rgba(255,107,107,.16);color:#ff6b6b}
 #dlpg .dlrow{padding:11px;margin:0 0 10px;border:1px solid rgba(255,255,255,.08);border-radius:18px;background:rgba(255,255,255,.045)}
 #dlpg .dlrow img,#dlpg .dlrow .dlph{width:64px;height:96px;border-radius:12px}
+
+/* ---- v.92: Netflix-style downloads library ---- */
+#v-lib .dlcard,#dlpg .dlcard{position:relative;display:flex;align-items:center;gap:13px;padding:11px 12px;margin:0 0 10px;border-radius:18px;border:1px solid var(--line);background:linear-gradient(180deg,rgba(255,255,255,.07),rgba(255,255,255,.03));-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);width:auto;box-sizing:border-box;text-align:left;color:#fff}
+#v-lib .dlcard.rdy,#v-lib .dlgrp{cursor:pointer}
+#v-lib .dlcard.rdy:active,#v-lib .dlgrp:active{transform:scale(.985)}
+#v-lib .dlcard.tg-now,#v-lib .dlcard.tg-next{border-color:rgba(var(--accent-rgb),.55);box-shadow:0 0 0 1px rgba(var(--accent-rgb),.25),0 8px 24px rgba(var(--accent-rgb),.14)}
+#v-lib .dlth,#dlpg .dlth{position:relative;flex:none;width:128px;height:72px;border-radius:12px;overflow:hidden;background:#18181b;box-shadow:0 6px 16px rgba(0,0,0,.45)}
+#v-lib .dlth img,#dlpg .dlth img{width:100%;height:100%;object-fit:cover;object-position:center 22%;display:block}
+#v-lib .dlth .dlph,#dlpg .dlth .dlph{width:100%;height:100%;border-radius:0;box-shadow:none}
+.dlplay{position:absolute;right:7px;bottom:7px;width:26px;height:26px;border-radius:50%;background:rgba(0,0,0,.62);border:1px solid rgba(255,255,255,.5);color:#fff;font-size:10px;display:flex;align-items:center;justify-content:center;padding-left:2px}
+#v-lib .dlcard .in,#dlpg .dlcard .in{flex:1;min-width:0}
+#v-lib .dlcard b,#dlpg .dlcard b{display:block;font-size:15px;font-weight:800;letter-spacing:-.01em;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#v-lib .dlcard .mt,#dlpg .dlcard .mt{font-size:12.5px;color:var(--muted);margin:3px 0 0}
+.dlov{margin:5px 0 0;font-size:12.5px;line-height:1.45;color:#c9c9ce;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.dltags{display:flex;gap:6px;flex-wrap:wrap;margin:4px 0 0}
+.dltag{font-size:10px;font-weight:800;letter-spacing:.06em;text-transform:uppercase;padding:2px 8px;border-radius:999px;background:rgba(255,255,255,.12);color:#fff}
+.dltag.now,.dltag.next{background:var(--accent);color:var(--on-accent)}
+#v-lib .dlbar.rs{height:3px;margin-top:8px}
+.dlleft{font-size:11px;color:var(--muted);margin-top:4px}
+.dlact{display:flex;align-items:center;gap:6px;flex:none}
+.dlro{width:38px;height:38px;border-radius:50%;border:1px solid rgba(255,255,255,.22);background:rgba(255,255,255,.1);color:#fff;font:inherit;font-size:0;display:flex;align-items:center;justify-content:center;padding:0;-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px)}
+.dlro::before{font-size:14px;line-height:1}
+.dlro.pri{background:var(--accent);color:var(--on-accent);border-color:transparent}
+.dlro[aria-label=Play]::before,.dlro[aria-label=Resume]::before,.dlro[aria-label=Retry]::before{content:"\25B6";padding-left:2px}
+.dlro[aria-label=Retry]::before{content:"\21BB";padding-left:0;font-size:17px}
+.dlro[aria-label=Pause]::before{content:"\275A\275A";font-size:11px;letter-spacing:1px}
+.dlro[aria-label=Test]::before{content:"T"}
+.dlrm{border:1px solid rgba(255,255,255,.16);background:rgba(255,255,255,.07);color:#ff8a8a;font:inherit;font-size:11.5px;font-weight:700;padding:7px 11px;border-radius:999px}
+.dlx{min-width:34px;height:34px;padding:0 10px;border-radius:999px;border:1px solid rgba(255,107,107,.45);background:rgba(255,107,107,.12);color:#ff6b6b;font:inherit;font-size:20px;font-weight:700;line-height:1;display:flex;align-items:center;justify-content:center;flex:none}
+.dlx.armed{background:#dc2626;color:#fff;font-size:12px;font-weight:800;border-color:transparent}
+#v-lib .dlgrp .chev{font-size:26px;color:#a1a1aa;flex:none;transition:transform .2s;line-height:1}
+#v-lib .dlgrp.open .chev{transform:rotate(90deg);color:#fff}
+.dlcont{margin-top:7px;border:0;border-radius:999px;background:var(--accent);color:var(--on-accent);font:inherit;font-size:12px;font-weight:800;padding:7px 13px}
+.dleps{margin:-2px 0 12px 14px;padding-left:10px;border-left:2px solid var(--line)}
+#v-lib .dlcard.dlep{padding:10px 11px;border-radius:14px;margin:0 0 8px;align-items:flex-start}
+#v-lib .dlcard.dlep b{white-space:normal}
+.dlnum{flex:none;width:30px;height:30px;border-radius:9px;background:rgba(255,255,255,.1);color:#fff;font-size:13px;font-weight:800;display:flex;align-items:center;justify-content:center;margin-top:2px}
+#v-lib .dlcard.dlep .dlact{align-self:center}
+.dledit{margin-left:auto;border:1px solid rgba(255,255,255,.22);background:rgba(255,255,255,.1);color:#fff;font:inherit;font-size:12.5px;font-weight:800;padding:6px 15px;border-radius:999px;flex:none}
+#v-lib .dlht{display:flex;align-items:center;gap:10px}
+#v-lib .dlht b{flex:1;min-width:0}
+.dlfind{display:block;width:100%;margin:14px 0 6px;padding:15px;border-radius:999px;border:1px solid rgba(255,255,255,.25);background:rgba(255,255,255,.08);color:#fff;font:inherit;font-size:13px;font-weight:800;letter-spacing:.1em}
+.dloff{display:flex;align-items:center;gap:10px;margin:12px 0 2px;padding:10px 12px;border-radius:14px;background:rgba(255,255,255,.06);border:1px solid var(--line);font-size:13px;color:#d4d4d8}
+.dloff span{flex:1;min-width:0}
+.dloff button{border:0;border-radius:999px;background:rgba(255,255,255,.14);color:#fff;font:inherit;font-size:12px;font-weight:800;padding:8px 14px}
+@media (max-width:380px){#v-lib .dlth,#dlpg .dlth{width:104px;height:60px}}
 </style>
 </head>
 <body>
@@ -6751,6 +6969,96 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
   }
   function canWatch() { return !!(AT && ACC) || !!IS_OWNER; }
   function needAuth(why) { openAuth("login", why || "Sign in to watch, build your Library and keep your watch history."); }
+  function authBox(title, sub) {
+    var el = $("authpg");
+    if (!el) { el = h("div"); el.id = "authpg"; document.body.appendChild(el); }
+    el.textContent = ""; el.className = "open";
+    var box = h("div", "box");
+    box.appendChild(h("div", "brand", "Boa Cinema"));
+    box.appendChild(h("h1", null, title));
+    if (sub) box.appendChild(h("p", "sub", sub));
+    el.appendChild(box);
+    return box;
+  }
+  function authField(box, lbl, type, ac, ph, val) {
+    box.appendChild(h("label", null, lbl));
+    var w = h("div", "inp"), i = document.createElement("input");
+    i.type = type; i.autocomplete = ac; i.placeholder = ph || ""; i.value = val || "";
+    i.setAttribute("autocapitalize", "none"); i.setAttribute("autocorrect", "off");
+    w.appendChild(i); box.appendChild(w);
+    return i;
+  }
+  function openForgot(pre) {
+    var box = authBox("Forgot password?", "Enter your account email and we will send you a link to choose a new password.");
+    var em = authField(box, "Email", "email", "email", "you@example.com", pre);
+    var err = h("div", "err"); box.appendChild(err);
+    var go = h("button", "go", "Send reset link"); go.type = "button";
+    function send() {
+      if (go.disabled) return;
+      err.textContent = "";
+      var v = em.value.trim();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(v)) { err.textContent = "Enter a valid email address."; return; }
+      go.disabled = true; go.textContent = "Sending...";
+      acctApi("/api/auth/forgot-password", { email: v }, function (e, j) {
+        if (e) { go.disabled = false; go.textContent = "Send reset link"; err.textContent = e.m; return; }
+        box.textContent = "";
+        box.appendChild(h("div", "brand", "Boa Cinema"));
+        box.appendChild(h("h1", null, "Check your email"));
+        box.appendChild(h("p", "sub", (j && j.message) || "If that email has an account, a reset link is on its way."));
+        box.appendChild(h("p", "sub", "It expires in 15 minutes. Check your spam folder if you do not see it."));
+        var bk = h("button", "go", "Back to sign in"); bk.type = "button"; bk.onclick = function () { openAuth("login"); }; box.appendChild(bk);
+      });
+    }
+    go.onclick = send; em.onkeydown = function (ev) { if (ev.key === "Enter") send(); };
+    box.appendChild(go);
+    var bk2 = h("button", "skip", "Back to sign in"); bk2.type = "button"; bk2.onclick = function () { openAuth("login"); }; box.appendChild(bk2);
+  }
+  function openReset(token, email) {
+    var box = authBox("Choose a new password", "For " + email);
+    var p1 = authField(box, "New password", "password", "new-password", "At least 8 characters, with a number");
+    var p2 = authField(box, "Confirm password", "password", "new-password", "Type it again");
+    var err = h("div", "err"); box.appendChild(err);
+    var go = h("button", "go", "Update password"); go.type = "button";
+    function done(ok, msg) {
+      box.textContent = "";
+      box.appendChild(h("div", "brand", "Boa Cinema"));
+      box.appendChild(h("h1", null, ok ? "Password updated" : "Link not valid"));
+      box.appendChild(h("p", "sub", msg));
+      var b1 = h("button", "go", ok ? "Sign in" : "Get a new link"); b1.type = "button";
+      b1.onclick = function () { if (ok) openAuth("login"); else openForgot(email); };
+      box.appendChild(b1);
+    }
+    function submit() {
+      if (go.disabled) return;
+      err.textContent = "";
+      if (p1.value.length < 8) { err.textContent = "Password must be at least 8 characters."; return; }
+      if (!/[a-z]/i.test(p1.value) || !/\d/.test(p1.value)) { err.textContent = "Use at least one letter and one number."; return; }
+      if (p1.value !== p2.value) { err.textContent = "The two passwords do not match."; return; }
+      go.disabled = true; go.textContent = "Updating...";
+      acctApi("/api/auth/reset-password", { email: email, token: token, password: p1.value }, function (e, j) {
+        if (e) {
+          go.disabled = false; go.textContent = "Update password";
+          if (/invalid or has expired/i.test(e.m || "")) { done(false, "This reset link is invalid, already used, or older than 15 minutes. Ask for a new one."); return; }
+          err.textContent = e.m; return;
+        }
+        done(true, (j && j.message) || "Password updated. You can sign in now.");
+      });
+    }
+    go.onclick = submit;
+    p2.onkeydown = function (ev) { if (ev.key === "Enter") submit(); };
+    box.appendChild(go);
+    var sk = h("button", "skip", "Cancel"); sk.type = "button"; sk.onclick = closeAuth; box.appendChild(sk);
+  }
+  function checkResetLink() {
+    try {
+      var m = /[#&]rt=([0-9a-f]{64})&re=([^&]+)/i.exec(location.hash || "");
+      if (!m) return;
+      var em = decodeURIComponent(m[2]);
+      try { history.replaceState(null, "", location.pathname + location.search); } catch (x) {}
+      openReset(m[1].toLowerCase(), em);
+    } catch (x) {}
+  }
+  setTimeout(checkResetLink, 900);
   function openAuth(mode, why) {
     var el = $("authpg");
     if (!el) { el = h("div"); el.id = "authpg"; document.body.appendChild(el); }
@@ -6818,6 +7126,12 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
       sw.appendChild(sb);
       box.appendChild(sw);
     }
+    if (mode === "login") {
+      var fg = h("button", "asw", "Forgot password?");
+      fg.type = "button"; fg.style.cssText = "background:none;border:0;color:#a1a1aa;font:inherit;font-size:13px;font-weight:700;text-decoration:underline;margin:10px auto 0;display:block;padding:6px";
+      fg.onclick = function () { openForgot(fe ? fe.i.value.trim() : ""); };
+      box.appendChild(fg);
+    }
     var sk = h("button", "skip", del ? "Cancel" : "Not now");
     sk.type = "button";
     sk.onclick = closeAuth;
@@ -6865,7 +7179,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
   // ================= offline downloads: stored in IndexedDB (never in the phone's Downloads or Gallery) =================
   // Admin / moderator first (DOWNLOADS_ENABLED_FOR_USERS on the Worker decides when regular signed-in users get it).
   var DLU = "@@DLU@@" === "1";
-  var DL = { exp: {}, items: {}, act: "", ctl: null, db: null, init: null, tick: 0, test: null, auto: 0, stop: "", tab: "list", sec: {}, open: 0 };
+  var DL = { edit: 0, exp: {}, items: {}, act: "", ctl: null, db: null, init: null, tick: 0, test: null, auto: 0, stop: "", tab: "list", sec: {}, open: 0 };
   var DLCH = 2097152;
   function fmtB(n) {
     n = +n || 0;
@@ -7091,7 +7405,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
           if (dlIsIOS() && !dlStandalone() && pr.total > 7e8) { toast("Large file on iPhone Safari: add Boa Cinema to your Home Screen first (Share, then Add to Home Screen)."); return; }
           var it = { id: "d" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), key: key, owner: dlWho(), mt: c.mt, tid: c.id, s: c.s, e: c.e, title: c.title, base: c.base,
             url: st.url, hdr: st.headers || null, kind: kind, via: pr.via, q: sd && sd.q ? sd.q : 0, prov: st.provider || "", ft: String(st.title || "").slice(0, 160), mime: dlMime({ url: st.url }, pr.type), ch: DLCH,
-            pimg: "", sub: null, status: "queued", bytes: 0, n: 0, total: pr.total || 0, cur: 0, created: Date.now(), err: "" };
+            pimg: "", bimg: "", ov: String((c.meta && c.meta.o) || "").slice(0, 420), sub: null, status: "queued", bytes: 0, n: 0, total: pr.total || 0, cur: 0, created: Date.now(), err: "" };
           if (kind === "hls") { try { caches.open("boa-lib").then(function (ca) { return ca.add(HLS_URL); }).catch(function () {}); } catch (x) {} }
           Promise.all([dlPoster(c.meta && c.meta.p), dlSub()]).then(function (r) {
             it.pimg = r[0]; it.sub = r[1];
@@ -7100,7 +7414,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
               try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (x) {}
               toast("Saving for offline" + (it.sub ? " with subtitles" : "") + ". Track it under Library, Downloads.");
               try { if (window.Notification && Notification.permission === "default") Notification.requestPermission(); } catch (x) {}
-              dlPaint(); dlPump();
+              dlPaint(); dlPump(); dlFill1(it).then(function (ch) { if (ch) dlPaint(); });
             });
           });
         });
@@ -7515,7 +7829,8 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
       rebuildSubs(); SUBSEL = "0"; SUBUSER = true;
     }
     var st = { url: u, provider: "Offline", title: it.title };
-    CUR = { mt: it.mt, id: it.tid, title: it.title, base: it.base || it.title, s: it.s || 1, e: it.e || 1, meta: {}, resumeAt: 0, auto: false, offline: true,
+    it.last = Date.now();
+    CUR = { mt: it.mt, id: it.tid, title: it.title, base: it.base || it.title, s: it.s || 1, e: it.e || 1, meta: {}, resumeAt: (!it.fin && it.pos > 10) ? it.pos : 0, auto: false, offline: true, dlid: it.id,
       servers: [{ n: 1, tier: "g", label: "Offline copy", st: st, q: 0, f: it.kind === "hls" ? "hls" : "mp4", tor: false, last: false, urls: [u], alts: [], sizeOK: 1 }] };
     openPlayer(u, st);
     setTimeout(function () {                    // never leave a frozen spinner: if nothing has loaded after 15 s, say so and remember it
@@ -7659,19 +7974,79 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     var t = it.status === "done" ? (it.bad ? "Can't play" : "Ready") : it.status === "active" ? "Downloading" : it.status === "queued" ? "Waiting" : it.status === "paused" ? "Paused" : it.status === "pick" ? "Choose audio" : "Failed";
     return h("span", "dlbadge " + k, t);
   }
-  function dlEpName(it) { return it.mt === "tv" ? "Season " + it.s + " \u2022 Episode " + it.e : (it.title || "Video"); }
-  function dlRow(it, ep) {
-    var r = h("div", "dlrow" + (ep ? " ep" : ""));
-    if (ep) {} else if (it.pimg) { var im = h("img"); im.alt = ""; im.src = it.pimg; r.appendChild(im); } else r.appendChild(h("div", "dlph"));
+  function dlLeft(it) {
+    if (!(it.dur > 0) || it.fin || !(it.pos > 10)) return "";
+    var m = Math.max(1, Math.round((it.dur - it.pos) / 60));
+    return m >= 60 ? Math.floor(m / 60) + "h " + (m % 60) + "m left" : m + " min left";
+  }
+  // watch progress of an offline copy lives on its own record (no cloud writes)
+  function dlProg(c, pos, dur, force) {
+    var it = DL.items[c.dlid];
+    if (!it || !(dur > 0)) return;
+    it.dur = Math.floor(dur); it.last = Date.now();
+    if (dur > 60 && pos / dur > 0.93) { it.fin = 1; it.pos = 0; } else { it.fin = 0; it.pos = Math.floor(pos || 0); }
+    var n = Date.now();
+    if (force || n - (it.sv || 0) > 10000) { it.sv = n; dlSave(it); }
+  }
+  function dlReady(it) { return it.status === "done" && !it.bad; }
+  function dlOrder(a, b) { return (a.s || 0) - (b.s || 0) || (a.e || 0) - (b.e || 0); }
+  // which saved copy is "Now Watching" and which is "Up Next" in a group
+  function dlTags(g) {
+    var tags = {}, last = null, tgt = null;
+    g.forEach(function (x) { if (x.last && dlReady(x) && (!last || x.last > last.last)) last = x; });
+    if (!last) return { tags: tags, target: null };
+    if (!last.fin && last.pos > 10) { tags[last.id] = "now"; tgt = last; }
+    else {
+      var rd = g.filter(dlReady).sort(dlOrder), at = rd.indexOf(last);
+      if (at >= 0 && rd[at + 1]) { tgt = rd[at + 1]; tags[tgt.id] = "next"; }
+    }
+    return { tags: tags, target: tgt };
+  }
+  function dlX(onDel) {
+    var b = h("button", "dlx", "×"); b.type = "button"; b.setAttribute("aria-label", "Delete");
+    var arm = 0;
+    b.onclick = function (ev) {
+      ev.stopPropagation();
+      if (!arm) { arm = 1; DL.arm = 1; b.textContent = "Delete"; b.className = "dlx armed"; setTimeout(function () { arm = 0; DL.arm = 0; b.textContent = "×"; b.className = "dlx"; }, 3000); return; }
+      DL.arm = 0; onDel();
+    };
+    return b;
+  }
+  function dlRound(txt, label, cls, fn) {
+    var b = h("button", "dlro " + (cls || ""), txt); b.type = "button"; b.setAttribute("aria-label", label); b.title = label;
+    b.onclick = function (ev) { ev.stopPropagation(); fn(); };
+    return b;
+  }
+  function dlRow(it, ep, tag) {
+    var ready = dlReady(it);
+    var r = h("div", "dlrow dlcard" + (ep ? " dlep" : "") + (ready ? " rdy" : "") + (tag ? " tg-" + tag : ""));
+    if (!ep) {
+      var th = h("div", "dlth");
+      var src = it.bimg || it.pimg;
+      if (src) { var im = h("img"); im.alt = ""; im.src = src; th.appendChild(im); } else th.appendChild(h("div", "dlph"));
+      if (ready) th.appendChild(h("span", "dlplay", "▶"));
+      r.appendChild(th);
+    } else r.appendChild(h("div", "dlnum", String(it.e || 1)));
     var inn = h("div", "in");
-    inn.appendChild(h("b", null, ep ? dlEpName(it) : (it.mt === "tv" ? (it.title || "Video") + " \u2022 S" + it.s + " E" + it.e : (it.title || "Video"))));
-    var sl = h("div", "mt"); sl.appendChild(dlBadge(it)); sl.appendChild(document.createTextNode(dlStatusLine(it))); inn.appendChild(sl);
-    if (it.prov) inn.appendChild(h("div", "mt", "From " + String(it.prov).slice(0, 40) + (it.q ? " \u2022 " + it.q + "p" : "")));       // which provider this copy came from
+    var ttl = ep ? (it.en ? it.en : "Episode " + (it.e || 1)) : (it.mt === "tv" ? (it.title || "Video") + " • S" + (it.s || 1) + " E" + (it.e || 1) : (it.title || "Video"));
+    inn.appendChild(h("b", null, ttl));
+    var tg = h("div", "dltags");
+    if (tag === "now") tg.appendChild(h("span", "dltag now", "Now Watching"));
+    if (tag === "next") tg.appendChild(h("span", "dltag next", "Up Next"));
+    if (!ready) tg.appendChild(dlBadge(it));
+    if (tg.childNodes.length) inn.appendChild(tg);
+    if (it.ov) inn.appendChild(h("p", "dlov", it.ov));
+    var mt = ready ? fmtB(it.total || it.bytes) + (it.sub ? " • subtitles" : "") : dlStatusLine(it);
+    if (ready && it.prov && DL.open) mt += " • " + String(it.prov).slice(0, 30) + (it.q ? " " + it.q + "p" : "");
+    inn.appendChild(h("div", "mt", mt));
+    if (ready && it.dur > 0 && it.pos > 10 && !it.fin) {
+      var rb = h("div", "dlbar rs"), rf = h("i"); rf.style.width = Math.min(100, 100 * it.pos / it.dur) + "%"; rb.appendChild(rf); inn.appendChild(rb);
+      inn.appendChild(h("div", "dlleft", dlLeft(it)));
+    }
     if (it.status === "active" || it.status === "paused") {
       var pct = it.kind === "hls" && it.nseg ? 100 * (it.n + (it.na || 0)) / (it.nseg + (it.nsa || 0)) : it.total ? 100 * (it.cur || it.bytes) / it.total : 0;
       var bar = h("div", "dlbar"), fi = h("i"); fi.style.width = Math.min(100, pct) + "%"; bar.appendChild(fi); inn.appendChild(bar);
     }
-    var bt = h("div", "dlbt");
     if (it.status === "pick" && it.aopts) {
       var pk = h("div", "dlpick");
       it.aopts.forEach(function (o, q) {
@@ -7681,18 +8056,72 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
       });
       inn.appendChild(pk);
     }
-    if (it.status === "done" && !it.bad) {
-      bt.appendChild(dlBtn("Play", "pri", function () { dlPlay(it); }));
-      if (dlAdmin()) bt.appendChild(dlBtn("Test", "", function () { dlTest(it); if (DL.sec.test && DL.sec.test.scrollIntoView) DL.sec.test.scrollIntoView({ behavior: "smooth", block: "center" }); }));
-    }
-    if (it.status === "active") bt.appendChild(dlBtn("Pause", "", function () { dlPause(it.id); }));
-    if (it.status === "paused" || it.status === "failed") bt.appendChild(dlBtn(it.status === "failed" ? "Retry" : "Resume", "pri", function () { dlResume(it.id); }));
-    var del = dlBtn(it.status === "done" || it.status === "failed" ? "Remove" : "Cancel", "dng", function () {});
-    dlSure(del, "", function () { dlRemove(it.id); });
-    bt.appendChild(del);
-    inn.appendChild(bt);
     r.appendChild(inn);
+    var act = h("div", "dlact");
+    if (DL.edit && !DL.open) act.appendChild(dlX(function () { dlRemove(it.id); }));
+    else {
+      if (ready) act.appendChild(dlRound("Play", "Play", "pri", function () { dlPlay(it); }));
+      if (it.status === "active") act.appendChild(dlRound("Pause", "Pause", "", function () { dlPause(it.id); }));
+      if (it.status === "paused") act.appendChild(dlRound("Resume", "Resume", "pri", function () { dlResume(it.id); }));
+      if (it.status === "failed") act.appendChild(dlRound("Retry", "Retry", "pri", function () { dlResume(it.id); }));
+      if (ready && dlAdmin() && DL.open) act.appendChild(dlRound("Test", "Test", "", function () { dlTest(it); if (DL.sec.test && DL.sec.test.scrollIntoView) DL.sec.test.scrollIntoView({ behavior: "smooth", block: "center" }); }));
+      if (!ready || DL.open) {
+        var del = dlBtn(it.status === "done" || it.status === "failed" ? "Remove" : "Cancel", "dlrm", function () {});
+        dlSure(del, "", function () { dlRemove(it.id); });
+        act.appendChild(del);
+      }
+    }
+    r.appendChild(act);
+    if (ready) r.onclick = function () { dlPlay(it); };
     return r;
+  }
+  // ---- synopses: saved on the record when queued; older records are filled in quietly when online (video chunks are never touched) ----
+  var DLFILL = { run: 0, tv: {}, tt: {} };
+  function dlApi(path) { return fetch(path, { cache: "force-cache" }).then(function (r) { if (!r.ok) throw 0; return r.json(); }); }
+  function dlFill1(it) {
+    if (it.ovTry && Date.now() - it.ovTry < 6 * 3600000) return Promise.resolve(false);
+    var need = !it.ov || (!it.bimg && !it.bTry);
+    if (!need) return Promise.resolve(false);
+    var jobs = [], ch = 0;
+    if (!it.ov) {
+      if (it.mt === "tv") {
+        var k = it.tid + "_" + (it.s || 1);
+        if (!DLFILL.tv[k]) DLFILL.tv[k] = dlApi("/api/season?id=" + it.tid + "&n=" + (it.s || 1)).catch(function () { delete DLFILL.tv[k]; return null; });
+        jobs.push(DLFILL.tv[k].then(function (eps) {
+          (eps || []).forEach(function (x) { if (x.n === (it.e || 1)) { if (x.o) { it.ov = x.o; ch = 1; } if (x.t && !it.en && !/^Episode \d+$/i.test(x.t)) { it.en = x.t; ch = 1; } } });
+        }));
+      }
+    }
+    var tk = it.mt + "_" + it.tid;
+    if (it.mt === "movie" && !it.ov || !it.bimg && !it.bTry) {
+      if (!DLFILL.tt[tk]) DLFILL.tt[tk] = dlApi("/api/title?id=" + it.tid + "&type=" + (it.mt === "tv" ? "tv" : "movie")).catch(function () { delete DLFILL.tt[tk]; return null; });
+      jobs.push(DLFILL.tt[tk].then(function (d) {
+        if (!d) return;
+        if (it.mt === "movie" && !it.ov && d.o) { it.ov = String(d.o).slice(0, 420); ch = 1; }
+        if (!it.bimg && d.b) {
+          it.bTry = 1; ch = 1;
+          return fetch(imgUrl(d.b, "w300")).then(function (r) { if (!r.ok) throw 0; return r.blob(); }).then(function (b) {
+            return new Promise(function (res) { var f = new FileReader(); f.onload = function () { it.bimg = String(f.result || ""); res(); }; f.onerror = function () { res(); }; f.readAsDataURL(b); });
+          }).catch(function () {});
+        }
+      }));
+    }
+    return Promise.all(jobs).then(function () {
+      it.ovTry = Date.now();
+      if (ch || true) return dlSave(it).then(function () { return ch; });
+    }).catch(function () { return false; });
+  }
+  function dlBackfill() {
+    if (DLFILL.run || !dlOn() || navigator.onLine === false) return;
+    var todo = dlMine().filter(function (x) { return (!x.ov || (!x.bimg && !x.bTry)) && !(x.ovTry && Date.now() - x.ovTry < 6 * 3600000); });
+    if (!todo.length) return;
+    DLFILL.run = 1;
+    var n = 0, hit = 0;
+    (function next() {
+      var it = todo.shift();
+      if (!it || navigator.onLine === false || n++ > 40) { DLFILL.run = 0; if (hit) dlPaint(); return; }
+      dlFill1(it).then(function (c) { if (c) hit++; setTimeout(next, 250); });
+    })();
   }
   function dlPaint() {
     if (tab === "lib" && LIBVIEW === "dl") paintLibDL();
@@ -8350,6 +8779,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     return Math.max(c.rp || 0, sp, c.resumeAt || 0);
   }
   function recordWatch(c, pos, dur, force) {
+    if (c && c.offline && c.dlid) { dlProg(c, pos, dur, force); return; }   // offline copies keep their own resume point on the saved record
     if (!c || c.mt === "live" || c.offline) return;         // live channels and offline test plays are not kept in Continue Watching
     if (dur > 0 && dur < 120) return;                      // a short error / placeholder clip never counts as watch progress
     var w = watchGet(c.mt, c.id);
@@ -11842,24 +12272,31 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
   function paintLibDL() {
     var c = $("libdl");
     if (!c || DL.arm) return;
-    var ls = dlMine(), rank = { active: 0, queued: 1, paused: 2, failed: 3, done: 4 };
+    var ls = dlMine(), rank = { active: 0, queued: 1, paused: 2, failed: 3, pick: 0, done: 4 };
     ls.sort(function (a, b) { return (rank[a.status] == null ? 5 : rank[a.status]) - (rank[b.status] == null ? 5 : rank[b.status]) || (b.created || 0) - (a.created || 0); });
-    var n = 0, tot = 0;
-    ls.forEach(function (x) { if (x.status === "done") { n++; tot += x.total || x.bytes || 0; } });
+    var n = 0, tot = 0, titles = {};
+    ls.forEach(function (x) { if (x.status === "done") { tot += x.total || x.bytes || 0; titles[x.mt === "tv" ? "tv" + x.tid : x.id] = 1; } });
+    n = Object.keys(titles).length;
     c.textContent = "";
     var hd = h("div", "dlhead");
-    hd.appendChild(h("b", null, n + (n === 1 ? " title" : " titles") + " ready to watch offline"));
+    var ht = h("div", "dlht");
+    ht.appendChild(h("b", null, n + (n === 1 ? " title" : " titles") + " ready to watch offline"));
+    if (ls.length) {
+      var eb = h("button", "dledit", DL.edit ? "Done" : "Edit"); eb.type = "button";
+      eb.onclick = function () { DL.edit = !DL.edit; DL.arm = 0; paintLibDL(); };
+      ht.appendChild(eb);
+    }
+    hd.appendChild(ht);
     var hs = h("span", null, fmtB(tot) + " saved on this device"); hd.appendChild(hs);
     var hb = h("div", "dlbar"), hf = h("i"); hb.appendChild(hf); hb.style.display = "none"; hd.appendChild(hb);
     c.appendChild(hd);
     try {
       if (navigator.storage && navigator.storage.estimate) navigator.storage.estimate().then(function (e) {
-        if (e && e.quota) { hb.style.display = ""; hf.style.width = Math.max(2, Math.min(100, 100 * (e.usage || 0) / e.quota)) + "%"; hs.textContent = fmtB(tot) + " saved \u2022 " + fmtB(Math.max(0, e.quota - (e.usage || 0))) + " free"; }
+        if (e && e.quota) { hb.style.display = ""; hf.style.width = Math.max(2, Math.min(100, 100 * (e.usage || 0) / e.quota)) + "%"; hs.textContent = fmtB(tot) + " saved • " + fmtB(Math.max(0, e.quota - (e.usage || 0))) + " free"; }
       }).catch(function () {});
     } catch (x) {}
     var busy = ls.some(function (x) { return x.status === "active" || x.status === "queued"; });
     if (busy) c.appendChild(h("div", "dlnote", dlIsIOS() ? "Keep Boa Cinema open while saving. iPhone pauses downloads when the app is closed, and they resume when you come back." : "Downloads keep going while you use other apps. If the connection drops they resume by themselves when you return."));
-    if (!ls.length) c.appendChild(h("div", "dlempty", "Nothing saved yet. Open a title, pick a server and tap Save."));
     var groups = {}, order = [];
     ls.forEach(function (it) {
       var k = it.mt === "tv" ? "tv_" + it.tid : "one_" + it.id;
@@ -11867,22 +12304,38 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
       groups[k].push(it);
     });
     order.forEach(function (k) {
-      var g = groups[k];
-      if (g.length === 1) { c.appendChild(dlRow(g[0])); return; }
-      g.sort(function (a, b) { return (a.s || 0) - (b.s || 0) || (a.e || 0) - (b.e || 0); });
+      var g = groups[k], T = dlTags(g);
+      if (g.length === 1) { c.appendChild(dlRow(g[0], false, T.tags[g[0].id] || "")); return; }
+      g.sort(dlOrder);
       var f = g[0], size = 0, dn = 0;
       g.forEach(function (x) { size += x.total || x.bytes || 0; if (x.status === "done") dn++; });
       var open = !!DL.exp[k];
-      var gb = h("button", "dlgrp" + (open ? " open" : "")); gb.type = "button";
-      if (f.pimg) { var im = h("img"); im.alt = ""; im.src = f.pimg; gb.appendChild(im); } else gb.appendChild(h("div", "dlph"));
+      var gb = h("div", "dlgrp dlcard" + (open ? " open" : "")); gb.setAttribute("role", "button"); gb.tabIndex = 0;
+      var th = h("div", "dlth"), src = f.bimg || f.pimg;
+      if (src) { var im = h("img"); im.alt = ""; im.src = src; th.appendChild(im); } else th.appendChild(h("div", "dlph"));
+      gb.appendChild(th);
       var gi = h("div", "in");
       gi.appendChild(h("b", null, f.title || "Series"));
-      gi.appendChild(h("div", "mt", g.length + " episodes \u2022 " + dn + " ready \u2022 " + fmtB(size)));
-      gb.appendChild(gi); gb.appendChild(h("span", "chev", "\u203a"));
+      gi.appendChild(h("div", "mt", g.length + (g.length === 1 ? " Episode" : " Episodes") + " | " + fmtB(size)));
+      if (T.target) {
+        var tb = h("button", "dlcont", (T.tags[T.target.id] === "now" ? "Continue " : "Up next: ") + "S" + (T.target.s || 1) + " E" + (T.target.e || 1)); tb.type = "button";
+        tb.onclick = function (ev) { ev.stopPropagation(); dlPlay(T.target); };
+        gi.appendChild(tb);
+      }
+      gb.appendChild(gi);
+      if (DL.edit) gb.appendChild(dlX(function () { g.slice().forEach(function (x) { dlRemove(x.id); }); }));
+      else gb.appendChild(h("span", "chev", "›"));
       gb.onclick = function () { DL.exp[k] = !DL.exp[k]; paintLibDL(); };
       c.appendChild(gb);
-      if (open) g.forEach(function (x) { c.appendChild(dlRow(x, true)); });
+      if (open) { var eps = h("div", "dleps"); g.forEach(function (x) { eps.appendChild(dlRow(x, true, T.tags[x.id] || "")); }); c.appendChild(eps); }
     });
+    if (ls.length < 3) {
+      c.appendChild(h("div", ls.length ? "dlmore" : "dlempty", ls.length ? "" : "Nothing saved yet. Open a title, pick a server and tap Save."));
+      var fm = h("button", "dlfind", "FIND MORE TO DOWNLOAD"); fm.type = "button";
+      fm.onclick = function () { showTab("home"); };
+      c.appendChild(fm);
+    }
+    dlBackfill();
   }
   // a finished download of this title (a movie, or a series with exactly one saved episode) plays straight from the device
   function dlCopy(mt, id) {
@@ -12869,6 +13322,18 @@ $("smclose").onclick = function () {
       acts.appendChild(sy);
     }
     info.appendChild(acts);
+    try {
+      if (dlOn() && d.id) {
+        var sv = dlMine().filter(function (x) { return String(x.tid) === String(d.id) && x.mt === (d.mt === "tv" ? "tv" : "movie") && dlReady(x); });
+        if (sv.length) {
+          var oc = h("div", "dloff");
+          oc.appendChild(h("span", null, "Saved on this device • " + (d.mt === "tv" ? sv.length + (sv.length === 1 ? " episode" : " episodes") : fmtB(sv[0].total || sv[0].bytes))));
+          var ob = h("button", null, d.mt === "tv" ? "View downloads" : "Play offline"); ob.type = "button";
+          ob.onclick = function () { if (d.mt === "tv" || sv.length > 1) { LIBVIEW = "dl"; try { closeDetailUI(); } catch (x) {} showTab("lib"); } else dlPlay(sv[0]); };
+          oc.appendChild(ob); info.appendChild(oc);
+        }
+      }
+    } catch (x) {}
     info.appendChild(reactRow(d));
 
     if (d.tag) info.appendChild(h("div", "tag", d.tag));
@@ -16170,7 +16635,11 @@ export default {
     if (url.pathname === "/api/ping") return pingHandle(url, env);
     if (url.pathname === "/api/size") return sizeHandle(url, env);
     if (url.pathname.startsWith("/api/room/")) return roomProxy(request, url, env);
-    if (url.pathname.startsWith("/api/auth/") || url.pathname.startsWith("/api/acct/")) return authHandle(request, url, env);
+    if (url.pathname === "/reset-password" && request.method === "GET") {
+      const tk = String(url.searchParams.get("token") || "").replace(/[^0-9a-f]/gi, "").slice(0, 64), em = String(url.searchParams.get("email") || "").slice(0, 120);
+      return new Response(null, { status: 302, headers: { location: "/app#rt=" + tk + "&re=" + encodeURIComponent(em), "cache-control": "no-store", "referrer-policy": "no-referrer" } });
+    }
+    if (url.pathname.startsWith("/api/auth/") || url.pathname.startsWith("/api/acct/")) return authHandle(request, url, env, ctx);
     env = kvEnv(env, url.pathname.startsWith("/api/admin/"));
     // The Mini App and trailer player must open from this Worker's own https address
     if (url.protocol === "https:") {
