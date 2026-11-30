@@ -1183,7 +1183,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-11-30.98";
+const APP_VERSION = "2026-11-30.99";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 self.addEventListener("install",function(e){self.skipWaiting();});
@@ -1953,7 +1953,7 @@ async function communityApi(path, body, env, uid, ctx, request) {
     const pr = (await DB.prepare("SELECT * FROM cprofile WHERE uid = ?").bind(uid).first()) || {};
     const fc = await DB.prepare("SELECT (SELECT COUNT(*) FROM cfollow WHERE b = ?) AS fers, (SELECT COUNT(*) FROM cfollow WHERE a = ?) AS fing, (SELECT COUNT(*) FROM cnotif WHERE uid = ? AND seen = 0) AS unread").bind(uid, uid, uid).first();
     const link = /^https:\/\//i.test(String(env.SUPPORT_LINK || "")) ? String(env.SUPPORT_LINK) : "";
-    return J({ id: uid, name: me.name, staff: staff, muted: muted, supporter: !!pr.supporter, bio: pr.bio || "", genres: cmJson(pr.genres, []), favm: cmJson(pr.favm, []), favs: cmJson(pr.favs, []), wlpub: !!pr.wlpub, actpub: !!pr.actpub, np: cmJson(pr.np, {}), followers: fc.fers, following: fc.fing, unread: fc.unread, link: link, admin: roleFor(env, me.email) === "admin" });
+    return J({ id: uid, name: me.name, staff: staff, sr: cmRoleTag(env, me.email), muted: muted, supporter: !!pr.supporter, bio: pr.bio || "", genres: cmJson(pr.genres, []), favm: cmJson(pr.favm, []), favs: cmJson(pr.favs, []), wlpub: !!pr.wlpub, actpub: !!pr.actpub, np: cmJson(pr.np, {}), followers: fc.fers, following: fc.fing, unread: fc.unread, link: link, admin: roleFor(env, me.email) === "admin" });
   }
   if (sub === "me/save") {
     const bio = cmClean(body.bio, 160);
@@ -1974,14 +1974,14 @@ async function communityApi(path, body, env, uid, ctx, request) {
   }
   if (sub === "profile") {
     const tu = String(body.uid || "").replace(/[^0-9a-f]/gi, "").slice(0, 40);
-    const u = tu ? await DB.prepare("SELECT id, name FROM users WHERE id = ?").bind(tu).first() : null;
+    const u = tu ? await DB.prepare("SELECT id, name, email FROM users WHERE id = ?").bind(tu).first() : null;
     if (!u) return J({ error: "That profile is not available." }, 404);
     const tsn = await DB.prepare("SELECT status, until FROM sanctions WHERE uid = ?").bind(tu).first();
     if (!staff && tu !== uid && tsn && (sanctionNow(tsn) === "suspended" || sanctionNow(tsn) === "blocked")) return J({ error: "That profile is not available." }, 404);
     const pr = (await DB.prepare("SELECT * FROM cprofile WHERE uid = ?").bind(tu).first()) || {};
     const own = tu === uid;
     const c = await DB.prepare("SELECT (SELECT COUNT(*) FROM cfollow WHERE b = ?) AS fers, (SELECT COUNT(*) FROM cfollow WHERE a = ?) AS fing, (SELECT COUNT(*) FROM cfollow WHERE a = ? AND b = ?) AS iamf, (SELECT COUNT(*) FROM cposts WHERE uid = ? AND hidden = 0 AND rof = 0) AS posts").bind(tu, tu, uid, tu, tu).first();
-    const o = { id: u.id, name: u.name, supporter: !!pr.supporter, bio: pr.bio || "", genres: cmJson(pr.genres, []), favm: cmJson(pr.favm, []), favs: cmJson(pr.favs, []), followers: c.fers, following: c.fing, posts: c.posts, iFollow: c.iamf > 0, mine: own, wlpub: !!pr.wlpub, actpub: !!pr.actpub };
+    const o = { id: u.id, name: u.name, sr: cmRoleTag(env, u.email), staff: roleFor(env, u.email) !== "user", supporter: !!pr.supporter, bio: pr.bio || "", genres: cmJson(pr.genres, []), favm: cmJson(pr.favm, []), favs: cmJson(pr.favs, []), followers: c.fers, following: c.fing, posts: c.posts, iFollow: c.iamf > 0, mine: own, wlpub: !!pr.wlpub, actpub: !!pr.actpub };
     if (pr.wlpub || own) o.wl = cmJson(pr.wl, []);      // private lists are never sent to anyone else
     if (pr.actpub || own) o.act = cmJson(pr.act, []);
     return J(o);
@@ -2000,12 +2000,12 @@ async function communityApi(path, body, env, uid, ctx, request) {
   if (sub === "people") {   // followers / following list (names only)
     const tu = String(body.uid || "").replace(/[^0-9a-f]/gi, "").slice(0, 40) || uid;
     const col = body.kind === "following" ? "b" : "a", oth = col === "a" ? "b" : "a";
-    const rows = (await DB.prepare("SELECT u.id AS id, u.name AS name, c.supporter AS sup FROM cfollow f JOIN users u ON u.id = f." + col + " LEFT JOIN cprofile c ON c.uid = u.id WHERE f." + oth + " = ? ORDER BY f.at DESC LIMIT 50").bind(tu).all()).results || [];
-    return J({ list: rows.map((r) => ({ id: r.id, name: r.name, sup: !!r.sup })) });
+    const rows = (await DB.prepare("SELECT u.id AS id, u.name AS name, u.email AS email, c.supporter AS sup FROM cfollow f JOIN users u ON u.id = f." + col + " LEFT JOIN cprofile c ON c.uid = u.id WHERE f." + oth + " = ? ORDER BY f.at DESC LIMIT 50").bind(tu).all()).results || [];
+    return J({ list: rows.map((r) => ({ id: r.id, name: r.name, sup: !!r.sup, sr: cmRoleTag(env, r.email) })) });
   }
 
   // ---------- feed ----------
-  const mapPost = (r, fl) => ({ id: r.id, uid: r.uid, name: r.name, body: r.body, at: r.at, mt: r.mt, tid: r.tid, ttl: r.ttl, likes: r.likes, loves: r.loves, shares: r.shares, cmts: r.cmts, sup: !!r.sup, staff: roleFor(env, r.email) !== "user", mine: r.uid === uid, hidden: r.hidden === 1, k: fl.k[r.id] || 0, rs: !!fl.rs[r.id] });
+  const mapPost = (r, fl) => ({ id: r.id, uid: r.uid, name: r.name, body: r.body, at: r.at, mt: r.mt, tid: r.tid, ttl: r.ttl, likes: r.likes, loves: r.loves, shares: r.shares, cmts: r.cmts, sup: !!r.sup, staff: roleFor(env, r.email) !== "user", sr: cmRoleTag(env, r.email), mine: r.uid === uid, hidden: r.hidden === 1, k: fl.k[r.id] || 0, rs: !!fl.rs[r.id] });
   const POSTCOLS = "p.id AS id, p.uid AS uid, p.name AS name, p.body AS body, p.at AS at, p.mt AS mt, p.tid AS tid, p.ttl AS ttl, p.rof AS rof, p.hidden AS hidden, p.likes AS likes, p.loves AS loves, p.shares AS shares, p.cmts AS cmts, c.supporter AS sup, u.email AS email";
   const POSTJ = " FROM cposts p LEFT JOIN cprofile c ON c.uid = p.uid LEFT JOIN users u ON u.id = p.uid";
   if (sub === "feed/list") {
@@ -2102,7 +2102,7 @@ async function communityApi(path, body, env, uid, ctx, request) {
     if (!p || p.hidden === 2 || (p.hidden === 1 && !staff)) return J({ error: "That post is no longer available." }, 404);
     const before = parseInt(body.before, 10) || 0;
     const rows = (await DB.prepare("SELECT c.id AS id, c.uid AS uid, c.name AS name, c.body AS body, c.at AS at, c.hidden AS hidden, u.email AS email, f.supporter AS sup FROM ccomments c LEFT JOIN users u ON u.id = c.uid LEFT JOIN cprofile f ON f.uid = c.uid WHERE c.post = ? AND c.hidden IN " + hid + (before ? " AND c.id < ?" : "") + " ORDER BY c.id DESC LIMIT 21").bind(...(before ? [pid, before] : [pid])).all()).results || [];
-    return J({ comments: rows.slice(0, 20).reverse().map((r) => ({ id: r.id, uid: r.uid, name: r.name, body: r.body, at: r.at, mine: r.uid === uid, staff: roleFor(env, r.email) !== "user", sup: !!r.sup })), more: rows.length > 20 });
+    return J({ comments: rows.slice(0, 20).reverse().map((r) => ({ id: r.id, uid: r.uid, name: r.name, body: r.body, at: r.at, mine: r.uid === uid, staff: roleFor(env, r.email) !== "user", sr: cmRoleTag(env, r.email), sup: !!r.sup })), more: rows.length > 20 });
   }
   if (sub === "feed/comment") {
     const mv = needVoice(); if (mv) return mv;
@@ -2879,6 +2879,12 @@ function roleFor(env, email) {
   const rl = (v) => String(v || "").toLowerCase().split(/[\s,;]+/).filter(Boolean);
   email = String(email || "").toLowerCase();
   return rl(env.ADMIN_EMAILS || env.ADMIN_EMAIL).indexOf(email) > -1 ? "admin" : rl(env.MOD_EMAILS).indexOf(email) > -1 ? "moderator" : "user";
+}
+function cmRoleTag(env, email) {
+  const r = roleFor(env, email);
+  if (r === "user") return "";
+  if (r === "admin" && listHas(env.OWNER_EMAIL || env.OWNER_EMAILS, email)) return "owner";
+  return r === "admin" ? "admin" : "moderator";
 }
 function listHas(v, email) {
   email = String(email || "").toLowerCase();
@@ -5646,6 +5652,24 @@ body.cmode{overflow:hidden}
 #setb{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:4px 0 calc(40px + env(safe-area-inset-bottom));width:100%;max-width:680px;margin:0 auto;box-sizing:border-box}
 #setb .megrp .li span{color:var(--muted);font-weight:500;font-size:14px}
 .mesm{margin-top:6px}
+/* v.99: balanced Title Detail buttons + verified tick */
+.dinfo .acts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:0 0 12px}
+.dinfo .acts>.btn{min-width:0;width:100%;min-height:48px;padding:12px 14px;box-sizing:border-box;white-space:nowrap}
+.dinfo .acts>.btn.primary{grid-column:1/-1}
+.dinfo .acts>.btn.ghost:last-child:nth-child(even){grid-column:1/-1}
+.dinfo .rxrow{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:12px 0 16px}
+.dinfo .rxb{min-width:0;min-height:44px;padding:9px 12px;justify-content:center;white-space:nowrap;box-sizing:border-box}
+.dinfo .dloff,.dinfo .dlq .dloff{margin:0 0 12px}
+@media (min-width:560px){
+.dinfo .acts{display:flex;flex-wrap:wrap;gap:10px}
+.dinfo .acts>.btn{width:auto;flex:0 1 auto;min-width:130px}
+.dinfo .acts>.btn.primary{flex:1 1 240px;max-width:340px}
+.dinfo .rxrow{display:flex;flex-wrap:wrap;gap:10px}
+.dinfo .rxb{flex:0 0 auto;min-width:104px}
+}
+.cmtick{display:inline-flex;width:15px;height:15px;margin:0 6px 0 4px;vertical-align:-2px;flex:none}
+.cmtick svg{width:100%;height:100%;display:block}
+.cmrl{font-size:12.5px;font-weight:700;color:var(--muted);margin:2px 0 6px}
 /* v.95: thumbnails always fill their box; buttons stack so nothing spills off the card */
 #v-lib .dlth img,#dlpg .dlth img{position:absolute!important;inset:0;width:100%!important;height:100%!important;max-width:none!important;border-radius:0!important;box-shadow:none!important;display:block}
 #v-lib .dlth img.dlcov,#dlpg .dlth img.dlcov{object-fit:cover!important;object-position:center 25%}
@@ -12362,10 +12386,18 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     a.style.background = "hsl(" + n + ",55%,38%)";
     return a;
   }
+  var CM_ROLE = { owner: "Owner", admin: "Admin", moderator: "Moderator" };
+  // Instagram style blue tick for the owner, admins and moderators (the server decides who; nobody can fake it)
+  function cmTick(role) {
+    var lb = CM_ROLE[role] || "Staff";
+    var t = h("span", "cmtick"); t.setAttribute("role", "img"); t.setAttribute("aria-label", "Verified " + lb); t.title = "Verified " + lb;
+    t.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><g fill="#0095f6" transform="translate(12 12)"><rect x="-8" y="-8" width="16" height="16" rx="3.4"/><rect x="-8" y="-8" width="16" height="16" rx="3.4" transform="rotate(30)"/><rect x="-8" y="-8" width="16" height="16" rx="3.4" transform="rotate(60)"/></g><path d="M7.9 12.3l2.8 2.8 5.4-5.8" fill="none" stroke="#fff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    return t;
+  }
   function cmBadges(o) {
     var f = document.createDocumentFragment();
+    if (o.sr || o.staff) f.appendChild(cmTick(o.sr));
     if (o.sup) f.appendChild(h("span", "cmsup", "★ Supporter"));
-    if (o.staff) f.appendChild(h("span", "cmstaff", "Staff"));
     return f;
   }
   // ----- feed -----
@@ -12550,6 +12582,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
       var top = h("div", "cmprof");
       var av = cmAvatar(o.name, o.id); av.className += " big"; top.appendChild(av);
       var nl = h("div", "cmpn1"); nl.appendChild(h("b", null, o.name)); nl.appendChild(cmBadges(o)); top.appendChild(nl);
+      if (o.sr) top.appendChild(h("div", "cmrl", CM_ROLE[o.sr] + " \u2022 Boa Cinema"));
       if (o.bio) top.appendChild(h("p", "cmbio", o.bio));
       var st = h("div", "cmstats");
       function stat(n, l, fn) { var s = h("button", "cmstat"); s.type = "button"; s.appendChild(h("b", null, String(n))); s.appendChild(h("span", null, l)); if (fn) s.onclick = fn; else s.disabled = true; st.appendChild(s); }
@@ -12593,7 +12626,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
         if (!j.list.length) { bx.appendChild(cmNote("Nobody yet.")); return; }
         j.list.forEach(function (u) {
           var r = h("button", "cmrow"); r.type = "button"; r.appendChild(cmAvatar(u.name, u.id));
-          var tx = h("div", "in"); tx.appendChild(h("b", null, u.name)); r.appendChild(tx);
+          var tx = h("div", "in"); tx.appendChild(h("b", null, u.name)); if (u.sr) tx.appendChild(cmTick(u.sr)); r.appendChild(tx);
           if (u.sup) r.appendChild(h("span", "cmsup", "★ Supporter"));
           r.onclick = function () { close(); cmProfile(u.id); };
           bx.appendChild(r);
@@ -12614,7 +12647,8 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     var me = CM.me; if (!me) { b.appendChild(cmNote("Loading...")); return; }
     var top = h("div", "cmprof");
     var av = cmAvatar(me.name, me.id); av.className += " big"; top.appendChild(av);
-    var nl = h("div", "cmpn1"); nl.appendChild(h("b", null, me.name)); nl.appendChild(cmBadges({ sup: me.supporter, staff: me.staff })); top.appendChild(nl);
+    var nl = h("div", "cmpn1"); nl.appendChild(h("b", null, me.name)); nl.appendChild(cmBadges({ sup: me.supporter, staff: me.staff, sr: me.sr })); top.appendChild(nl);
+    if (me.sr) top.appendChild(h("div", "cmrl", CM_ROLE[me.sr] + " \u2022 Boa Cinema"));
     var st = h("div", "cmstats");
     [[me.followers, "Followers", "followers"], [me.following, "Following", "following"]].forEach(function (x) {
       var s = h("button", "cmstat"); s.type = "button"; s.appendChild(h("b", null, String(x[0]))); s.appendChild(h("span", null, x[1])); s.onclick = function () { cmPeople(me.id, x[2]); }; st.appendChild(s);
