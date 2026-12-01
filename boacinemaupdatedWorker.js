@@ -1183,7 +1183,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-01.107";
+const APP_VERSION = "2026-12-01.108";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 self.addEventListener("install",function(e){self.skipWaiting();});
@@ -13479,9 +13479,10 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
       var ul = h("div", "cmcover");
       ["A custom domain, so the site has its own address", "Upgrading Cloudflare for more speed and capacity", "Upgrading Render so servers stay awake and fast", "Keeping those plans running for longer periods", "More reliable stream sources and faster fixes"].forEach(function (t) { ul.appendChild(h("div", "cmcv", t)); });
       bx.appendChild(ul);
+      var chb = h("button", "cmbtn pri", "\ud83d\udcac Chat with the Owner / Support"); chb.type = "button"; chb.style.cssText = "display:block;width:100%;margin:12px 0 4px"; chb.onclick = function () { close(); cmSupChat(); }; bx.appendChild(chb);
+      bx.appendChild(h("p", "cmsub", "Pay the owner directly in the chat. Your supporter code is sent to you there."));
       if (me.link) { var a = h("a", "cmbtn pri", "How to support"); a.href = me.link; a.target = "_blank"; a.rel = "noopener noreferrer"; a.style.cssText = "display:block;text-align:center;text-decoration:none;margin:12px 0 0"; bx.appendChild(a); }
       if (me.supporter) { bx.appendChild(cmNote("Your Supporter badge is active. Thank you!", "sm")); return; }
-      var chb = h("button", "cmbtn", "Chat with the owner or an admin"); chb.type = "button"; chb.style.marginTop = "8px"; chb.onclick = function () { close(); cmSupChat(); }; bx.appendChild(chb);
       bx.appendChild(h("b", "cmlbl", "Have a supporter code?"));
       var inp = document.createElement("input"); inp.type = "text"; inp.className = "cminp"; inp.placeholder = "XXXX-XXXX"; inp.maxLength = 20; inp.autocomplete = "off"; inp.setAttribute("autocapitalize", "characters");
       bx.appendChild(inp);
@@ -14446,7 +14447,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     item(l4, "Settings", "Account, appearance, privacy", openSettings);
     var bot = h("div", "mebot");
     var f = h("footer");
-    f.appendChild(h("p", null, "Movie data and images by TMDB. Streaming availability by JustWatch. This product uses the TMDB API but is not endorsed or certified by TMDB. Boa Entertainment is a discovery platform and does not host or stream any media. Netflix is a trademark of Netflix, Inc. Boa Entertainment is not affiliated with Netflix."));
+    f.appendChild(h("p", null, "Movie data and images by TMDB. Streaming availability by JustWatch. This product uses the TMDB API but is not endorsed or certified by TMDB. Boa Entertainment is a discovery platform. Netflix is a trademark of Netflix, Inc. Boa Entertainment is not affiliated with Netflix."));
     bot.appendChild(f);
     box.appendChild(bot);
     try { paintSettings(); } catch (e) {}
