@@ -1183,7 +1183,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-01.108";
+const APP_VERSION = "2026-12-01.109";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 self.addEventListener("install",function(e){self.skipWaiting();});
@@ -1698,16 +1698,20 @@ function adMacros(tag, request) {
 function xmlText(v) { return String(v || "").replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1").replace(/&amp;/g, "&").trim(); }
 function xmlAttr(attrs, name) { const m = new RegExp(name + '\\s*=\\s*"([^"]*)"', "i").exec(attrs || ""); return m ? m[1] : ""; }
 function vastSecs(t) { const m = /(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(t || ""); return m ? +m[1] * 3600 + +m[2] * 60 + +m[3] : 0; }
-async function fetchVast(tag, request, depth, acc) {
+async function fetchVast(tag, request, depth, acc, dl) {
   acc = acc || { imp: [], trk: {}, click: [], clickTrk: [] };
+  dl = dl || Date.now() + 3800;          // one 3.8 s budget for the whole tag, wrappers included: an ad never stalls the movie
   const ip = (request && (request.headers.get("cf-connecting-ip") || (request.headers.get("x-forwarded-for") || "").split(",")[0].trim())) || "";
   const headers = { accept: "application/xml,text/xml,*/*", "user-agent": (request && request.headers.get("user-agent")) || "Mozilla/5.0" };
   if (ip) headers["x-forwarded-for"] = ip;
-  const r = await fetch(adMacros(tag, request), { headers, signal: AbortSignal.timeout(6000), redirect: "follow" });
+  const r = await fetch(adMacros(tag, request), { headers, signal: AbortSignal.timeout(Math.max(700, dl - Date.now())), redirect: "follow" });
   if (!r.ok) throw new Error("ad server answered " + r.status);
-  const xml = await r.text();
+  let xml = await r.text();
   if (xml.length > 600000) throw new Error("VAST too large");
   if (!/<VAST\b/i.test(xml)) throw new Error("not a VAST response");
+  const ad1 = /<Ad\b[\s\S]*?<\/Ad>/i.exec(xml);       // only the FIRST ad is used: pixels of ads that never play must never fire
+  if (!ad1) throw new Error("NoAds");
+  xml = ad1[0];
   let m;
   const imp = /<Impression\b[^>]*>([\s\S]*?)<\/Impression>/gi;
   while ((m = imp.exec(xml))) { const u = xmlText(m[1]); if (/^https?:/i.test(u)) acc.imp.push(u); }
@@ -1727,16 +1731,16 @@ async function fetchVast(tag, request, depth, acc) {
   const wrap = /<VASTAdTagURI\b[^>]*>([\s\S]*?)<\/VASTAdTagURI>/i.exec(xml);
   if (wrap) {
     if (depth >= 4) throw new Error("too many wrapper redirects");
-    return fetchVast(xmlText(wrap[1]), request, depth + 1, acc);
+    return fetchVast(xmlText(wrap[1]), request, depth + 1, acc, dl);
   }
   const files = [];
   const mf = /<MediaFile\b([^>]*)>([\s\S]*?)<\/MediaFile>/gi;
   while ((m = mf.exec(xml))) {
     const type = xmlAttr(m[1], "type");
     let u = xmlText(m[2]);
-    if (!/^https?:/i.test(u) || !/^video\/(mp4|webm)/i.test(type)) continue;
+    if (!/^https?:/i.test(u) || !(/^video\/(mp4|webm)/i.test(type) || (!type && /\.(mp4|m4v|webm)(\?|$)/i.test(u)))) continue;
     u = u.replace(/^http:/i, "https:");
-    files.push({ url: u, type, w: Number(xmlAttr(m[1], "width")) || 0 });
+    files.push({ url: u, type: type || "video/mp4", w: Number(xmlAttr(m[1], "width")) || 0 });
   }
   if (!files.length) throw new Error("no playable video file in the ad (needs MP4 or WebM)");
   files.sort((a, b) => Math.abs((a.w || 640) - 640) - Math.abs((b.w || 640) - 640) + ((/mp4/i.test(b.type) ? 1 : 0) - (/mp4/i.test(a.type) ? 1 : 0)) * 1000);
@@ -4621,7 +4625,7 @@ async function handleApi(url, env, request, ctx) {
     }
     if (path === "/api/ads/config") {
       const a = await getAds(env), ic = await integGet(env, "ads");
-      return send({ on: !!((a.on || ic) && adTagFor(a, ic, "pre")), pre: a.pre, mid: a.mid, lock: a.lock, skip: a.skip, movie: a.movie, tv: a.tv, view: ic && ic.opts && ic.opts.viewgate === false ? 0 : (a.view == null ? 5 : a.view) }, 200, "no-store");
+      return send({ on: !!((a.on || ic) && adTagFor(a, ic, "pre")), tp: (a.on || ic) ? adTagFor(a, ic, "pre") : "", tm: (a.on || ic) ? adTagFor(a, ic, "mid") : "", pre: a.pre, mid: a.mid, lock: a.lock, skip: a.skip, movie: a.movie, tv: a.tv, view: ic && ic.opts && ic.opts.viewgate === false ? 0 : (a.view == null ? 5 : a.view) }, 200, "no-store");
     }
     if (path === "/api/ads/vast") {
       const a = await getAds(env), ic = await integGet(env, "ads");
@@ -11100,11 +11104,59 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
       }
     }
     function getAdCfg(cb) {
+      if (PTY || navigator.onLine === false) { cb({ on: false }); return; }          // never in Watch Party rooms or while offline
       var done = false;
       var t = setTimeout(function () { if (!done) { done = true; cb({ on: false }); } }, 3000);
       api("/api/ads/config", 0, 3000).then(function (c) { if (!done) { done = true; clearTimeout(t); cb(c || { on: false }); } }).catch(function () { if (!done) { done = true; clearTimeout(t); cb({ on: false }); } });
     }
-    function fetchAd(kind) { return api("/api/ads/vast?kind=" + kind, 0, 6000).then(function (r) { return r && r.ad ? r.ad : null; }).catch(function () { return null; }); }
+    // The ad is requested by the VIEWER's own browser (their IP, device and country, which is what the ad network needs to count an impression). The Worker is only a fallback when the ad server blocks browser requests (CORS).
+    function vTx(n) { return n ? String(n.textContent || "").trim() : ""; }
+    function vMac(u) { return String(u).replace(/\[(CACHEBUSTER|TIMESTAMP|RANDOM)\]|\{\{?(CACHEBUSTER|TIMESTAMP|RANDOM)\}?\}/gi, String(Date.now())).replace(/\[UA\]|\{\{?UA\}?\}/gi, encodeURIComponent(navigator.userAgent || "")); }
+    function cliVast(tag, depth, acc, dl) {
+      acc = acc || { imp: [], trk: {}, prog: [], clickTrk: [] };
+      var left = dl - Date.now(); if (left < 600) return Promise.reject(new Error("timeout"));
+      var ctl = window.AbortController ? new AbortController() : null, to = setTimeout(function () { if (ctl) ctl.abort(); }, left);
+      return fetch(vMac(tag), { credentials: "omit", cache: "no-store", signal: ctl ? ctl.signal : undefined }).then(function (r) {
+        clearTimeout(to); if (!r.ok) throw new Error("NoAds status " + r.status); return r.text();
+      }).then(function (xml) {
+        if (xml.length > 600000) throw new Error("NoAds too large");
+        var doc = new DOMParser().parseFromString(xml, "text/xml");
+        if (doc.getElementsByTagName("parsererror").length) throw new Error("NoAds not VAST");
+        var ad1 = doc.getElementsByTagName("Ad")[0];
+        if (!ad1) throw new Error("NoAds");
+        var each = function (nm, fn) { Array.prototype.forEach.call(ad1.getElementsByTagName(nm), fn); }, ok = function (u) { return /^https?:/i.test(u); };
+        each("Impression", function (n) { var u = vTx(n); if (ok(u)) acc.imp.push(u); });
+        each("Tracking", function (n) { var ev = n.getAttribute("event"), u = vTx(n); if (!ev || !ok(u)) return; if (ev === "progress") acc.prog.push({ o: n.getAttribute("offset") || "", u: u }); else (acc.trk[ev] = acc.trk[ev] || []).push(u); });
+        each("Viewable", function (n) { var u = vTx(n); if (ok(u)) (acc.trk.viewable = acc.trk.viewable || []).push(u); });
+        each("ClickTracking", function (n) { var u = vTx(n); if (ok(u)) acc.clickTrk.push(u); });
+        each("Error", function (n) { var u = vTx(n); if (ok(u)) (acc.trk.error = acc.trk.error || []).push(u); });
+        var wr = ad1.getElementsByTagName("VASTAdTagURI")[0];
+        if (wr) { if (depth >= 4) throw new Error("NoAds too many wrappers"); return cliVast(vTx(wr), depth + 1, acc, dl); }
+        var files = [];
+        each("MediaFile", function (n) {
+          var ty = n.getAttribute("type") || "", u = vTx(n);
+          if (!ok(u) || !(/^video\/(mp4|webm)/i.test(ty) || (!ty && /\.(mp4|m4v|webm)(\?|$)/i.test(u)))) return;
+          files.push({ url: location.protocol === "https:" ? u.replace(/^http:/i, "https:") : u, type: ty || "video/mp4", w: +n.getAttribute("width") || 0 });
+        });
+        if (!files.length) throw new Error("NoAds no playable file");
+        files.sort(function (a, b) { return Math.abs((a.w || 640) - 640) - Math.abs((b.w || 640) - 640) + ((/mp4/i.test(b.type) ? 1 : 0) - (/mp4/i.test(a.type) ? 1 : 0)) * 1000; });
+        var du = vTx(ad1.getElementsByTagName("Duration")[0]), dm = /(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(du), lin = ad1.getElementsByTagName("Linear")[0], ct = ad1.getElementsByTagName("ClickThrough")[0], cu = vTx(ct);
+        return { skipoff: lin ? String(lin.getAttribute("skipoffset") || "").slice(0, 20) : "", prog: acc.prog.slice(0, 12), media: files[0].url, type: files[0].type, duration: dm ? +dm[1] * 3600 + +dm[2] * 60 + +dm[3] : 0, imp: acc.imp.slice(0, 30), trk: acc.trk, click: ok(cu) ? cu : "", clickTrk: acc.clickTrk.slice(0, 10) };
+      });
+    }
+    function fetchAd(kind) {
+      var dl = Date.now() + 4000;       // fail fast: the whole ad request (wrappers included) gets 4 seconds
+      var tag = adcfg ? (kind === "mid" ? adcfg.tm || adcfg.tp : adcfg.tp) : "";
+      function viaServer() { return api("/api/ads/vast?kind=" + kind, 0, Math.max(1800, dl - Date.now())).then(function (r) { return r && r.ad ? r.ad : null; }).catch(function () { return null; }); }
+      var srvMode = 0; try { srvMode = Date.now() - (+localStorage.getItem("boa_advs") || 0) < 6 * 3600000; } catch (e) {}
+      if (!tag || srvMode || !window.fetch || /\[IP\]|\{\{?IP\}?\}/i.test(tag)) return viaServer();
+      return cliVast(tag, 0, null, dl).catch(function (e) {
+        var m = String((e && e.message) || "");
+        if (/^NoAds/.test(m)) return null;                                   // the ad server answered: nothing to show right now
+        if (e && e.name === "TypeError") { try { localStorage.setItem("boa_advs", String(Date.now())); } catch (e2) {} }   // blocked by CORS: use the Worker fallback for a while
+        return viaServer();
+      });
+    }
     function playAd(ad, finish, kind) {
       var over = false, startedAt = 0, fired = {}, vis = 0, lastTk = 0, q = { 25: 0, 50: 0, 75: 0 };
       var viewSecs = adcfg && adcfg.view != null ? +adcfg.view : 5;
@@ -11135,23 +11187,26 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
       // strict browsers / WebViews: tapping the ad plays it
       box.addEventListener("click", function (ev) {
         if (over || (ev.target && ev.target.closest && ev.target.closest("button"))) return;
-        if (av.paused) { var pp = av.play(); if (pp && pp.catch) pp.catch(function () {}); }
+        if (av.paused) { var pp = av.play(); if (pp && pp.catch) pp.catch(function () {}); if (startedAt && ad.click && lastClk) return; }
+        else if (startedAt && ad.click) clickAd();                               // tapping a playing ad = the viewer's own click on it
       });
       var bar = h("div", "adbar"), barI = h("i"); bar.appendChild(barI); box.appendChild(bar);
       var xb = pbtn(PI.x, "Close"); xb.className = "adclose pbtn"; xb.onclick = function () { closeP(); stop(false); }; box.appendChild(xb);
       // pre-roll: locked for the lock time (15 seconds by default) before the video may start; mid-roll: skip unlocks after the skip time (15 seconds)
       var skipSecs = kind === "pre" ? (adcfg && adcfg.lock != null ? +adcfg.lock : 15) : (adcfg && adcfg.skip != null ? +adcfg.skip : 15);
-      if (!(skipSecs > 0)) skipSecs = 0;
       var so = ad.skipoff ? offSecs(ad.skipoff, ad.duration || 0) : -1;
-      if (skipSecs && so > skipSecs) skipSecs = so;
+      if (so >= 0) skipSecs = Math.max(1, so);                                   // the ad's own skipoffset wins
+      else skipSecs = Math.min(15, Math.max(5, skipSecs || 5));                  // otherwise a 5-15 second countdown
       var viewNeed = Math.min(viewSecs, ad.duration > 0 ? ad.duration : viewSecs);
       function viewOk() { return vis >= viewNeed; }
       xb.style.display = viewNeed > 0 ? "none" : "";                          // no way out before a view has counted
       var sk = null;
       if (skipSecs) { sk = h("button", "adskip", "Skip in " + Math.max(skipSecs, viewNeed)); sk.style.display = "none"; box.appendChild(sk); }   // the countdown only shows once the ad is really playing
+      var lastClk = 0;
+      function clickAd() { var n0 = Date.now(); if (!ad.click || n0 - lastClk < 2500) return; lastClk = n0; fire(ad.clickTrk, av.currentTime || 0, ad.media); try { av.pause(); } catch (e) {} setTimeout(function () { openLink(ad.click); }, 200); }
       if (ad.click) {
         var lb = h("button", "adlearn", "Learn more");
-        lb.onclick = function () { fire(ad.clickTrk, av.currentTime || 0, ad.media); av.pause(); setTimeout(function () { openLink(ad.click); }, 200); };
+        lb.onclick = function (ev) { ev.stopPropagation(); clickAd(); };
         box.appendChild(lb);
       }
       root.appendChild(box);
@@ -11277,7 +11332,10 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     function midCheck() {
       if (midDone || adActive || closed || !adcfg || !adcfg.on || !adcfg.mid) return;
       var A = advC();
-      if (A.mid || A.n >= 2) { midDone = true; return; }
+      if (A.mid || A.n >= 2 || PTY || navigator.onLine === false) { midDone = true; return; }
+      var dur0 = v.duration || 0;
+      if (!dur0) return;                                                     // length not known yet
+      if (!isFinite(dur0) || dur0 < 3600) { midDone = true; return; }         // mid-roll only on titles longer than 60 minutes
       if (!A.at) {
         var rg = (v.duration || 0) >= 7200 ? adcfg.movie : adcfg.tv;
         var lo = Math.min(45, Math.max(30, +(rg && rg[0]) || 30)), hi = Math.min(45, Math.max(lo, +(rg && rg[1]) || 45));
