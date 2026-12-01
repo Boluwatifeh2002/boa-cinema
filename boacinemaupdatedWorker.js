@@ -1183,7 +1183,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-01.109";
+const APP_VERSION = "2026-12-02.111";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 self.addEventListener("install",function(e){self.skipWaiting();});
@@ -1857,6 +1857,8 @@ async function authSetup(env) {
     env.DB.prepare("CREATE INDEX IF NOT EXISTS sup_msgs_th ON sup_msgs (th, id)"),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS supp_codes (h TEXT PRIMARY KEY, label TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL, used_by TEXT, used_at INTEGER)"),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS kv (uid TEXT NOT NULL, k TEXT NOT NULL, v TEXT NOT NULL, u INTEGER NOT NULL, PRIMARY KEY (uid, k))"),
+    // v.111: a tiny per-account list of what a user downloaded (titles only, never video bytes) so a new phone can show it with a Download again button.
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS dl_list (uid TEXT NOT NULL, k TEXT NOT NULL, t TEXT NOT NULL, mt TEXT NOT NULL, tid TEXT NOT NULL, s INTEGER NOT NULL DEFAULT 1, e INTEGER NOT NULL DEFAULT 1, q INTEGER NOT NULL DEFAULT 0, p TEXT NOT NULL DEFAULT '', nat INTEGER NOT NULL DEFAULT 0, at INTEGER NOT NULL, PRIMARY KEY (uid, k))"),
     // Moderation (v2.0): one row per sanctioned account, plus an audit log. Written only when staff act or a user appeals.
     env.DB.prepare("CREATE TABLE IF NOT EXISTS sanctions (uid TEXT PRIMARY KEY, email TEXT, status TEXT NOT NULL DEFAULT 'active', until INTEGER, reason TEXT, note TEXT, warns INTEGER NOT NULL DEFAULT 0, warn_note TEXT, warn_at INTEGER, ack_at INTEGER, appeal TEXT, appeal_at INTEGER, by TEXT, at INTEGER)"),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS wall_posts (id INTEGER PRIMARY KEY AUTOINCREMENT, parent INTEGER NOT NULL DEFAULT 0, uid TEXT NOT NULL, name TEXT NOT NULL, body TEXT NOT NULL, at INTEGER NOT NULL, hidden INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'open', replies INTEGER NOT NULL DEFAULT 0)"),
@@ -2961,6 +2963,31 @@ async function authHandle(request, url, env, ctx) {
         return authJson(out);
       }
       return authJson({ error: "Not found" }, 404);
+    }
+    if (path === "/api/acct/dl/sync" && request.method === "POST") {
+      const dm = await env.DB.prepare("SELECT u.email AS email, s.status AS status, s.until AS until FROM users u LEFT JOIN sanctions s ON s.uid = u.id WHERE u.id = ?").bind(uid).first();
+      if (!dm) return authJson({ error: "Account not found." }, 401);
+      const dsn = roleFor(env, dm.email) !== "user" ? "active" : sanctionNow(dm), ro = dsn === "suspended" || dsn === "blocked";
+      const okK = (k) => typeof k === "string" && /^(movie|tv)_[A-Za-z0-9:._-]{1,40}_[0-9]{1,3}_[0-9]{1,4}$/.test(k);
+      const st = [], now = Date.now();
+      if (!ro) {
+        const add = Array.isArray(body.add) ? body.add.slice(0, 20) : [];
+        if (add.length) {
+          const c = await env.DB.prepare("SELECT COUNT(*) AS n FROM dl_list WHERE uid = ?").bind(uid).first();
+          if (c && c.n > 400) return authJson({ error: "Download list is full. Remove some old entries." }, 413);
+        }
+        add.forEach((a) => {
+          if (!a || !okK(a.k)) return;
+          const t = String(a.t || "").replace(/[\u0000-\u001f<>]/g, " ").trim().slice(0, 120) || "Video";
+          const p = /^\/[A-Za-z0-9._-]{3,80}$/.test(String(a.p || "")) ? String(a.p) : "";
+          st.push(env.DB.prepare("INSERT INTO dl_list (uid,k,t,mt,tid,s,e,q,p,nat,at) VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(uid,k) DO UPDATE SET t = excluded.t, q = excluded.q, p = excluded.p, nat = excluded.nat, at = excluded.at")
+            .bind(uid, a.k, t, a.mt === "tv" ? "tv" : "movie", String(a.id || "").slice(0, 40), Math.max(0, parseInt(a.s, 10) || 0), Math.max(0, parseInt(a.e, 10) || 0), Math.max(0, Math.min(4320, parseInt(a.q, 10) || 0)), p, a.nat ? 1 : 0, now));
+        });
+        (Array.isArray(body.del) ? body.del : []).filter(okK).slice(0, 20).forEach((k) => st.push(env.DB.prepare("DELETE FROM dl_list WHERE uid = ? AND k = ?").bind(uid, k)));
+      }
+      if (st.length) await env.DB.batch(st);
+      const rows = await env.DB.prepare("SELECT k, t, mt, tid, s, e, q, p, nat, at FROM dl_list WHERE uid = ? ORDER BY at DESC LIMIT 300").bind(uid).all();
+      return authJson({ list: (rows.results || []).map((r) => ({ k: r.k, t: r.t, mt: r.mt, id: r.tid, s: r.s, e: r.e, q: r.q, p: r.p, nat: r.nat === 1, at: r.at })), ro: ro });
     }
     if (path.indexOf("/api/acct/wall/") === 0) {
       // Community wall (v2.0): text only, one level of replies, own tables, never touches streaming. Hidden = removed from view by reports or staff.
@@ -8183,6 +8210,124 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     if (/\/api\/relay\b/.test(u)) return { ok: true, kind: "file", label: "Worker-relayed stream" };
     return { ok: true, kind: "file", label: "Direct link (type checked on save)", maybe: true };
   }
+  // ---- Tier 2 download: the browser's own download manager (no bytes through Render or the Worker) ----
+  function dlStanding() {
+    var sn = (ACC && ACC.sn) || {};
+    if (sn.status === "suspended" || sn.status === "blocked") { toast("Your account can't start new downloads right now. Saved videos still play."); return false; }
+    return true;
+  }
+  function dlDirectUrl(u) {
+    var m = /^https?:\/\/(?:www\.)?pixeldrain\.(?:com|net)\/(?:u|api\/file)\/([A-Za-z0-9_-]+)/i.exec(u);
+    if (m) return "https://pixeldrain.com/api/file/" + m[1] + "?download";
+    return u;
+  }
+  function dlFileName(st, c) {
+    var u = String((st && st.url) || ""), m = /\.(mkv|mp4|m4v|webm|mov)(?:[?#]|$)/i.exec(u.split("?")[0] + "?"), ext = m ? m[1].toLowerCase() : "mp4";
+    var t = String((c && c.title) || "Boa Cinema video").replace(/[\\\/:*?"<>|\u0000-\u001f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 80) || "Boa Cinema video";
+    if (c && c.mt === "tv") t += " (S" + c.s + "E" + c.e + ")";
+    var q = st && (st.quality || st.q); if (q && /^[A-Za-z0-9 ]{2,10}$/.test(String(q))) t += " - " + q;
+    return t + "." + ext;
+  }
+  function dlNative(st, c) {
+    var el = dlEligible(st);
+    if (!el.ok || el.kind !== "file" || (st && st.tor)) { toast(el.ok ? "This stream type can't be downloaded directly. Use Open in VLC or Copy Link." : el.reason); return false; }
+    if (!dlOn()) { toast("Sign in to download."); return false; }
+    if (!dlStanding()) return false;
+    if (navigator.onLine === false) { toast("You're offline. Connect to download."); return false; }
+    var a = document.createElement("a");
+    a.href = dlHttps(dlDirectUrl(String(st.url))); a.download = dlFileName(st, c); a.rel = "noreferrer"; a.target = "_blank"; a.style.display = "none";
+    document.body.appendChild(a);
+    try { a.click(); } catch (e) { try { window.open(a.href, "_blank", "noopener"); } catch (e2) {} }
+    setTimeout(function () { try { document.body.removeChild(a); } catch (e) {} }, 1500);
+    toast("Downloading directly to your device...");
+    try { if (c && c.id != null) dlAcctSync([dlAcctEntry(c, st, 1)], []); } catch (e) {}
+    return true;
+  }
+  // ad config is kept for 5 minutes so playback never waits on that round trip
+  function adcGet() { try { var j = JSON.parse(sessionStorage.getItem("boa_adc") || "null"); if (j && j.c && Date.now() - j.t < 300000) return j; } catch (e) {} return null; }
+  function adcWarm() {
+    if (navigator.onLine === false) return;
+    var j = adcGet(); if (j && Date.now() - j.t < 60000) return;
+    api("/api/ads/config", 0, 3000).then(function (c) { if (c) { try { sessionStorage.setItem("boa_adc", JSON.stringify({ t: Date.now(), c: c })); } catch (e) {} } }).catch(function () {});
+  }
+  // ---- v.111: account download list + saved-file import (titles only, no video bytes leave the device) ----
+  var DLAC = { list: [], at: 0, busy: 0, ro: false };
+  function dlAcctEntry(c, st, nat) {
+    return { k: c.mt + "_" + c.id + "_" + c.s + "_" + c.e, t: String(c.title || "").slice(0, 120), mt: c.mt, id: String(c.id), s: c.s, e: c.e, q: 0, p: String((c.meta && c.meta.p) || ""), nat: nat ? 1 : 0 };
+  }
+  function dlAcctSync(add, del, cb) {
+    if (!AT || !ACC || !dlOn() || navigator.onLine === false) { if (cb) cb(false); return; }
+    if (DLAC.busy) { setTimeout(function () { dlAcctSync(add, del, cb); }, 1500); return; }
+    DLAC.busy = 1;
+    acctApi("/api/acct/dl/sync", { add: add || [], del: del || [] }, function (e, j) {
+      DLAC.busy = 0;
+      if (!e && j) { DLAC.list = j.list || []; DLAC.ro = !!j.ro; DLAC.at = Date.now(); }
+      if (cb) cb(!e);
+    });
+  }
+  function dlImportFile(en, f) {
+    if (!dlOn()) { toast("Sign in to use the offline library."); return; }
+    if (!dlStanding()) return;
+    if (!window.indexedDB) { toast("This browser can't store offline files."); return; }
+    if (DLAC.imp) { toast("Still adding another file. Please wait."); return; }
+    var mime = f.type && /^video\//i.test(f.type) ? f.type : dlMime({ url: f.name }, ""), nm = String(f.name || "video.mp4");
+    var bad = dlCantPlay({ url: nm, title: nm }, mime);
+    if (bad) { toast(bad); return; }
+    if (dlIsIOS() && !dlStandalone() && f.size > 7e8) { toast("Large file on iPhone Safari: add Boa Cinema to your Home Screen first."); return; }
+    var est = navigator.storage && navigator.storage.estimate ? navigator.storage.estimate() : Promise.resolve({});
+    est.then(function (e) {
+      var room = e && e.quota ? e.quota - (e.usage || 0) : 0;
+      if (room && f.size > room * 0.95) { toast("Not enough space: needs " + fmtB(f.size) + ", about " + fmtB(room) + " free."); return; }
+      DLAC.imp = 1;
+      return dlEnsure().then(function () { return dlPoster(en.p); }).then(function (pimg) {
+        var id = "d" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), ch = DLCH, n = 0, off = 0;
+        var it = { id: id, key: en.k, owner: dlWho(), mt: en.mt, tid: en.id, s: en.s, e: en.e, title: en.t, base: en.t, url: "import://" + nm, hdr: null, kind: "file", via: "import", q: en.q || 0, prov: "Added from device", ft: nm.slice(0, 160),
+          mime: mime, ch: ch, pimg: pimg || "", bimg: "", ov: "", sub: null, status: "done", bytes: f.size, n: 0, total: f.size, cur: 0, created: Date.now(), done: Date.now(), err: "" };
+        toast("Adding to your library...");
+        function step() {
+          if (off >= f.size) return Promise.resolve();
+          return f.slice(off, off + ch).arrayBuffer().then(function (ab) {
+            var idx = n; n++; off += ab.byteLength;
+            return dlTx("chunks", "readwrite", function (st) { st.put(ab, id + ":" + idx); });
+          }).then(step);
+        }
+        return step().then(function () {
+          it.n = n; DL.items[id] = it;
+          return dlSave(it).then(function () { DLAC.imp = 0; dlPaint(); toast("Added. Tap Play to watch it offline."); });
+        }).catch(function () {
+          DLAC.imp = 0; dlDelChunks(id).catch(function () {}); toast("Couldn't add that file. Storage may be full.");
+        });
+      });
+    }).catch(function () { DLAC.imp = 0; });
+  }
+  function dlImportPick(en) {
+    var inp = document.createElement("input"); inp.type = "file"; inp.accept = "video/*,.mkv,.mp4,.m4v,.webm,.mov"; inp.style.display = "none";
+    inp.onchange = function () { var f = inp.files && inp.files[0]; try { document.body.removeChild(inp); } catch (x) {} if (f) dlImportFile(en, f); };
+    document.body.appendChild(inp); inp.click();
+  }
+  function dlAcctPaint(c, ls) {
+    if (!dlOn() || !ACC) return;
+    if (Date.now() - DLAC.at > 120000 && !DLAC.busy) dlAcctSync([], [], function (ok) { if (ok && tab === "lib" && LIBVIEW === "dl") paintLibDL(); });
+    var have = {};
+    ls.forEach(function (x) { if (x.status !== "failed") have[x.key] = 1; });
+    var rest = DLAC.list.filter(function (x) { return !have[x.k]; });
+    if (!rest.length) return;
+    var box = h("div", "dlacc"); box.appendChild(h("h3", null, "On your account"));
+    rest.slice(0, 40).forEach(function (en) {
+      var r = h("div", "dlrow dlcard"), th = h("div", "dlth");
+      if (en.p) { var im = h("img", "dlfit"); im.alt = ""; im.src = imgUrl(en.p, "w185"); th.appendChild(im); } else th.appendChild(h("div", "dlph"));
+      r.appendChild(th);
+      var inn = h("div", "in");
+      inn.appendChild(h("b", null, en.mt === "tv" ? en.t + " \u2022 S" + en.s + " E" + en.e : en.t));
+      inn.appendChild(h("div", "mt", en.nat ? "Saved to your phone's Downloads folder" : "Saved earlier. Not on this device"));
+      var act = h("div", "dlpick");
+      act.appendChild(dlBtn("Add saved file", "pri", function () { dlImportPick(en); }));
+      act.appendChild(dlBtn("Download again", "", function () { openTitle(en.mt, en.id); toast("Pick a server and tap Download."); }));
+      act.appendChild(dlBtn("Remove", "dlrm", function () { DLAC.list = DLAC.list.filter(function (x) { return x.k !== en.k; }); dlAcctSync([], [en.k]); paintLibDL(); }));
+      inn.appendChild(act); r.appendChild(inn); box.appendChild(r);
+    });
+    c.appendChild(box);
+  }
   function dlMime(it, ct) {
     if (ct && /^video\//i.test(ct)) return ct.split(";")[0];
     if (/\.webm(\?|$)/i.test(it.url)) return "video/webm";
@@ -8258,20 +8403,22 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
   function dlAdd(st, sd, c) {
     var el = dlEligible(st);
     if (!el.ok) { toast(el.reason); return; }
+    if (!dlStanding()) return;
     var cp0 = dlCantPlay(st, "");
-    if (cp0) { toast(cp0); return; }
-    if (!window.indexedDB) { toast("This browser can't store offline files."); return; }
+    if (cp0) { if (el.kind === "file") dlNative(st, c); else toast(cp0); return; }     // MKV / AVI / HEVC etc: the device's download manager saves it
+    if (!window.indexedDB) { if (el.kind === "file") dlNative(st, c); else toast("This browser can't store offline files."); return; }
     dlEnsure().then(function () {
       var key = c.mt + "_" + c.id + "_" + c.s + "_" + c.e, dup = null;
       dlMine().forEach(function (x) { if (x.key === key && x.status !== "failed") dup = x; });
       if (dup) { toast(dup.status === "done" ? "Already saved on this device." : "Already downloading."); return; }
-      toast("Checking the link...");
+      toast("Saving to offline library...");
       dlProbe(st.url, st, el.kind).then(function (pr) {
         if (!pr.ok) {
           if (/does not allow saving|Blocked by the host/i.test(String(pr.note || ""))) {
             dlMarkBlk(st.url);                                   // remember it: no more tapping the same dead end
+            if (el.kind === "file") { dlNative(st, c); return; }   // no CORS: hand it to the browser's own downloader
             var nx = DLHOOK ? DLHOOK(st.url) : "";
-            toast(nx ? "That host blocks saving. Try " + nx + " (highlighted)." : "That host blocks saving. Use Open in VLC, Odyssey or Copy Link.");
+            toast(nx ? "That host can't be saved in-app. Try " + nx + " (highlighted)." : "That host can't be saved in-app. Use Open in VLC, Odyssey or Copy Link.");
             return;
           }
           toast("Can't save this one: " + pr.note); return;
@@ -8282,12 +8429,12 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
         if (kind === "file" && pr.type && /mpegurl/i.test(pr.type)) kind = "hls";
         if (kind === "file" && pr.type && /text\/html/i.test(pr.type)) { toast("That link is a web page, not a video file."); return; }
         var cp1 = kind === "file" ? dlCantPlay(st, pr.type) : "";
-        if (cp1) { toast(cp1); return; }
+        if (cp1) { if (kind === "file") dlNative(st, c); else toast(cp1); return; }
         var est = navigator.storage && navigator.storage.estimate ? navigator.storage.estimate() : Promise.resolve({});
         est.then(function (e) {
           var room = e && e.quota ? e.quota - (e.usage || 0) : 0;
-          if (pr.total && room && pr.total > room * 0.95) { toast("Not enough space: needs " + fmtB(pr.total) + ", about " + fmtB(room) + " free."); return; }
-          if (dlIsIOS() && !dlStandalone() && pr.total > 7e8) { toast("Large file on iPhone Safari: add Boa Cinema to your Home Screen first (Share, then Add to Home Screen)."); return; }
+          if (pr.total && room && pr.total > room * 0.95) { if (kind === "file") { dlNative(st, c); return; } toast("Not enough space: needs " + fmtB(pr.total) + ", about " + fmtB(room) + " free."); return; }
+          if (dlIsIOS() && !dlStandalone() && pr.total > 7e8) { if (kind === "file") { dlNative(st, c); return; } toast("Large file on iPhone Safari: add Boa Cinema to your Home Screen first (Share, then Add to Home Screen)."); return; }
           var it = { id: "d" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), key: key, owner: dlWho(), mt: c.mt, tid: c.id, s: c.s, e: c.e, title: c.title, base: c.base,
             url: st.url, hdr: st.headers || null, kind: kind, via: pr.via, q: sd && sd.q ? sd.q : 0, prov: st.provider || "", ft: String(st.title || "").slice(0, 160), mime: dlMime({ url: st.url }, pr.type), ch: DLCH,
             pimg: "", bimg: "", ov: String((c.meta && c.meta.o) || "").slice(0, 420), sub: null, status: "queued", bytes: 0, n: 0, total: pr.total || 0, cur: 0, created: Date.now(), err: "" };
@@ -8299,6 +8446,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
               try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (x) {}
               toast("Saving for offline" + (it.sub ? " with subtitles" : "") + ". Track it under Library, Downloads.");
               try { if (window.Notification && Notification.permission === "default") Notification.requestPermission(); } catch (x) {}
+              try { dlAcctSync([dlAcctEntry(c, st, 0)], []); } catch (x) {}
               dlPaint(); dlPump(); dlFill1(it).then(function (ch) { if (ch) dlPaint(); });
             });
           });
@@ -10327,7 +10475,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
       if (lim && metaGB > lim) over(metaGB); else go();
       return;
     }
-    if (st0 && GREEN_SET[st0.url] && MAXG === "auto") { go(); return; }   // a web-ready (green / yellow) server is already checked: it always plays at once, no size read
+    if (st0 && GREEN_SET[st0.url]) { go(); return; }   // a web-ready (green / yellow) server is already checked: it always plays at once, no size read
     if (note) note.textContent = "Checking size…";
     sizeCheck(st0).then(function (r) {
       if (note && note.textContent === "Checking size…") note.textContent = "";
@@ -11105,9 +11253,10 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     }
     function getAdCfg(cb) {
       if (PTY || navigator.onLine === false) { cb({ on: false }); return; }          // never in Watch Party rooms or while offline
+      var hit = adcGet(); if (hit) { cb(hit.c); adcWarm(); return; }
       var done = false;
       var t = setTimeout(function () { if (!done) { done = true; cb({ on: false }); } }, 3000);
-      api("/api/ads/config", 0, 3000).then(function (c) { if (!done) { done = true; clearTimeout(t); cb(c || { on: false }); } }).catch(function () { if (!done) { done = true; clearTimeout(t); cb({ on: false }); } });
+      api("/api/ads/config", 0, 3000).then(function (c) { if (c) { try { sessionStorage.setItem("boa_adc", JSON.stringify({ t: Date.now(), c: c })); } catch (e) {} } if (!done) { done = true; clearTimeout(t); cb(c || { on: false }); } }).catch(function () { if (!done) { done = true; clearTimeout(t); cb({ on: false }); } });
     }
     // The ad is requested by the VIEWER's own browser (their IP, device and country, which is what the ad network needs to count an impression). The Worker is only a fallback when the ad server blocks browser requests (CORS).
     function vTx(n) { return n ? String(n.textContent || "").trim() : ""; }
@@ -11970,11 +12119,12 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
       function btn(txt, cls, fn, aria) { var b = h("button", "srcp " + cls, txt); b.type = "button"; b.setAttribute("aria-label", aria); b.onclick = function (ev) { ev.stopPropagation(); fn(); }; box.appendChild(b); }
       if (can) btn("Download", "srdl srdlp", function () { var e1 = dlEligible(st); if (!e1.ok) { toast(e1.reason); return; } dlAdd(st, { q: o.q, f: o.f }, ctx); }, "Download");
       else if (!o.tor && !off) {
+        if (dlOn() && dlEligible(st).kind === "file") btn("Download", "srdl", function () { dlNative(st, ctx); }, "Download to device");
         btn("Open in VLC", "srvlc", function () { vlcOpen(st); }, "Open in VLC");
         btn("Odyssey", "srody", function () { odyOpen(st); }, "Open in Odyssey");
       }
       if (!off) btn("Copy Link", "srcl", function () { copyLink(st.url); }, "Copy link");
-      if (!can && dlOn() && !o.tor && dlBlocked(st.url)) box.appendChild(h("span", "srblk", "Host blocks saving"));
+      if (!can && dlOn() && !o.tor && dlBlocked(st.url)) box.appendChild(h("span", "srblk", "Saves to your device"));
       return box;
     }
     function svHeavy(sv) { return sv.heavy != null ? sv.heavy : sv.tier === "r"; }
@@ -13537,7 +13687,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
       var ul = h("div", "cmcover");
       ["A custom domain, so the site has its own address", "Upgrading Cloudflare for more speed and capacity", "Upgrading Render so servers stay awake and fast", "Keeping those plans running for longer periods", "More reliable stream sources and faster fixes"].forEach(function (t) { ul.appendChild(h("div", "cmcv", t)); });
       bx.appendChild(ul);
-      var chb = h("button", "cmbtn pri", "\ud83d\udcac Chat with the Owner / Support"); chb.type = "button"; chb.style.cssText = "display:block;width:100%;margin:12px 0 4px"; chb.onclick = function () { close(); cmSupChat(); }; bx.appendChild(chb);
+      var chb = h("button", "cmbtn", "\ud83d\udcac Chat with the Owner / Support"); chb.type = "button"; chb.style.cssText = "display:block;width:100%;margin:12px 0 4px;background:rgb(var(--accent-rgb));color:#fff;border-color:transparent"; chb.onclick = function () { close(); cmSupChat(); }; bx.appendChild(chb);
       bx.appendChild(h("p", "cmsub", "Pay the owner directly in the chat. Your supporter code is sent to you there."));
       if (me.link) { var a = h("a", "cmbtn pri", "How to support"); a.href = me.link; a.target = "_blank"; a.rel = "noopener noreferrer"; a.style.cssText = "display:block;text-align:center;text-decoration:none;margin:12px 0 0"; bx.appendChild(a); }
       if (me.supporter) { bx.appendChild(cmNote("Your Supporter badge is active. Thank you!", "sm")); return; }
@@ -14344,6 +14494,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
       fm.onclick = function () { showTab("home"); };
       c.appendChild(fm);
     }
+    dlAcctPaint(c, ls);
     dlBackfill();
   }
   // a finished download of this title (a movie, or a series with exactly one saved episode) plays straight from the device
@@ -15019,7 +15170,8 @@ $("smclose").onclick = function () {
           if (bi > 0) servers.unshift(servers.splice(bi, 1)[0]);
         })();
         if (servers.length && servers[0].tier === "y" && servers[0].main.sd.sc >= 100) servers[0].tier = "g";
-        servers.forEach(function (sv) { if (sv.tier === "g" || sv.tier === "y") GREEN_SET[sv.main.st.url] = 1; });
+        servers.forEach(function (sv) { if (sv.tier === "g" || sv.tier === "y") { GREEN_SET[sv.main.st.url] = 1; (sv.alts || []).forEach(function (a) { if (a && a.st && a.st.url) GREEN_SET[a.st.url] = 1; }); } });
+        adcWarm();
         if (APP) {
           var have = {}, provHave = {};
           PREV.forEach(function (sv) { have[ukey(sv.main.st.url)] = 1; provHave[pv(sv.main)] = 1; sv.alts.forEach(function (a2) { have[ukey(a2.st.url)] = 1; }); });
