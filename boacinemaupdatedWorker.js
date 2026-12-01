@@ -1183,7 +1183,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-01.104";
+const APP_VERSION = "2026-12-01.106";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 self.addEventListener("install",function(e){self.skipWaiting();});
@@ -1847,6 +1847,9 @@ async function authSetup(env) {
     env.DB.prepare("CREATE TABLE IF NOT EXISTS cnotif (id INTEGER PRIMARY KEY AUTOINCREMENT, uid TEXT NOT NULL, kind TEXT NOT NULL, actor TEXT NOT NULL, an TEXT NOT NULL DEFAULT '', ref INTEGER NOT NULL DEFAULT 0, txt TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL, seen INTEGER NOT NULL DEFAULT 0, UNIQUE (uid, kind, actor, ref))"),
     env.DB.prepare("CREATE INDEX IF NOT EXISTS cnotif_u ON cnotif (uid, id)"),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS cprofile (uid TEXT PRIMARY KEY, bio TEXT NOT NULL DEFAULT '', genres TEXT NOT NULL DEFAULT '', favm TEXT NOT NULL DEFAULT '', favs TEXT NOT NULL DEFAULT '', wl TEXT NOT NULL DEFAULT '', wlpub INTEGER NOT NULL DEFAULT 0, act TEXT NOT NULL DEFAULT '', actpub INTEGER NOT NULL DEFAULT 0, np TEXT NOT NULL DEFAULT '', supporter INTEGER NOT NULL DEFAULT 0, sfail INTEGER NOT NULL DEFAULT 0, sat INTEGER NOT NULL DEFAULT 0)"),
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS sup_threads (id INTEGER PRIMARY KEY AUTOINCREMENT, uid TEXT NOT NULL UNIQUE, name TEXT NOT NULL DEFAULT '', topic TEXT NOT NULL DEFAULT 'other', at INTEGER NOT NULL, last INTEGER NOT NULL, sun INTEGER NOT NULL DEFAULT 0, uun INTEGER NOT NULL DEFAULT 0, nt INTEGER NOT NULL DEFAULT 0, ut INTEGER NOT NULL DEFAULT 0, st INTEGER NOT NULL DEFAULT 0, sn TEXT NOT NULL DEFAULT '')"),
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS sup_msgs (id INTEGER PRIMARY KEY AUTOINCREMENT, th INTEGER NOT NULL, who TEXT NOT NULL, sname TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '', body TEXT NOT NULL, at INTEGER NOT NULL)"),
+    env.DB.prepare("CREATE INDEX IF NOT EXISTS sup_msgs_th ON sup_msgs (th, id)"),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS supp_codes (h TEXT PRIMARY KEY, label TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL, used_by TEXT, used_at INTEGER)"),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS kv (uid TEXT NOT NULL, k TEXT NOT NULL, v TEXT NOT NULL, u INTEGER NOT NULL, PRIMARY KEY (uid, k))"),
     // Moderation (v2.0): one row per sanctioned account, plus an audit log. Written only when staff act or a user appeals.
@@ -1871,6 +1874,8 @@ async function authSetup(env) {
     if (cc.indexOf("likes") < 0) add.push("ALTER TABLE ccomments ADD COLUMN likes INTEGER NOT NULL DEFAULT 0");
     if (cc.indexOf("mn") < 0) add.push("ALTER TABLE ccomments ADD COLUMN mn TEXT NOT NULL DEFAULT ''");
     if (cp.indexOf("mn") < 0) add.push("ALTER TABLE cposts ADD COLUMN mn TEXT NOT NULL DEFAULT ''");
+    const sc = await cols("sup_threads");
+    if (sc.length && sc.indexOf("ut") < 0) { add.push("ALTER TABLE sup_threads ADD COLUMN ut INTEGER NOT NULL DEFAULT 0"); add.push("ALTER TABLE sup_threads ADD COLUMN st INTEGER NOT NULL DEFAULT 0"); add.push("ALTER TABLE sup_threads ADD COLUMN sn TEXT NOT NULL DEFAULT ''"); }
     const ps = await cols("push_subs");
     if (ps.indexOf("cm") < 0) add.push("ALTER TABLE push_subs ADD COLUMN cm INTEGER NOT NULL DEFAULT 0");
     for (const q of add) await env.DB.prepare(q).run();
@@ -1979,6 +1984,10 @@ async function communityApi0(path, body, env, uid, ctx, request) {
       return J({ error: "That code is not valid, or it was already used." }, 400);
     }
     await DB.prepare("UPDATE cprofile SET supporter = 1, sfail = 0 WHERE uid = ?").bind(uid).run();
+    try {   // the support chat deletes itself once the code is activated
+      const sth = await DB.prepare("SELECT id FROM sup_threads WHERE uid = ?").bind(uid).first();
+      if (sth) { await DB.prepare("DELETE FROM sup_msgs WHERE th = ?").bind(sth.id).run(); await DB.prepare("DELETE FROM sup_threads WHERE id = ?").bind(sth.id).run(); }
+    } catch (e) {}
     CM_FEED.m.clear();
     return J({ ok: true, supporter: true });
   }
@@ -1996,6 +2005,121 @@ async function communityApi0(path, body, env, uid, ctx, request) {
   }
   if (path.indexOf("/api/community/") !== 0) return J({ error: "Not found" }, 404);
   const sub = path.slice("/api/community/".length);
+
+  // ---------- support chat: users talk to the owner / admins; the chat deletes itself once a supporter code is activated ----------
+  if (sub.indexOf("sup/") === 0) {
+    const TOPICS = { donate: "Support / donate", problem: "Report a problem", account: "Account help", other: "Something else" };
+    const isAdmin = roleFor(env, me.email) === "admin";
+    const rl = (v) => String(v || "").toLowerCase().split(/[\s,;]+/).filter(Boolean);
+    const supMsg = async (th, who, sname, role, text) => {
+      await DB.prepare("INSERT INTO sup_msgs (th,who,sname,role,body,at) VALUES (?,?,?,?,?,?)").bind(th, who, sname, role, text, Date.now()).run();
+      const r = await DB.prepare("SELECT MAX(id) AS id FROM sup_msgs WHERE th = ?").bind(th).first();
+      return (r && r.id) || 0;
+    };
+    const supOut = (m) => ({ id: m.id, who: m.who, n: m.sname || "", r: m.role || "", t: m.body, at: m.at });
+    // staff to tell: for a donate chat the owner first (admins if no owner is set); other topics also reach moderators
+    const supNotifyStaff = async (th, topic, name, ref) => {
+      let em = [];
+      if (topic === "donate") { em = rl(env.OWNER_EMAIL || env.OWNER_EMAILS); if (!em.length) em = rl(env.ADMIN_EMAILS || env.ADMIN_EMAIL); }
+      else em = rl(env.ADMIN_EMAILS || env.ADMIN_EMAIL).concat(rl(env.MOD_EMAILS));
+      em = em.slice(0, 10); if (!em.length) return;
+      const ids = ((await DB.prepare("SELECT id FROM users WHERE lower(email) IN (" + em.map(() => "?").join(",") + ")").bind(...em).all()).results || []).map((r) => r.id);
+      for (const id of ids) await cmNotify(env, id, "support", uid, name, ref, topic === "donate" ? "wants to support, in Support chat" : "wrote in Support chat");
+    };
+    const thOf = async () => DB.prepare("SELECT * FROM sup_threads WHERE uid = ?").bind(uid).first();
+    const link = /^https:\/\//i.test(String(env.SUPPORT_LINK || "")) ? String(env.SUPPORT_LINK) : "";
+    const cleanT = (t) => String(t || "").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, "").trim().slice(0, 500);
+    const delThread = async (id) => { await DB.prepare("DELETE FROM sup_msgs WHERE th = ?").bind(id).run(); await DB.prepare("DELETE FROM sup_threads WHERE id = ?").bind(id).run(); };
+
+    if (sub === "sup/open") {
+      let th = await thOf();
+      if (!th) {
+        const topic = TOPICS[body.topic] ? String(body.topic) : "";
+        if (!topic) return J({ none: true });
+        if (rlHit("supo:" + uid, 6, 3600000)) return J({ error: "Please wait a bit before opening another chat." }, 429);
+        const t0 = Date.now();
+        await DB.prepare("INSERT OR IGNORE INTO sup_threads (uid,name,topic,at,last,sun,uun,nt) VALUES (?,?,?,?,?,1,0,?)").bind(uid, me.name, topic, t0, t0, t0).run();
+        th = await thOf();
+        const intro = topic === "donate"
+          ? "Thank you for wanting to support Boa Cinema. Please wait here while the owner or an admin answers you. When you have given, tell us your name and any reference, and your supporter code will be sent to you in this chat."
+          : "Thanks for reaching out. Please describe what you need and wait here. The owner, an admin or a moderator will answer you.";
+        const mid = await supMsg(th.id, "sys", "", "", intro);
+        await supNotifyStaff(th.id, topic, me.name, mid);
+      }
+      await DB.prepare("UPDATE sup_threads SET uun = 0 WHERE id = ?").bind(th.id).run();
+      const ms = ((await DB.prepare("SELECT * FROM sup_msgs WHERE th = ? ORDER BY id ASC LIMIT 300").bind(th.id).all()).results || []).map(supOut);
+      return J({ th: { id: th.id, topic: th.topic, label: TOPICS[th.topic] || "Support" }, msgs: ms, link: th.topic === "donate" ? link : "" });
+    }
+    if (sub === "sup/typing" && !body.id) {
+      const th = await thOf(); if (th) await DB.prepare("UPDATE sup_threads SET ut = ? WHERE id = ?").bind(Date.now(), th.id).run();
+      return J({ ok: true });
+    }
+    if (sub === "sup/msgs") {
+      const th = await thOf(); if (!th) return J({ gone: true });
+      const after = parseInt(body.after, 10) || 0;
+      const ms = ((await DB.prepare("SELECT * FROM sup_msgs WHERE th = ? AND id > ? ORDER BY id ASC LIMIT 100").bind(th.id, after).all()).results || []).map(supOut);
+      if (ms.length) await DB.prepare("UPDATE sup_threads SET uun = 0 WHERE id = ?").bind(th.id).run();
+      return J({ msgs: ms, typ: Date.now() - th.st < 6000 ? { n: th.sn || "Support" } : null });
+    }
+    if (sub === "sup/send") {
+      const th = await thOf(); if (!th) return J({ error: "This chat has ended. Open Support chat to start a new one." }, 404);
+      const t = cleanT(body.text); if (!t) return J({ error: "Write a message first." }, 400);
+      if (rlHit("sups:" + uid, 20, 10 * 60000)) return J({ error: "You are sending a lot of messages. Please wait a few minutes." }, 429);
+      const cnt = await DB.prepare("SELECT COUNT(*) AS n FROM sup_msgs WHERE th = ?").bind(th.id).first();
+      if (cnt && cnt.n >= 300) return J({ error: "This chat is full. Please close it and start a new one." }, 400);
+      const mid = await supMsg(th.id, "u", me.name, "", t);
+      const t0 = Date.now();
+      await DB.prepare("UPDATE sup_threads SET last = ?, sun = 1 WHERE id = ?").bind(t0, th.id).run();
+      if (t0 - th.nt > 60000) { await DB.prepare("UPDATE sup_threads SET nt = ? WHERE id = ?").bind(t0, th.id).run(); await supNotifyStaff(th.id, th.topic, me.name, mid); }
+      return J({ ok: true, id: mid });
+    }
+    if (sub === "sup/close") {
+      if (body.id) { if (!staff) return J({ error: "Staff only." }, 403); await delThread(parseInt(body.id, 10) || 0); }
+      else { const th = await thOf(); if (th) await delThread(th.id); }
+      return J({ ok: true });
+    }
+    // ---- staff side ----
+    if (!staff) return J({ error: "Staff only." }, 403);
+    if (sub === "sup/typing") {
+      await DB.prepare("UPDATE sup_threads SET st = ?, sn = ? WHERE id = ?").bind(Date.now(), me.name, parseInt(body.id, 10) || 0).run();
+      return J({ ok: true });
+    }
+    if (sub === "sup/inbox") {
+      await DB.prepare("DELETE FROM sup_msgs WHERE th IN (SELECT id FROM sup_threads WHERE last < ?)").bind(now - 14 * 86400000).run();
+      await DB.prepare("DELETE FROM sup_threads WHERE last < ?").bind(now - 14 * 86400000).run();
+      const rows = (await DB.prepare("SELECT t.id, t.uid, t.name, t.topic, t.last, t.sun, (SELECT body FROM sup_msgs WHERE th = t.id AND who != 'sys' ORDER BY id DESC LIMIT 1) AS prev FROM sup_threads t ORDER BY t.sun DESC, (t.topic = 'donate') DESC, t.last DESC LIMIT 50").all()).results || [];
+      return J({ list: rows.map((r) => ({ id: r.id, uid: r.uid, name: r.name, topic: r.topic, label: TOPICS[r.topic] || "Support", last: r.last, un: r.sun, prev: String(r.prev || "").slice(0, 80) })) });
+    }
+    if (sub === "sup/thread") {
+      const id = parseInt(body.id, 10) || 0, th = await DB.prepare("SELECT * FROM sup_threads WHERE id = ?").bind(id).first();
+      if (!th) return J({ gone: true });
+      const after = parseInt(body.after, 10) || 0;
+      const ms = ((await DB.prepare("SELECT * FROM sup_msgs WHERE th = ? AND id > ? ORDER BY id ASC LIMIT 300").bind(id, after).all()).results || []).map(supOut);
+      await DB.prepare("UPDATE sup_threads SET sun = 0 WHERE id = ?").bind(id).run();
+      const pr = await DB.prepare("SELECT supporter FROM cprofile WHERE uid = ?").bind(th.uid).first();
+      return J({ th: { id: th.id, uid: th.uid, name: th.name, topic: th.topic, label: TOPICS[th.topic] || "Support", supporter: !!(pr && pr.supporter) }, msgs: ms, admin: isAdmin, typ: Date.now() - th.ut < 6000 ? { n: th.name } : null });
+    }
+    if (sub === "sup/reply" || sub === "sup/code") {
+      const id = parseInt(body.id, 10) || 0, th = await DB.prepare("SELECT * FROM sup_threads WHERE id = ?").bind(id).first();
+      if (!th) return J({ error: "That chat has ended." }, 404);
+      let text = "";
+      if (sub === "sup/code") {
+        if (!isAdmin) return J({ error: "Only the owner or an admin can send a supporter code." }, 403);
+        if (rlHit("supc:" + uid, 20, 3600000)) return J({ error: "Too many codes just now." }, 429);
+        const raw = crypto.getRandomValues(new Uint8Array(8)), A = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+        const code = [...raw].map((b) => A[b % A.length]).join("");
+        await DB.prepare("INSERT INTO supp_codes (h,label,at) VALUES (?,?,?)").bind(await authHmac(env, "supp:" + code), "for " + cmClean(th.name, 40), now).run();
+        text = "Thank you, " + th.name + ". Your supporter code is " + code.slice(0, 4) + "-" + code.slice(4) + ". Open Profile, tap Learn more / activate code and enter it. This chat will be deleted when you activate it.";
+      } else {
+        text = cleanT(body.text); if (!text) return J({ error: "Write a message first." }, 400);
+      }
+      const mid = await supMsg(th.id, "s", me.name, cmRoleTag(env, me.email) || "staff", text);
+      await DB.prepare("UPDATE sup_threads SET last = ?, sun = 0, uun = 1 WHERE id = ?").bind(Date.now(), th.id).run();
+      await cmNotify(env, th.uid, "support", uid, me.name, mid, sub === "sup/code" ? "sent you your supporter code" : "replied in Support chat");
+      return J({ ok: true, id: mid });
+    }
+    return J({ error: "Not found" }, 404);
+  }
 
   // ---------- my account ----------
   if (sub === "me") {
@@ -5733,6 +5857,24 @@ body.cmode{overflow:hidden}
 .cmsw input:checked+.cmtg{background:var(--accent)}.cmsw input:checked+.cmtg::after{transform:translateX(18px)}
 .cmsupcard{filter:grayscale(1);opacity:.85}.cmsupcard.on{filter:none;opacity:1;border-color:rgba(246,211,101,.5)}
 .cmsupcard p{color:#d4d4d8;font-size:13.5px;margin:10px 0}
+.suph{display:flex;align-items:center;gap:8px;margin:0 0 10px}.suph b{flex:1;font-size:16px;color:#fff;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.supx{border:1px solid rgba(255,255,255,.16);background:rgba(255,255,255,.07);color:#e4e4e7;font:inherit;font-size:12.5px;font-weight:700;border-radius:999px;padding:7px 12px}
+.supact{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 10px}.supact .cmbtn,.supact a{flex:1 1 140px;display:block;text-align:center;text-decoration:none;margin:0;width:auto}
+.supm{display:flex;flex-direction:column;gap:8px;max-height:46vh;min-height:150px;overflow-y:auto;padding:4px 2px;-webkit-overflow-scrolling:touch}
+.supb{max-width:84%;padding:9px 12px;border-radius:16px;font-size:14.5px;line-height:1.4;color:#f4f4f5;word-wrap:break-word;overflow-wrap:anywhere;white-space:pre-wrap}
+.supb b{display:block;font-size:12px;color:#a1a1aa;margin-bottom:2px}.supb b em{font-style:normal;color:rgb(var(--accent-rgb))}
+.supb i{display:block;font-style:normal;font-size:10.5px;color:rgba(255,255,255,.5);margin-top:3px}
+.supb.me{align-self:flex-end;background:rgb(var(--accent-rgb));border-bottom-right-radius:5px}
+.supb.them{align-self:flex-start;background:rgba(255,255,255,.1);border-bottom-left-radius:5px}
+.supb.sys{align-self:center;background:rgba(255,255,255,.06);color:#d4d4d8;text-align:center;font-size:13px;max-width:94%}
+.suptyp{display:flex;align-items:center;gap:7px;font-size:12px;color:#a1a1aa;height:18px;margin-top:6px}
+.suptyp .dots{display:inline-flex;gap:3px}.suptyp .dots i{width:5px;height:5px;border-radius:50%;background:#a1a1aa;animation:suptd 1.1s infinite ease-in-out}.suptyp .dots i:nth-child(2){animation-delay:.18s}.suptyp .dots i:nth-child(3){animation-delay:.36s}
+@keyframes suptd{0%,80%,100%{opacity:.25;transform:translateY(0)}40%{opacity:1;transform:translateY(-3px)}}
+#cmsup{width:36px;padding:0!important;font-size:16px!important}
+.supin{display:flex;gap:8px;margin-top:10px}.supin .cminp{flex:1;min-width:0;margin:0}
+.supopt{display:flex;align-items:center;gap:12px;width:100%;text-align:left;border:1px solid rgba(255,255,255,.1);background:rgba(255,255,255,.05);color:#fff;font:inherit;border-radius:14px;padding:13px 14px;margin:0 0 9px}
+.supopt .ico{font-size:22px}.supopt .tx{display:flex;flex-direction:column;min-width:0;flex:1}.supopt b{font-size:15px}.supopt em{font-style:normal;font-size:12.5px;color:#a1a1aa;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.supnew{font-style:normal;font-size:9.5px;font-weight:900;letter-spacing:.08em;background:#ef4444;color:#fff;border-radius:999px;padding:2px 6px;margin-left:8px}
 .cmcode{font:800 26px/1.2 ui-monospace,Menlo,monospace;letter-spacing:.12em;text-align:center;padding:16px;border-radius:14px;background:rgba(255,255,255,.08);color:#fff;user-select:all}
 .cmcover{margin:8px 0 4px}.cmcv{padding:9px 12px;border-radius:12px;background:rgba(255,255,255,.06);margin:0 0 6px;font-size:13.5px;color:#e4e4e7}
 .cmmore{display:block;width:100%;margin:6px 0 0;padding:13px;border-radius:14px;border:1px solid var(--line);background:rgba(255,255,255,.06);color:#fff;font:inherit;font-weight:700}
@@ -6324,7 +6466,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
 
 <div id="v-me" class="view"></div>
 
-<div id="cm" role="region" aria-label="Community"><div id="cmh"><button id="cmback" type="button" aria-label="Back" style="display:none">‹</button><b id="cmt">Feed</b><button id="cmbell" type="button" aria-label="Notifications">🔔<i id="cmdot"></i></button><button id="cmexit" type="button">Cinema</button></div><div id="cmb"></div><nav id="cmnav" aria-label="Community"></nav></div>
+<div id="cm" role="region" aria-label="Community"><div id="cmh"><button id="cmback" type="button" aria-label="Back" style="display:none">‹</button><b id="cmt">Feed</b><button id="cmsup" type="button" aria-label="Support chat">💬</button><button id="cmbell" type="button" aria-label="Notifications">🔔<i id="cmdot"></i></button><button id="cmexit" type="button">Cinema</button></div><div id="cmb"></div><nav id="cmnav" aria-label="Community"></nav></div>
 <nav id="nav" aria-label="Main">
   <button class="ni on" data-tab="home"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 3.1 3 10.4V21h6.5v-6h5v6H21V10.4z"/></svg>Home</button>
   <button class="ni" data-tab="search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/></svg>Search</button>
@@ -7887,6 +8029,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     [["Terms", "/terms"], ["Privacy", "/privacy"], ["Legal", "/legal"]].forEach(function (l) {
       var a = document.createElement("a"); a.href = l[1]; a.target = "_blank"; a.rel = "noopener"; a.textContent = l[0]; lk.appendChild(a);
     });
+    if (ACC) { var scl = document.createElement("a"); scl.href = "#"; scl.textContent = "Support chat"; scl.onclick = function (ev) { ev.preventDefault(); cmSupChat(); }; lk.appendChild(scl); }
     c.appendChild(lk);
     return c;
   }
@@ -12440,7 +12583,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
   var CM = { on: false, tab: "feed", ftab: "latest", me: null, posts: [], more: false, rq: "public", sus: false, poll: 0, sync: 0 };
   var CM_TABS = [["feed", "Feed", "M4 5h16v11H8l-4 4z"], ["req", "Requests", "M12 3v18M3 12h18"], ["me", "My Account", "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4 21a8 8 0 0 1 16 0"]];
   var CM_GENRES = ["Action", "Adventure", "Animation", "Anime", "Comedy", "Crime", "Documentary", "Drama", "Family", "Fantasy", "Horror", "Mystery", "Romance", "Sci-Fi", "Thriller", "War"];
-  var CM_NP = [["like", "Likes"], ["love", "Loves"], ["comment", "Comments and replies"], ["mention", "Mentions"], ["reshare", "Reshares"], ["follow", "New followers"], ["request", "Request updates"]];
+  var CM_NP = [["like", "Likes"], ["love", "Loves"], ["comment", "Comments and replies"], ["mention", "Mentions"], ["reshare", "Reshares"], ["follow", "New followers"], ["request", "Request updates"], ["support", "Support chat replies"]];
   function cmApi(path, body, cb) {
     if (navigator.onLine === false) { cb({ s: 0, m: "You are offline. Community needs internet. Your saved downloads still play." }, null); return; }
     acctApi(path, body || {}, function (e, j) {
@@ -12476,14 +12619,14 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     var a = h("button", "cmbtn pri", "Back to Cinema"); a.type = "button"; a.onclick = cmLeave; bx.appendChild(a);
     var d = h("button", "cmbtn", "Open my downloads"); d.type = "button"; d.onclick = function () { cmLeave(); LIBVIEW = "dl"; showTab("lib"); }; bx.appendChild(d);
     b.appendChild(bx);
-    $("cmnav").style.display = "none"; $("cmbell").style.display = "none";
+    $("cmnav").style.display = "none"; $("cmbell").style.display = "none"; $("cmsup").style.display = "none";
   }
   function cmEnter() {
     if (!canWatch()) { needAuth("Sign in to join the Community."); return; }
     if (CM.on) return;
     CM.on = true; CM.sus = false;
     document.body.classList.add("cmode"); $("cm").className = "on";
-    $("cmnav").style.display = ""; $("cmbell").style.display = "";
+    $("cmnav").style.display = ""; $("cmbell").style.display = ""; $("cmsup").style.display = "";
     cmModeSync(); cmNavDraw();
     var b = cmBody(); b.textContent = ""; b.appendChild(cmNote("Loading..."));
     cmApi("/api/community/me", {}, function (e, j) {
@@ -13055,6 +13198,10 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     sp.appendChild(h("p", null, me.supporter ? "Thank you for keeping Boa Cinema running. Your badge shows on your posts and profile." : "Optional. Boa Cinema stays free for everyone. Supporting helps pay for servers and a custom domain."));
     var sb = h("button", "cmbtn " + (me.supporter ? "" : "pri"), me.supporter ? "See what support covers" : "Learn more / activate code"); sb.type = "button"; sb.onclick = cmSupporter; sp.appendChild(sb);
     b.appendChild(sp);
+    var sc = h("div", "cmsec"); sc.appendChild(h("h3", "cmh3", "Help"));
+    var scb = h("button", "cmbtn", "Support chat"); scb.type = "button"; scb.onclick = cmSupChat; sc.appendChild(scb);
+    if (me.staff) { var sib = h("button", "cmbtn", "Support inbox"); sib.type = "button"; sib.style.marginTop = "8px"; sib.onclick = cmSupInbox; sc.appendChild(sib); }
+    b.appendChild(sc);
     // entertainment identity
     var f = { bio: me.bio || "", genres: (me.genres || []).slice(), favm: (me.favm || []).slice(), favs: (me.favs || []).slice(), wlpub: me.wlpub, actpub: me.actpub };
     var ed = h("div", "cmsec"); ed.appendChild(h("h3", "cmh3", "Your entertainment profile"));
@@ -13127,6 +13274,128 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
       ad.appendChild(gb); b.appendChild(ad);
     }
   }
+  // ================= Support chat =================
+  var SUP_TOPICS = [["donate", "\ud83d\udc9b", "Support / donate", "Help keep Boa Cinema running"], ["problem", "\ud83d\udee0", "Report a problem", "Something is not working"], ["account", "\ud83d\udc64", "Account help", "Sign in, password or profile"], ["other", "\ud83d\udcac", "Something else", "Anything else you want to say"]];
+  // one chat view for both sides: o.staff = true for the inbox side; o.fetch(after, cb) returns new messages; o.send(text, cb) posts one
+  function cmChatUI(bx, o) {
+    var list = h("div", "supm"), last = 0, seen = {}, timer = 0;
+    var inw = h("div", "supin"), ta = document.createElement("input"); ta.type = "text"; ta.className = "cminp"; ta.placeholder = "Write a message..."; ta.maxLength = 500; ta.autocomplete = "off";
+    var sb = h("button", "cmsendbtn", "Send"); sb.type = "button";
+    var ty = h("div", "suptyp"); ty.style.visibility = "hidden";
+    var dots = h("span", "dots"); dots.appendChild(h("i")); dots.appendChild(h("i")); dots.appendChild(h("i")); var tyn = h("span", null, ""); ty.appendChild(dots); ty.appendChild(tyn);
+    inw.appendChild(ta); inw.appendChild(sb);
+    bx.appendChild(list); bx.appendChild(ty); bx.appendChild(inw);
+    var lastTy = 0;
+    ta.addEventListener("input", function () { var t0 = Date.now(); if (ta.value && t0 - lastTy > 2500 && o.typing) { lastTy = t0; o.typing(); } });
+    function add(m) {
+      if (seen[m.id]) return; seen[m.id] = 1; if (m.id > last) last = m.id;
+      var mine = o.staff ? m.who === "s" : m.who === "u";
+      var b = h("div", "supb " + (m.who === "sys" ? "sys" : mine ? "me" : "them"));
+      if (m.who !== "sys" && !mine) { var nm = h("b", null, m.n || (m.who === "s" ? "Boa Cinema" : "User")); if (m.who === "s" && m.r) nm.appendChild(h("em", null, m.r === "owner" ? " \u00b7 Owner" : m.r === "admin" ? " \u00b7 Admin" : " \u00b7 Moderator")); b.appendChild(nm); }
+      b.appendChild(h("span", null, m.t)); b.appendChild(h("i", null, cmAgo(m.at)));
+      var near = list.scrollHeight - list.scrollTop - list.clientHeight < 90;
+      list.appendChild(b); if (near || m.who !== "sys") list.scrollTop = list.scrollHeight;
+    }
+    function tick() {
+      if (!document.body.contains(bx)) { clearInterval(timer); return; }
+      if (document.hidden) return;
+      o.fetch(last, function (e, j) { if (e) { if (j && j.gone) { clearInterval(timer); } return; } if (j && j.gone) { clearInterval(timer); add({ id: 9e9, who: "sys", t: "This chat has ended." , at: Date.now() }); inw.style.display = "none"; return; } (j.msgs || []).forEach(add); if (j && j.typ) { tyn.textContent = (j.typ.n || "Someone") + " is typing"; ty.style.visibility = "visible"; clearTimeout(ty._t); ty._t = setTimeout(function () { ty.style.visibility = "hidden"; }, 4500); } else ty.style.visibility = "hidden"; });
+    }
+    function send() {
+      var v = ta.value.trim(); if (v.length < 1) return;
+      sb.disabled = true;
+      o.send(v, function (e) { sb.disabled = false; if (e) { toast(e.m); return; } ta.value = ""; tick(); });
+    }
+    sb.onclick = send; ta.onkeydown = function (ev) { if (ev.key === "Enter") { ev.preventDefault(); send(); } };
+    timer = setInterval(tick, 2500);
+    return { add: add, tick: tick, input: ta };
+  }
+  function cmSupChat() {
+    if (!AT) { toast("Sign in to use Support chat."); return; }
+    cmSheet("Support chat", function (bx, close) {
+      function menu() {
+        bx.textContent = "";
+        bx.appendChild(h("p", "cmsub", "Chat directly with the owner or an admin. What do you need?"));
+        SUP_TOPICS.forEach(function (t) {
+          var b = h("button", "supopt"); b.type = "button";
+          b.appendChild(h("span", "ico", t[1])); var d = h("span", "tx"); d.appendChild(h("b", null, t[2])); d.appendChild(h("em", null, t[3])); b.appendChild(d);
+          b.onclick = function () { start(t[0]); };
+          bx.appendChild(b);
+        });
+      }
+      function start(topic) {
+        bx.textContent = ""; bx.appendChild(cmNote("Opening..."));
+        cmApi("/api/community/sup/open", { topic: topic || "" }, function (e, j) {
+          if (e) { bx.textContent = ""; bx.appendChild(cmNote(e.m)); return; }
+          if (j.none) { menu(); return; }
+          bx.textContent = "";
+          var hd = h("div", "suph"); hd.appendChild(h("b", null, j.th.label));
+          var cl = h("button", "supx", "End chat"); cl.type = "button"; var arm = 0;
+          cl.onclick = function () { if (!arm) { arm = 1; cl.textContent = "Tap again to delete"; setTimeout(function () { arm = 0; cl.textContent = "End chat"; }, 3000); return; } cmApi("/api/community/sup/close", {}, function (e2) { if (e2) { toast(e2.m); return; } close(); toast("Chat deleted"); }); };
+          hd.appendChild(cl); bx.appendChild(hd);
+          if (j.th.topic === "donate") {
+            var act = h("div", "supact");
+            if (j.link) { var a = h("a", "cmbtn", "Open giving link"); a.href = j.link; a.target = "_blank"; a.rel = "noopener noreferrer"; act.appendChild(a); }
+            var hc = h("button", "cmbtn", "I have a code"); hc.type = "button"; hc.onclick = function () { cmSupporter(); }; act.appendChild(hc);
+            bx.appendChild(act);
+          }
+          var ui = cmChatUI(bx, {
+            staff: false,
+            fetch: function (after, cb) { cmApi("/api/community/sup/msgs", { after: after }, cb); },
+            send: function (t, cb) { cmApi("/api/community/sup/send", { text: t }, cb); },
+            typing: function () { cmApi("/api/community/sup/typing", {}, function () {}); }
+          });
+          j.msgs.forEach(ui.add);
+        });
+      }
+      start("");
+    });
+  }
+  function cmSupInbox() {
+    cmSheet("Support inbox", function (bx, close) {
+      bx.appendChild(cmNote("Loading..."));
+      cmApi("/api/community/sup/inbox", {}, function (e, j) {
+        bx.textContent = "";
+        if (e) { bx.appendChild(cmNote(e.m)); return; }
+        if (!j.list.length) { bx.appendChild(cmNote("No open chats.")); return; }
+        j.list.forEach(function (t) {
+          var r = h("button", "supopt"); r.type = "button";
+          r.appendChild(h("span", "ico", t.topic === "donate" ? "\ud83d\udc9b" : "\ud83d\udcac"));
+          var d = h("span", "tx"); var b1 = h("b", null, t.name); if (t.un) b1.appendChild(h("i", "supnew", "NEW")); d.appendChild(b1); d.appendChild(h("em", null, t.label + (t.prev ? " \u00b7 " + t.prev : ""))); r.appendChild(d);
+          r.onclick = function () { close(); cmSupStaff(t.id); };
+          bx.appendChild(r);
+        });
+      });
+    });
+  }
+  function cmSupStaff(id) {
+    cmSheet("Support chat", function (bx, close) {
+      bx.appendChild(cmNote("Loading..."));
+      cmApi("/api/community/sup/thread", { id: id }, function (e, j) {
+        bx.textContent = "";
+        if (e || j.gone) { bx.appendChild(cmNote(e ? e.m : "That chat has ended.")); return; }
+        var hd = h("div", "suph"); var tt = h("b", null, j.th.name + " \u00b7 " + j.th.label); hd.appendChild(tt);
+        var back = h("button", "supx", "Inbox"); back.type = "button"; back.onclick = function () { close(); cmSupInbox(); }; hd.appendChild(back); bx.appendChild(hd);
+        if (j.th.supporter) bx.appendChild(cmNote("Already a Supporter.", "sm"));
+        var act = h("div", "supact");
+        if (j.admin) {
+          var cb = h("button", "cmbtn pri", "Send supporter code"); cb.type = "button"; var a1 = 0;
+          cb.onclick = function () { if (!a1) { a1 = 1; cb.textContent = "Tap again to send a code"; setTimeout(function () { a1 = 0; cb.textContent = "Send supporter code"; }, 3000); return; } cmApi("/api/community/sup/code", { id: id }, function (e2) { if (e2) { toast(e2.m); return; } toast("Code sent in the chat"); ui.tick(); }); };
+          act.appendChild(cb);
+        }
+        var dl = h("button", "cmbtn", "Close and delete"); dl.type = "button"; var a2 = 0;
+        dl.onclick = function () { if (!a2) { a2 = 1; dl.textContent = "Tap again to delete"; setTimeout(function () { a2 = 0; dl.textContent = "Close and delete"; }, 3000); return; } cmApi("/api/community/sup/close", { id: id }, function (e2) { if (e2) { toast(e2.m); return; } close(); toast("Chat deleted"); }); };
+        act.appendChild(dl); bx.appendChild(act);
+        var ui = cmChatUI(bx, {
+          staff: true,
+          fetch: function (after, cb) { cmApi("/api/community/sup/thread", { id: id, after: after }, cb); },
+          send: function (t, cb) { cmApi("/api/community/sup/reply", { id: id, text: t }, cb); },
+          typing: function () { cmApi("/api/community/sup/typing", { id: id }, function () {}); }
+        });
+        j.msgs.forEach(ui.add);
+      });
+    });
+  }
   function cmSupporter() {
     cmSheet("Supporter", function (bx, close) {
       var me = CM.me || {};
@@ -13137,6 +13406,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
       bx.appendChild(ul);
       if (me.link) { var a = h("a", "cmbtn pri", "How to support"); a.href = me.link; a.target = "_blank"; a.rel = "noopener noreferrer"; a.style.cssText = "display:block;text-align:center;text-decoration:none;margin:12px 0 0"; bx.appendChild(a); }
       if (me.supporter) { bx.appendChild(cmNote("Your Supporter badge is active. Thank you!", "sm")); return; }
+      var chb = h("button", "cmbtn", "Chat with the owner or an admin"); chb.type = "button"; chb.style.marginTop = "8px"; chb.onclick = function () { close(); cmSupChat(); }; bx.appendChild(chb);
       bx.appendChild(h("b", "cmlbl", "Have a supporter code?"));
       var inp = document.createElement("input"); inp.type = "text"; inp.className = "cminp"; inp.placeholder = "XXXX-XXXX"; inp.maxLength = 20; inp.autocomplete = "off"; inp.setAttribute("autocapitalize", "characters");
       bx.appendChild(inp);
@@ -13241,7 +13511,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     });
   }
   // ----- notifications -----
-  var CM_NTXT = { like: "👍", love: "❤️", clike: "❤️", comment: "💬", reply: "↩️", mention: "@", reshare: "🔁", follow: "👤", request: "📋" };
+  var CM_NTXT = { like: "👍", love: "❤️", clike: "❤️", comment: "💬", reply: "↩️", mention: "@", reshare: "🔁", follow: "👤", request: "📋", support: "\ud83d\udee0" };
   function cmNotifs() {
     var b = cmBody(); b.textContent = ""; cmTitle("Notifications", function () { cmShow(CM.tab); });
     b.appendChild(cmNote("Loading..."));
@@ -13256,6 +13526,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
         r.onclick = function () {
           if (n.kind === "follow") cmProfile(n.actor);
           else if (n.kind === "request") { CM.rq = "mine"; cmShow("req"); }
+          else if (n.kind === "support") { if (CM.me && CM.me.staff && n.actor !== (CM.me && CM.me.id)) cmSupInbox(); else cmSupChat(); }
           else cmComments({ id: n.ref, cmts: 0 }, null);
         };
         b.appendChild(r);
@@ -13273,6 +13544,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
   $("mdc").onclick = function () { if (CM.on) cmLeave(); };
   $("cmexit").onclick = cmLeave;
   $("cmbell").onclick = cmNotifs;
+  $("cmsup").onclick = function () { if (CM.me && CM.me.staff) cmSupInbox(); else cmSupChat(); };
 
   // ---------- Live TV & Shows (own page: #/live-tv). Open to guests; the list comes from the admin-managed directory. ----------
   var LV = { items: [], cats: ["Live TV", "Shows", "News", "Sports", "Movies", "Entertainment", "Kids"], cat: "All", q: "", at: 0, loading: false, err: "" };
@@ -14080,6 +14352,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     item(l2, "Library", canWatch() ? LIB.length + (LIB.length === 1 ? " title" : " titles") : "Sign in", function () { showTab("lib"); });
     if (dlOn()) item(l2, "Downloads", dlCount() + " saved", function () { LIBVIEW = "dl"; showTab("lib"); });
     if (ACC && ACC.role !== "blocked") item(l2, "Watch party", PTY ? partyWord(PTY.count) : "Join with a code", function () { partySheet(); });
+    if (ACC && ACC.role !== "blocked") item(l2, "Support chat", "Talk to the owner", function () { cmSupChat(); });
     if (ACC && ACC.role !== "blocked") item(l2, "Community wall", "Share & reply", function () { location.href = "/wall"; });
     // 3. Staff tools (only for people who have them)
     var staffTools = dlAdmin() || isStaff() || IS_OWNER || (ACC && (ACC.ao || ACC.role === "admin"));
