@@ -1183,12 +1183,14 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-11-30.100";
+const APP_VERSION = "2026-12-01.104";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 self.addEventListener("install",function(e){self.skipWaiting();});
 self.addEventListener("push",function(e){
-  e.waitUntil(fetch("/api/auth/updates",{cache:"no-store"}).then(function(r){return r.json();}).then(function(j){var u=(j&&j.list&&j.list[0])||{};return {t:u.t||"New on Boa Cinema",b:u.b||"Tap to see what is new.",u:u.mt&&u.i?"/?id="+u.i+"&type="+u.mt:"/"};}).catch(function(){return {t:"New on Boa Cinema",b:"Tap to see what is new.",u:"/"};}).then(function(m){return self.registration.showNotification(m.t,{body:m.b,icon:"/icon-192.png",badge:"/icon-192.png",tag:"boa-upd",data:{u:m.u}});}));
+  var gen=function(){return fetch("/api/auth/updates",{cache:"no-store"}).then(function(r){return r.json();}).then(function(j){var u=(j&&j.list&&j.list[0])||{};return {t:u.t||"New on Boa Cinema",b:u.b||"Tap to see what is new.",u:u.mt&&u.i?"/?id="+u.i+"&type="+u.mt:"/",g:"boa-upd"};}).catch(function(){return {t:"New on Boa Cinema",b:"Tap to see what is new.",u:"/",g:"boa-upd"};});};
+  var peek=function(){return self.registration.pushManager.getSubscription().then(function(sb){if(!sb)return null;return fetch("/api/auth/push/peek",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({ep:sb.endpoint}),cache:"no-store"}).then(function(r){return r.json();}).then(function(j){return j&&j.t?{t:j.t,b:j.b,u:j.u||"/?cm=1",g:"boa-cm"}:null;});}).catch(function(){return null;});};
+  e.waitUntil(peek().then(function(m){return m||gen();}).then(function(m){return self.registration.showNotification(m.t,{body:m.b,icon:"/icon-192.png",badge:"/icon-192.png",tag:m.g,renotify:m.g==="boa-cm",data:{u:m.u}});}));
 });
 self.addEventListener("notificationclick",function(e){
   e.notification.close();
@@ -1835,6 +1837,7 @@ async function authSetup(env) {
     env.DB.prepare("CREATE INDEX IF NOT EXISTS cposts_u ON cposts (uid, id)"),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS ccomments (id INTEGER PRIMARY KEY AUTOINCREMENT, post INTEGER NOT NULL, uid TEXT NOT NULL, name TEXT NOT NULL, body TEXT NOT NULL, at INTEGER NOT NULL, hidden INTEGER NOT NULL DEFAULT 0)"),
     env.DB.prepare("CREATE INDEX IF NOT EXISTS ccom_p ON ccomments (post, id)"),
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS ccl (cid INTEGER NOT NULL, uid TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (cid, uid))"),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS creact (post INTEGER NOT NULL, uid TEXT NOT NULL, kind INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (post, uid))"),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS cfollow (a TEXT NOT NULL, b TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (a, b))"),
     env.DB.prepare("CREATE INDEX IF NOT EXISTS cfollow_b ON cfollow (b)"),
@@ -1860,6 +1863,19 @@ async function authSetup(env) {
     env.DB.prepare("CREATE TABLE IF NOT EXISTS party_members (code TEXT NOT NULL, uid TEXT NOT NULL, name TEXT NOT NULL, joined INTEGER NOT NULL, seen INTEGER NOT NULL, PRIMARY KEY (code, uid))"),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS modlog (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, actor TEXT NOT NULL, arole TEXT NOT NULL, uid TEXT NOT NULL, target TEXT NOT NULL, action TEXT NOT NULL, reason TEXT, note TEXT)"),
   ]);
+  // v.101: comment replies, comment likes and mentions add columns to tables that already exist (checked once per cold start, nothing is lost)
+  try {
+    const cols = async (t) => ((await env.DB.prepare("PRAGMA table_info(" + t + ")").all()).results || []).map((r) => r.name);
+    const cc = await cols("ccomments"), cp = await cols("cposts"), add = [];
+    if (cc.indexOf("par") < 0) add.push("ALTER TABLE ccomments ADD COLUMN par INTEGER NOT NULL DEFAULT 0");
+    if (cc.indexOf("likes") < 0) add.push("ALTER TABLE ccomments ADD COLUMN likes INTEGER NOT NULL DEFAULT 0");
+    if (cc.indexOf("mn") < 0) add.push("ALTER TABLE ccomments ADD COLUMN mn TEXT NOT NULL DEFAULT ''");
+    if (cp.indexOf("mn") < 0) add.push("ALTER TABLE cposts ADD COLUMN mn TEXT NOT NULL DEFAULT ''");
+    const ps = await cols("push_subs");
+    if (ps.indexOf("cm") < 0) add.push("ALTER TABLE push_subs ADD COLUMN cm INTEGER NOT NULL DEFAULT 0");
+    for (const q of add) await env.DB.prepare(q).run();
+    await env.DB.prepare("CREATE INDEX IF NOT EXISTS ccom_par ON ccomments (par)").run();
+  } catch (e) {}
   authReady = true;
 }
 // Cinema Lounge live channel lives in Render's memory (text only: chat, reactions, voice signaling). From a Worker-hosted page it is only forwarded; nothing is stored here.
@@ -1892,16 +1908,49 @@ function cmTitleItem(x) {
   const p = String(x.p || "");
   return { mt: mt, id: id, t: t, p: /^\/[A-Za-z0-9_.-]{4,60}$/.test(p) ? p : "" };
 }
+// only people who really exist and whose @Name is really in the text count as mentioned (max 5)
+async function cmMentions(DB, ids, text) {
+  const list = Array.isArray(ids) ? ids.map((x) => String(x || "").replace(/[^0-9a-f]/gi, "").slice(0, 40)).filter(Boolean).slice(0, 5) : [];
+  if (!list.length) return [];
+  const rows = (await DB.prepare("SELECT id, name FROM users WHERE id IN (" + list.map(() => "?").join(",") + ")").bind(...list).all()).results || [];
+  return rows.filter((r) => String(text || "").indexOf("@" + r.name) > -1).map((r) => ({ id: r.id, n: r.name }));
+}
 async function cmNotify(env, uid, kind, actor, an, ref, txt) {
   if (!uid || uid === actor) return;
   try {
     const p = await env.DB.prepare("SELECT np FROM cprofile WHERE uid = ?").bind(uid).first();
     const np = cmJson(p && p.np, {});
-    if (np[kind] === 0) return;
+    if (np[kind === "reply" ? "comment" : kind === "clike" ? "like" : kind] === 0) return;
     await env.DB.prepare("INSERT OR IGNORE INTO cnotif (uid,kind,actor,an,ref,txt,at) VALUES (?,?,?,?,?,?,?)").bind(uid, kind, actor, cmClean(an, 40), ref || 0, cmClean(txt, 80), Date.now()).run();
+    const cx = globalThis.__cmctx, pj = cmPushTickle(env, uid);
+    if (cx && cx.waitUntil) cx.waitUntil(pj);
+  } catch (e) {}
+}
+// A phone push for a Community notification. The push itself carries no text; the phone then asks /api/auth/push/peek (by its own private endpoint) what to show.
+const cmPushLast = new Map();
+async function cmPushTickle(env, uid) {
+  try {
+    if (!env.VAPID_PUBLIC_KEY || !env.VAPID_PRIVATE_KEY) return;
+    const t = Date.now(), last = cmPushLast.get(uid) || 0;
+    if (t - last < 15000) return;      // one buzz per 15 seconds per person; the notification text says how many are new
+    cmPushLast.set(uid, t); if (cmPushLast.size > 500) cmPushLast.clear();
+    const rows = (await env.DB.prepare("SELECT endpoint FROM push_subs WHERE uid = ? ORDER BY at DESC LIMIT 3").bind(uid).all()).results || [];
+    for (const r of rows) {
+      await env.DB.prepare("UPDATE push_subs SET cm = 1 WHERE endpoint = ?").bind(r.endpoint).run();
+      const x = await webPushSend(env, r);
+      if (x === "gone") await env.DB.prepare("DELETE FROM push_subs WHERE endpoint = ?").bind(r.endpoint).run();
+    }
   } catch (e) {}
 }
 async function communityApi(path, body, env, uid, ctx, request) {
+  globalThis.__cmctx = ctx;
+  try { return await communityApi0(path, body, env, uid, ctx, request); }
+  catch (e) {
+    console.warn("community", path, (e && e.message) || e);
+    return authJson({ error: "Couldn't load that just now. Please try again. (" + String((e && e.message) || "error").replace(/[^\w .:()-]/g, "").slice(0, 70) + ")" }, 500);
+  }
+}
+async function communityApi0(path, body, env, uid, ctx, request) {
   const DB = env.DB, now = Date.now();
   const me = await DB.prepare("SELECT u.name AS name, u.email AS email, s.status AS status, s.until AS until FROM users u LEFT JOIN sanctions s ON s.uid = u.id WHERE u.id = ?").bind(uid).first();
   if (!me) return authJson({ error: "Account not found." }, 401);
@@ -2005,8 +2054,8 @@ async function communityApi(path, body, env, uid, ctx, request) {
   }
 
   // ---------- feed ----------
-  const mapPost = (r, fl) => ({ id: r.id, uid: r.uid, name: r.name, body: r.body, at: r.at, mt: r.mt, tid: r.tid, ttl: r.ttl, likes: r.likes, loves: r.loves, shares: r.shares, cmts: r.cmts, sup: !!r.sup, staff: roleFor(env, r.email) !== "user", sr: cmRoleTag(env, r.email), mine: r.uid === uid, hidden: r.hidden === 1, k: fl.k[r.id] || 0, rs: !!fl.rs[r.id] });
-  const POSTCOLS = "p.id AS id, p.uid AS uid, p.name AS name, p.body AS body, p.at AS at, p.mt AS mt, p.tid AS tid, p.ttl AS ttl, p.rof AS rof, p.hidden AS hidden, p.likes AS likes, p.loves AS loves, p.shares AS shares, p.cmts AS cmts, c.supporter AS sup, u.email AS email";
+  const mapPost = (r, fl) => ({ id: r.id, uid: r.uid, name: r.name, body: r.body, at: r.at, mt: r.mt, tid: r.tid, ttl: r.ttl, likes: r.likes, loves: r.loves, shares: r.shares, cmts: r.cmts, mn: cmJson(r.mn, []), sup: !!r.sup, staff: roleFor(env, r.email) !== "user", sr: cmRoleTag(env, r.email), mine: r.uid === uid, hidden: r.hidden === 1, k: fl.k[r.id] || 0, rs: !!fl.rs[r.id] });
+  const POSTCOLS = "p.id AS id, p.uid AS uid, p.name AS name, p.body AS body, p.at AS at, p.mt AS mt, p.tid AS tid, p.ttl AS ttl, p.rof AS rof, p.hidden AS hidden, p.likes AS likes, p.loves AS loves, p.shares AS shares, p.cmts AS cmts, p.mn AS mn, c.supporter AS sup, u.email AS email";
   const POSTJ = " FROM cposts p LEFT JOIN cprofile c ON c.uid = p.uid LEFT JOIN users u ON u.id = p.uid";
   if (sub === "feed/list") {
     const before = parseInt(body.before, 10) || 0, tab = body.tab === "following" ? "following" : body.tab === "user" ? "user" : "latest";
@@ -2051,8 +2100,13 @@ async function communityApi(path, body, env, uid, ctx, request) {
       const n = await DB.prepare("SELECT COUNT(*) AS n FROM cposts WHERE uid = ? AND rof = 0 AND at > ?").bind(uid, now - 86400000).first();
       if (n && n.n >= 10) return J({ error: "You can post 10 times a day. Comments and likes are still open." }, 429);
     }
-    await DB.prepare("INSERT INTO cposts (uid,name,body,at,mt,tid,ttl) VALUES (?,?,?,?,?,?,?)").bind(uid, me.name, text, now, mt, tid, ttl).run();
+    const mn = await cmMentions(DB, body.mn, text);
+    await DB.prepare("INSERT INTO cposts (uid,name,body,at,mt,tid,ttl,mn) VALUES (?,?,?,?,?,?,?,?)").bind(uid, me.name, text, now, mt, tid, ttl, mn.length ? JSON.stringify(mn) : "").run();
     CM_FEED.m.clear();
+    if (mn.length) {
+      const np = await DB.prepare("SELECT MAX(id) AS i FROM cposts WHERE uid = ? AND rof = 0").bind(uid).first();
+      for (const m of mn) await cmNotify(env, m.id, "mention", uid, me.name, np ? np.i : 0, "mentioned you in a post");
+    }
     return J({ ok: true });
   }
   const pid = parseInt(body.id, 10) || 0;
@@ -2097,12 +2151,20 @@ async function communityApi(path, body, env, uid, ctx, request) {
     await cmNotify(env, p.uid, "reshare", uid, me.name, pid, "reshared your post");
     return J({ ok: true, on: true });
   }
+  const CCOLS = "c.id AS id, c.uid AS uid, c.name AS name, c.body AS body, c.at AS at, c.hidden AS hidden, c.par AS par, c.likes AS likes, c.mn AS mn, (SELECT COUNT(*) FROM ccl WHERE cid = c.id AND uid = ?) AS liked, u.email AS email, f.supporter AS sup";
+  const CJ = " FROM ccomments c LEFT JOIN users u ON u.id = c.uid LEFT JOIN cprofile f ON f.uid = c.uid";
+  const cmap = (r) => ({ id: r.id, uid: r.uid, name: r.name, body: r.body, at: r.at, par: r.par || 0, likes: r.likes || 0, liked: r.liked > 0, mn: cmJson(r.mn, []), mine: r.uid === uid, staff: roleFor(env, r.email) !== "user", sr: cmRoleTag(env, r.email), sup: !!r.sup });
   if (sub === "feed/comments") {
-    const p = await DB.prepare("SELECT id, hidden FROM cposts WHERE id = ?").bind(pid).first();
+    const p = await DB.prepare("SELECT id, hidden, cmts FROM cposts WHERE id = ?").bind(pid).first();
     if (!p || p.hidden === 2 || (p.hidden === 1 && !staff)) return J({ error: "That post is no longer available." }, 404);
     const before = parseInt(body.before, 10) || 0;
-    const rows = (await DB.prepare("SELECT c.id AS id, c.uid AS uid, c.name AS name, c.body AS body, c.at AS at, c.hidden AS hidden, u.email AS email, f.supporter AS sup FROM ccomments c LEFT JOIN users u ON u.id = c.uid LEFT JOIN cprofile f ON f.uid = c.uid WHERE c.post = ? AND c.hidden IN " + hid + (before ? " AND c.id < ?" : "") + " ORDER BY c.id DESC LIMIT 21").bind(...(before ? [pid, before] : [pid])).all()).results || [];
-    return J({ comments: rows.slice(0, 20).reverse().map((r) => ({ id: r.id, uid: r.uid, name: r.name, body: r.body, at: r.at, mine: r.uid === uid, staff: roleFor(env, r.email) !== "user", sr: cmRoleTag(env, r.email), sup: !!r.sup })), more: rows.length > 20 });
+    const rows = (await DB.prepare("SELECT " + CCOLS + CJ + " WHERE c.post = ? AND c.par = 0 AND c.hidden IN " + hid + (before ? " AND c.id < ?" : "") + " ORDER BY c.id DESC LIMIT 21").bind(...(before ? [uid, pid, before] : [uid, pid])).all()).results || [];
+    const tops = rows.slice(0, 20).reverse();
+    let reps = [];
+    if (tops.length) reps = (await DB.prepare("SELECT " + CCOLS + CJ + " WHERE c.par IN (" + tops.map(() => "?").join(",") + ") AND c.hidden IN " + hid + " ORDER BY c.id ASC LIMIT 300").bind(uid, ...tops.map((r) => r.id)).all()).results || [];
+    let po = null;
+    if (!before) { const pr = await DB.prepare("SELECT " + POSTCOLS + POSTJ + " WHERE p.id = ? AND p.rof = 0").bind(pid).first(); if (pr) po = mapPost(pr, { k: {}, rs: {} }); }
+    return J({ comments: tops.map(cmap), replies: reps.map(cmap), more: rows.length > 20, total: p.cmts || 0, post: po });
   }
   if (sub === "feed/comment") {
     const mv = needVoice(); if (mv) return mv;
@@ -2111,16 +2173,63 @@ async function communityApi(path, body, env, uid, ctx, request) {
     if (CM_LINK_RE.test(text)) return J({ error: "Links aren't allowed." }, 400);
     const p = await DB.prepare("SELECT id, uid, hidden FROM cposts WHERE id = ? AND rof = 0").bind(pid).first();
     if (!p || p.hidden !== 0) return J({ error: "That post is no longer available." }, 404);
+    let par = 0, replyTo = "";
+    const pc0 = parseInt(body.par, 10) || 0;
+    if (pc0) {
+      const pc = await DB.prepare("SELECT id, uid, par FROM ccomments WHERE id = ? AND post = ? AND hidden = 0").bind(pc0, pid).first();
+      if (!pc) return J({ error: "That comment is no longer available." }, 404);
+      par = pc.par || pc.id; replyTo = pc.uid;
+    }
     if (!staff) {
       const last = await DB.prepare("SELECT MAX(at) AS t FROM ccomments WHERE uid = ?").bind(uid).first();
       if (last && last.t && now - Number(last.t) < 6000) return J({ error: "Slow down a little." }, 429);
       const n = await DB.prepare("SELECT COUNT(*) AS n FROM ccomments WHERE uid = ? AND at > ?").bind(uid, now - 3600000).first();
       if (n && n.n >= 30) return J({ error: "That's a lot of comments. Please try again later." }, 429);
     }
-    await DB.batch([DB.prepare("INSERT INTO ccomments (post,uid,name,body,at) VALUES (?,?,?,?,?)").bind(pid, uid, me.name, text, now), DB.prepare("UPDATE cposts SET cmts = cmts + 1 WHERE id = ?").bind(pid)]);
+    const mn = await cmMentions(DB, body.mn, text);
+    await DB.batch([DB.prepare("INSERT INTO ccomments (post,uid,name,body,at,par,mn) VALUES (?,?,?,?,?,?,?)").bind(pid, uid, me.name, text, now, par, mn.length ? JSON.stringify(mn) : ""), DB.prepare("UPDATE cposts SET cmts = cmts + 1 WHERE id = ?").bind(pid)]);
     CM_FEED.m.clear();
-    await cmNotify(env, p.uid, "comment", uid, me.name, pid, "commented on your post");
+    const told = {};
+    if (replyTo) { told[replyTo] = 1; await cmNotify(env, replyTo, "reply", uid, me.name, pid, "replied to your comment"); }
+    if (!told[p.uid]) { told[p.uid] = 1; await cmNotify(env, p.uid, "comment", uid, me.name, pid, "commented on your post"); }
+    for (const m of mn) if (!told[m.id]) { told[m.id] = 1; await cmNotify(env, m.id, "mention", uid, me.name, pid, "mentioned you in a comment"); }
     return J({ ok: true });
+  }
+  if (sub === "feed/comment/like") {
+    const cid = parseInt(body.cid, 10) || 0;
+    const c = await DB.prepare("SELECT id, uid, post, hidden FROM ccomments WHERE id = ?").bind(cid).first();
+    if (!c || (c.hidden !== 0 && !staff)) return J({ error: "That comment is no longer available." }, 404);
+    const r = await DB.prepare("INSERT OR IGNORE INTO ccl (cid,uid,at) VALUES (?,?,?)").bind(cid, uid, now).run();
+    let on = true;
+    if (r && r.meta && r.meta.changes > 0) {
+      await DB.prepare("UPDATE ccomments SET likes = likes + 1 WHERE id = ?").bind(cid).run();
+      await cmNotify(env, c.uid, "clike", uid, me.name, c.post, "liked your comment");
+    } else {
+      on = false;
+      await DB.batch([DB.prepare("DELETE FROM ccl WHERE cid = ? AND uid = ?").bind(cid, uid), DB.prepare("UPDATE ccomments SET likes = MAX(0, likes - 1) WHERE id = ?").bind(cid)]);
+    }
+    const n = await DB.prepare("SELECT likes FROM ccomments WHERE id = ?").bind(cid).first();
+    return J({ ok: true, on: on, likes: n ? n.likes : 0 });
+  }
+  if (sub === "feed/comment/del") {
+    const cid = parseInt(body.cid, 10) || 0;
+    const c = await DB.prepare("SELECT id, uid, post, body FROM ccomments WHERE id = ?").bind(cid).first();
+    if (!c) return J({ ok: true, removed: 0 });
+    if (c.uid !== uid && !staff) return J({ error: "You can only delete your own comments." }, 403);
+    const ids = ((await DB.prepare("SELECT id FROM ccomments WHERE id = ? OR par = ?").bind(cid, cid).all()).results || []).map((r) => r.id);
+    const ph = ids.map(() => "?").join(",");
+    const st = [DB.prepare("DELETE FROM ccl WHERE cid IN (" + ph + ")").bind(...ids), DB.prepare("DELETE FROM ccomments WHERE id IN (" + ph + ")").bind(...ids), DB.prepare("UPDATE cposts SET cmts = MAX(0, cmts - ?) WHERE id = ?").bind(ids.length, c.post)];
+    if (c.uid !== uid) st.push(DB.prepare("INSERT INTO modlog (at,actor,arole,uid,target,action,reason,note) VALUES (?,?,?,?,?,?,?,?)").bind(now, me.email, roleFor(env, me.email), c.uid, "community comment " + cid, "delete_comment", "", String(c.body || "").slice(0, 120)));
+    await DB.batch(st);
+    CM_FEED.m.clear();
+    return J({ ok: true, removed: ids.length });
+  }
+  if (sub === "feed/find") {
+    if (rlHit("cmf:" + uid, 40, 60000)) return J({ list: [] });
+    const q = String(body.q || "").replace(/[%_\\]/g, "").trim().slice(0, 24);
+    if (!q) return J({ list: [] });
+    const rows = (await DB.prepare("SELECT u.id AS id, u.name AS name, u.email AS email FROM users u LEFT JOIN sanctions s ON s.uid = u.id WHERE u.name LIKE ? AND (s.status IS NULL OR s.status NOT IN ('suspended','blocked')) ORDER BY (SELECT COUNT(*) FROM cfollow WHERE a = ? AND b = u.id) DESC, u.name LIMIT 8").bind(q + "%", uid).all()).results || [];
+    return J({ list: rows.map((r) => ({ id: r.id, name: r.name, sr: cmRoleTag(env, r.email) })) });
   }
   if (sub === "feed/report") {
     const p = await DB.prepare("SELECT id, uid, hidden FROM cposts WHERE id = ?").bind(pid).first();
@@ -2210,7 +2319,7 @@ async function communityApi(path, body, env, uid, ctx, request) {
   }
   if (sub === "notif/prefs") {
     const np = {};
-    ["like", "love", "comment", "reshare", "follow", "request"].forEach((k) => { if (body.np && body.np[k] === false) np[k] = 0; });
+    ["like", "love", "comment", "reshare", "follow", "request", "mention"].forEach((k) => { if (body.np && body.np[k] === false) np[k] = 0; });
     await DB.prepare("INSERT OR IGNORE INTO cprofile (uid) VALUES (?)").bind(uid).run();
     await DB.prepare("UPDATE cprofile SET np = ? WHERE uid = ?").bind(JSON.stringify(np), uid).run();
     return J({ ok: true });
@@ -2422,6 +2531,17 @@ async function authHandle(request, url, env, ctx) {
     if (path === "/api/auth/updates" && request.method === "GET") {
       const rows = (await env.DB.prepare("SELECT id, title, body, mt, tid, at FROM updates ORDER BY id DESC LIMIT 6").all()).results || [];
       return new Response(JSON.stringify({ list: rows.map((r) => ({ id: r.id, t: r.title, b: r.body, mt: r.mt, i: r.tid, at: r.at })) }), { headers: { "content-type": "application/json; charset=utf-8", "cache-control": "public, max-age=60" } });
+    }
+    if (path === "/api/auth/push/peek" && request.method === "POST") {
+      const ep = String(body.ep || "").slice(0, 500);
+      const sb = ep ? await env.DB.prepare("SELECT uid, cm FROM push_subs WHERE endpoint = ?").bind(ep).first() : null;
+      if (!sb || !sb.cm) return authJson({ none: 1 });
+      await env.DB.prepare("UPDATE push_subs SET cm = 0 WHERE endpoint = ?").bind(ep).run();
+      const n = await env.DB.prepare("SELECT kind, an, txt FROM cnotif WHERE uid = ? AND seen = 0 ORDER BY at DESC LIMIT 1").bind(sb.uid).first();
+      const c = await env.DB.prepare("SELECT COUNT(*) AS n FROM cnotif WHERE uid = ? AND seen = 0").bind(sb.uid).first();
+      if (!n) return authJson({ none: 1 });
+      const more = c.n > 1 ? " (+" + (c.n - 1) + " more)" : "";
+      return authJson({ t: "Boa Cinema Community", b: (n.kind === "request" ? "" : n.an + " ") + n.txt + more, u: "/?cm=1", n: c.n });
     }
     // Like / Love counts are public to read (a signed-in viewer also gets their own pick)
     const rxId = (v) => String(v || "").replace(/\D/g, "").slice(0, 9);
@@ -5544,6 +5664,9 @@ button:focus-visible,a:focus-visible,input:focus-visible{outline:2px solid rgba(
 /* ---- v.93: Community mode ---- */
 #modesw{position:absolute;top:calc(var(--sat) + 58px);left:14px;z-index:7;display:flex;padding:3px;border-radius:999px;background:rgba(20,20,22,.62);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);border:1px solid rgba(255,255,255,.12)}
 #modesw button{border:0;background:none;color:#d4d4d8;font:inherit;font-size:12px;font-weight:800;letter-spacing:.02em;padding:6px 14px;border-radius:999px}
+#modesw button{position:relative}
+#mdbd{position:absolute;top:-5px;right:-3px;min-width:16px;height:16px;border-radius:8px;background:#ef4444;color:#fff;font-size:10px;font-style:normal;font-weight:800;display:none;align-items:center;justify-content:center;padding:0 4px;box-shadow:0 0 0 2px rgba(20,20,22,.9)}
+#mdbd.on{display:flex}
 #modesw button.on{background:var(--accent);color:var(--on-accent)}
 #cm{position:fixed;inset:0;z-index:55;background:var(--bg);display:none;flex-direction:column}
 #cm.on{display:flex}
@@ -5738,6 +5861,21 @@ body.cmode{overflow:hidden}
 .cmprof.tw .cmstat{background:none;border-radius:0;padding:0;min-width:0;display:flex;align-items:baseline;gap:5px;color:#fff}
 .cmprof.tw .cmstat b{display:inline;font-size:15px}.cmprof.tw .cmstat span{font-size:14px;color:#8b98a5}
 .cmh3{margin-top:14px}
+/* v.101: comment threads, likes, mentions */
+.cmment{background:none;border:0;padding:0;font:inherit;font-weight:600;color:var(--accent);cursor:pointer}
+.cmsug:not(:empty){display:block;border:1px solid var(--line);border-radius:14px;background:#17171a;overflow:hidden;margin:6px 0}
+.cmsugrow{display:flex;align-items:center;gap:10px;width:100%;border:0;border-bottom:1px solid var(--line);background:none;color:#fff;font:inherit;padding:9px 12px;text-align:left}
+.cmsugrow:last-child{border-bottom:0}.cmsugrow .cmav{width:28px;height:28px;font-size:12px}.cmsugrow b{font-size:14px}
+.cmlk{flex:none;border:0;background:none;color:#8b98a5;display:flex;flex-direction:column;align-items:center;gap:2px;font:inherit;font-size:11.5px;padding:4px 2px;min-width:30px;margin-top:2px}
+.cmlk .cmsvg{width:16px;height:16px}.cmlk.on{color:#f91880}.cmlk.on .cmsvg{fill:#f91880}
+.cmmeta{display:flex;gap:16px;align-items:center;margin-top:3px}.cmmeta .cmtm{margin:0}
+.cmmini{border:0;background:none;color:#8b98a5;font:inherit;font-size:12px;font-weight:700;padding:2px 0}
+.cmreps{margin-left:45px}.cmreps.shut{display:none}
+.cmcm.rep .cmav{width:26px;height:26px;font-size:11px}
+.cmvr{display:flex;align-items:center;gap:10px;border:0;background:none;color:#8b98a5;font:inherit;font-size:12.5px;font-weight:700;margin:0 0 4px 45px;padding:4px 0}
+.cmvr::before{content:"";width:22px;height:1px;background:#52525b}
+.cmrb{display:none;align-items:center;justify-content:space-between;font-size:12.5px;color:#a1a1aa;padding:8px 2px 0}.cmrb.on{display:flex}
+.cmrb button{border:0;background:none;color:#a1a1aa;font-size:18px;line-height:1;padding:0 4px}
 /* v.95: thumbnails always fill their box; buttons stack so nothing spills off the card */
 #v-lib .dlth img,#dlpg .dlth img{position:absolute!important;inset:0;width:100%!important;height:100%!important;max-width:none!important;border-radius:0!important;box-shadow:none!important;display:block}
 #v-lib .dlth img.dlcov,#dlpg .dlth img.dlcov{object-fit:cover!important;object-position:center 25%}
@@ -6136,7 +6274,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
 </div>
 <div id="v-home" class="view on">
   <button id="brand" aria-label="Boa Cinema"><b>Boa</b>-cinema</button>
-  <div id="modesw" role="tablist" aria-label="Mode"><button id="mdc" class="on" role="tab" type="button">Cinema</button><button id="mdm" role="tab" type="button">Community</button></div>
+  <div id="modesw" role="tablist" aria-label="Mode"><button id="mdc" class="on" role="tab" type="button">Cinema</button><button id="mdm" role="tab" type="button">Community<i id="mdbd"></i></button></div>
   <form id="tsform" role="search" autocomplete="off"><input id="tsearch" type="search" placeholder="Search movies/ TV shows" aria-label="Search movies and TV shows" enterkeyhint="search" autocomplete="off"><button type="submit" aria-label="Search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/></svg></button></form>
   <button id="bell" aria-label="Notices" aria-haspopup="dialog" aria-expanded="false" aria-controls="npop"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9a6 6 0 0 1 12 0c0 6 2.5 7.5 2.5 7.5h-17S6 15 6 9z"/><path d="M10 20a2 2 0 0 0 4 0"/></svg><i class="bdot"></i></button>
   <div id="hero" class="sk">
@@ -9000,6 +9138,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
   var STRM_TOK = 0, STRM_T = null;     // one pending stream re-check at most; a new title / closing the sheet cancels it
   var SUBS = [], SUBA = [], SUBT = [], SUBU = [], SUBBLOB = "", SUBTOK = 0;
   var SUBSEL = "", SUBUSER = false, SUBEN = false, SUBHKEY = "";
+  var GREEN_SET = {};
   var TIER = lsGet("boa_tier", "any"), MAXG = lsGet("boa_maxgb", "auto");   // stream picker: resolution tier + hard file-size ceiling (GB)
   var CCSIZE = lsGet("boa_ccsize", "m"), CCPOS = lsGet("boa_ccpos", "b"), CCHID = false;   // caption size (s/m/l) and position (b = bottom, m = lower-mid)
   function isEn(x) { return !!x && (x.lang === "eng" || x.lang === "en" || /english/i.test(x.label || x.name || "")); }
@@ -10007,7 +10146,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
   // go() is called when the stream may start. note = the small status line under a server card (or null inside the player).
   function sizeGate(st0, metaGB, note, go) {
     var lim = MAXG === "inf" ? 0 : MAXG === "auto" ? 5 : +MAXG;
-    var limTxt = MAXG === "auto" ? "5 GB Auto" : MAXG + " GB";
+    var limTxt = MAXG === "auto" ? "5 GB Auto" : +MAXG < 1 ? Math.round(+MAXG * 1000) + " MB" : MAXG + " GB";
     function say(t) { if (note) note.textContent = t; else if (t) toast(t); }
     function fmt(gb) { return gb >= 1 ? gb.toFixed(1) + " GB" : Math.max(1, Math.round(gb * 1024)) + " MB"; }
     function over(gb) {
@@ -10019,6 +10158,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
       if (lim && metaGB > lim) over(metaGB); else go();
       return;
     }
+    if (st0 && GREEN_SET[st0.url] && MAXG === "auto") { go(); return; }   // a web-ready (green / yellow) server is already checked: it always plays at once, no size read
     if (note) note.textContent = "Checking size…";
     sizeCheck(st0).then(function (r) {
       if (note && note.textContent === "Checking size…") note.textContent = "";
@@ -12300,7 +12440,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
   var CM = { on: false, tab: "feed", ftab: "latest", me: null, posts: [], more: false, rq: "public", sus: false, poll: 0, sync: 0 };
   var CM_TABS = [["feed", "Feed", "M4 5h16v11H8l-4 4z"], ["req", "Requests", "M12 3v18M3 12h18"], ["me", "My Account", "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4 21a8 8 0 0 1 16 0"]];
   var CM_GENRES = ["Action", "Adventure", "Animation", "Anime", "Comedy", "Crime", "Documentary", "Drama", "Family", "Fantasy", "Horror", "Mystery", "Romance", "Sci-Fi", "Thriller", "War"];
-  var CM_NP = [["like", "Likes"], ["love", "Loves"], ["comment", "Comments"], ["reshare", "Reshares"], ["follow", "New followers"], ["request", "Request updates"]];
+  var CM_NP = [["like", "Likes"], ["love", "Loves"], ["comment", "Comments and replies"], ["mention", "Mentions"], ["reshare", "Reshares"], ["follow", "New followers"], ["request", "Request updates"]];
   function cmApi(path, body, cb) {
     if (navigator.onLine === false) { cb({ s: 0, m: "You are offline. Community needs internet. Your saved downloads still play." }, null); return; }
     acctApi(path, body || {}, function (e, j) {
@@ -12353,18 +12493,34 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     });
   }
   function cmLeave() {
-    CM.on = false;
+    CM.on = false; setTimeout(cmBadgePoll, 400);
     document.body.classList.remove("cmode"); $("cm").className = "";
     try { var s = $("cmsh"); if (s) s.remove(); } catch (e) {}
     cmModeSync();
   }
-  function cmDot(n) { var d = $("cmdot"); d.textContent = n > 9 ? "9+" : String(n || ""); d.style.display = n > 0 ? "" : "none"; }
+  function cmDot(n) {
+    var d = $("cmdot"); d.textContent = n > 9 ? "9+" : String(n || ""); d.style.display = n > 0 ? "" : "none";
+    cmBadge(CM.on ? 0 : n);
+  }
+  // unread count on the Cinema's Community button (and the app icon where the phone allows it), even for people who have not opened Community yet
+  function cmBadge(n) {
+    var d = $("mdbd"); if (!d) return;
+    d.textContent = n > 9 ? "9+" : String(n || ""); d.className = n > 0 ? "on" : "";
+    try { if (navigator.setAppBadge) { if (n > 0) navigator.setAppBadge(n); else navigator.clearAppBadge(); } } catch (e) {}
+  }
+  function cmBadgePoll() {
+    if (!AT || CM.on || CM.sus || document.hidden || navigator.onLine === false) return;
+    acctApi("/api/community/notif/count", {}, function (e, j) { if (!e && j && !CM.on) cmBadge(j.unread); });
+  }
+  setTimeout(cmBadgePoll, 3500);
+  setInterval(cmBadgePoll, 150000);
+  document.addEventListener("visibilitychange", function () { if (document.hidden) return; if (CM.on) { acctApi("/api/community/notif/count", {}, function (e, j) { if (!e && j) cmDot(j.unread); }); } else cmBadgePoll(); });
   function cmPollStart() {
     if (CM.poll) return;
     CM.poll = setInterval(function () {
       if (!CM.on || CM.sus || document.hidden || navigator.onLine === false) return;
       cmApi("/api/community/notif/count", {}, function (e, j) { if (!e && j) cmDot(j.unread); });
-    }, 90000);
+    }, 40000);
   }
   // public copies of the watchlist / recent activity are pushed only when the user turned them on
   function cmSyncMaybe(force) {
@@ -12462,6 +12618,66 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     a.onclick = go; a.onkeydown = function (ev) { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); go(ev); } };
     return a;
   }
+  // @Name in a post or comment becomes a tappable link to that profile (the server only keeps real, matching mentions)
+  function cmRich(text, mn) {
+    var f = document.createDocumentFragment(); text = String(text || "");
+    var list = (mn || []).slice().sort(function (a, b) { return b.n.length - a.n.length; });
+    var toks = [text];
+    list.forEach(function (m) {
+      var key = "@" + m.n, out = [];
+      toks.forEach(function (t) {
+        if (typeof t !== "string") { out.push(t); return; }
+        t.split(key).forEach(function (pt, i) { if (i) out.push(m); if (pt) out.push(pt); });
+      });
+      toks = out;
+    });
+    toks.forEach(function (t) {
+      if (typeof t === "string") f.appendChild(document.createTextNode(t));
+      else { var b = h("button", "cmment", "@" + t.n); b.type = "button"; b.onclick = function (ev) { ev.stopPropagation(); cmProfile(t.id); }; f.appendChild(b); }
+    });
+    return f;
+  }
+  // typing @ in a post or comment box shows people to pick from; the picked ones are sent with the text
+  function cmMention(el, host) {
+    var picked = [], box = h("div", "cmsug"), tm = 0, seq = 0;
+    host.appendChild(box);
+    function hide() { box.textContent = ""; }
+    function tokenAt() {
+      var v = el.value, c = el.selectionStart == null ? v.length : el.selectionStart;
+      var m = /(^|\s)@([^\s@]{1,24})$/.exec(v.slice(0, c));
+      return m ? { q: m[2], at: c - m[2].length - 1, end: c } : null;
+    }
+    function add(u) { if (!picked.some(function (x) { return x.id === u.id; })) picked.push({ id: u.id, n: u.n || u.name }); }
+    function choose(u) {
+      var t = tokenAt(); if (!t) return;
+      var v = el.value; el.value = v.slice(0, t.at) + "@" + u.name + " " + v.slice(t.end);
+      add(u); hide(); el.focus();
+      var pos = t.at + u.name.length + 2; try { el.setSelectionRange(pos, pos); } catch (e) {}
+      if (el.oninput) el.oninput();
+    }
+    el.addEventListener("input", function () {
+      clearTimeout(tm);
+      var t = tokenAt(); if (!t) { hide(); return; }
+      tm = setTimeout(function () {
+        var my = ++seq;
+        cmApi("/api/community/feed/find", { q: t.q }, function (e, j) {
+          if (my !== seq || e || !j) return;
+          hide();
+          (j.list || []).forEach(function (u) {
+            var b = h("button", "cmsugrow"); b.type = "button";
+            b.appendChild(cmAvatar(u.name, u.id)); b.appendChild(h("b", null, u.name)); if (u.sr) b.appendChild(cmTick(u.sr));
+            b.onclick = function () { choose(u); };
+            box.appendChild(b);
+          });
+        });
+      }, 180);
+    });
+    return {
+      add: add,
+      ids: function (text) { return picked.filter(function (x) { return String(text).indexOf("@" + x.n) > -1; }).map(function (x) { return x.id; }); },
+      reset: function () { picked = []; hide(); }
+    };
+  }
   var CMI = {
     cm: '<path d="M21 11.5a8.4 8.4 0 0 1-12.2 7.5L3 20.5l1.6-5A8.4 8.4 0 1 1 21 11.5z"/>',
     rs: '<path d="M17 2.5l4 4-4 4"/><path d="M3 11V9.5a3 3 0 0 1 3-3h15"/><path d="M7 21.5l-4-4 4-4"/><path d="M21 13v1.5a3 3 0 0 1-3 3H3"/>',
@@ -12520,7 +12736,8 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     var mc = h("div", "cmmain"); tw.appendChild(mc);
     var ta = document.createElement("textarea"); ta.maxLength = 400; ta.rows = 2; ta.placeholder = "What are you watching?"; ta.setAttribute("aria-label", "Write a post");
     mc.appendChild(ta);
-    var pick = null, chipHost = h("div", "cmchiphost"); mc.appendChild(chipHost);
+    var pick = null, sugHost = h("div"), chipHost = h("div", "cmchiphost"); mc.appendChild(sugHost); mc.appendChild(chipHost);
+    var mnt = cmMention(ta, sugHost);
     var row = h("div", "cmrow2");
     var mb = h("button", "cmbtn sm ghost", "\uD83C\uDFAC Title"); mb.type = "button"; mb.setAttribute("aria-label", "Mention a title");
     var cnt = h("span", "cmcnt", "");
@@ -12548,7 +12765,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
       var v = ta.value.trim();
       if (v.length < 2 && !pick) { er.textContent = "Write a little more."; return; }
       go.disabled = true; go.textContent = "Posting...";
-      var o = { text: v }; if (pick) { o.mt = pick.mt; o.tid = pick.id; o.ttl = pick.t; }
+      var o = { text: v, mn: mnt.ids(v) }; if (pick) { o.mt = pick.mt; o.tid = pick.id; o.ttl = pick.t; }
       cmApi("/api/community/feed/post", o, function (e) {
         go.textContent = "Post";
         if (e) { er.textContent = e.m; sync(); return; }
@@ -12573,7 +12790,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
       if (!p.orig) { if (p.body) c.appendChild(h("p", "cmbd", p.body)); c.appendChild(cmNote("The original post is no longer available.", "sm")); return c; }
       core = p.orig;
       if (p.body) {
-        c.appendChild(h("p", "cmbd cmsay", p.body));
+        var sy = h("p", "cmbd cmsay"); sy.appendChild(cmRich(p.body, p.mn)); c.appendChild(sy);
         var q = h("div", "cmq"); c.appendChild(q); cmPostInner(core, q); return c;
       }
     }
@@ -12592,7 +12809,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     hd.appendChild(mn);
     mc.appendChild(hd);
     var bd = null;
-    if (p.body) { bd = h("p", "cmbd", p.body); mc.appendChild(bd); }
+    if (p.body) { bd = h("p", "cmbd"); bd.appendChild(cmRich(p.body, p.mn)); mc.appendChild(bd); }
     if (p.mt && p.tid && p.ttl) mc.appendChild(cmChip(p.mt, p.tid, p.ttl));
     var ac = h("div", "cmacts");
     var muted = !!(CM.me && CM.me.muted);
@@ -12632,58 +12849,120 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
   }
   function cmComments(p, onCount) {
     cmSheet("Comments", function (bx, close) {
-      var cap = h("div", "cmcap");
-      cap.appendChild(cmAvLink(p.name, p.uid, close));
-      var ci = h("div", "in"); var cl = h("div", "cml1");
-      var cn1 = h("button", "cmlink b", p.name); cn1.type = "button"; cn1.onclick = function () { close(); cmProfile(p.uid); };
-      cl.appendChild(cn1); cl.appendChild(cmBadges(p)); cl.appendChild(h("span", "cmtm", "\u00b7 " + cmAgo(p.at)));
-      ci.appendChild(cl);
-      if (p.body) ci.appendChild(h("p", "cmbd clamp", p.body));
-      cap.appendChild(ci); bx.appendChild(cap);
+      var capBox = h("div"); bx.appendChild(capBox);
+      function drawCap(p) {
+        capBox.textContent = "";
+        if (!p || !p.name) return;
+        var cap = h("div", "cmcap");
+        cap.appendChild(cmAvLink(p.name, p.uid, close));
+        var ci = h("div", "in"); var cl = h("div", "cml1");
+        var cn1 = h("button", "cmlink b", p.name); cn1.type = "button"; cn1.onclick = function () { close(); cmProfile(p.uid); };
+        cl.appendChild(cn1); cl.appendChild(cmBadges(p)); cl.appendChild(h("span", "cmtm", "\u00b7 " + cmAgo(p.at)));
+        ci.appendChild(cl);
+        if (p.body) { var cb = h("p", "cmbd clamp"); cb.appendChild(cmRich(p.body, p.mn)); ci.appendChild(cb); }
+        cap.appendChild(ci); capBox.appendChild(cap);
+      }
+      drawCap(p);
       var list = h("div", "cmcl"); bx.appendChild(list);
-      var muted = !!(CM.me && CM.me.muted);
+      var muted = !!(CM.me && CM.me.muted), staffMe = !!(CM.me && CM.me.staff);
+      var openR = {}, reply = null, rbar = null, mnt = null, inp = null;
+      function setReply(x) {
+        reply = x; if (!rbar) return;
+        rbar.textContent = "";
+        if (!x) { rbar.className = "cmrb"; return; }
+        rbar.className = "cmrb on";
+        rbar.appendChild(h("span", null, "Replying to " + x.name));
+        var xb = h("button", null, "\u00d7"); xb.type = "button"; xb.setAttribute("aria-label", "Cancel reply"); xb.onclick = function () { setReply(null); inp.value = ""; inp.oninput(); };
+        rbar.appendChild(xb);
+      }
+      function row(x, isRep, top) {
+        var r = h("div", "cmcm" + (isRep ? " rep" : ""));
+        r.appendChild(cmAvLink(x.name, x.uid, close));
+        var bd = h("div", "in");
+        var ln = h("p", "cmcl");
+        var nb = h("button", "cmlink b", x.name); nb.type = "button"; nb.onclick = function () { close(); cmProfile(x.uid); };
+        ln.appendChild(nb); ln.appendChild(cmBadges(x)); ln.appendChild(document.createTextNode(" ")); ln.appendChild(cmRich(x.body, x.mn));
+        bd.appendChild(ln);
+        var mt = h("div", "cmmeta"); mt.appendChild(h("span", "cmtm", cmAgo(x.at)));
+        if (!muted) {
+          var rb = h("button", "cmmini", "Reply"); rb.type = "button";
+          rb.onclick = function () { setReply({ id: x.id, name: x.name, uid: x.uid, top: top }); mnt.add({ id: x.uid, n: x.name }); inp.value = "@" + x.name + " "; inp.focus(); inp.oninput(); };
+          mt.appendChild(rb);
+        }
+        if (x.mine || staffMe) {
+          var db = h("button", "cmmini", "Delete"), armed = 0; db.type = "button";
+          db.onclick = function () {
+            if (!armed) { armed = 1; db.textContent = "Tap again to delete"; setTimeout(function () { armed = 0; db.textContent = "Delete"; }, 3500); return; }
+            cmApi("/api/community/feed/comment/del", { cid: x.id }, function (e, j) {
+              if (e) { toast(e.m); return; }
+              p.cmts = Math.max(0, (p.cmts || 0) - ((j && j.removed) || 1)); load();
+            });
+          };
+          mt.appendChild(db);
+        }
+        bd.appendChild(mt); r.appendChild(bd);
+        var lk = h("button", "cmlk" + (x.liked ? " on" : "")); lk.type = "button"; lk.setAttribute("aria-label", "Like comment");
+        lk.innerHTML = cmIc("love"); var lc = h("span", null, x.likes ? String(x.likes) : ""); lk.appendChild(lc);
+        lk.onclick = function () {
+          cmApi("/api/community/feed/comment/like", { cid: x.id }, function (e, j) {
+            if (e) { toast(e.m); return; }
+            x.liked = j.on; x.likes = j.likes; lk.className = "cmlk" + (j.on ? " on" : ""); lc.textContent = j.likes ? String(j.likes) : "";
+          });
+        };
+        r.appendChild(lk);
+        return r;
+      }
       function load() {
         list.textContent = ""; list.appendChild(cmNote("Loading..."));
         cmApi("/api/community/feed/comments", { id: p.id }, function (e, j) {
           list.textContent = "";
           if (e) { list.appendChild(cmNote(e.m)); return; }
+          if (!p.name && j.post) { p = j.post; drawCap(p); }
           if (!j.comments.length) list.appendChild(cmNote("No comments yet. Start the conversation."));
+          var by = {}; (j.replies || []).forEach(function (r) { (by[r.par] = by[r.par] || []).push(r); });
           j.comments.forEach(function (x) {
-            var r = h("div", "cmcm");
-            r.appendChild(cmAvLink(x.name, x.uid, close));
-            var bd = h("div", "in");
-            var ln = h("p", "cmcl");
-            var nb = h("button", "cmlink b", x.name); nb.type = "button"; nb.onclick = function () { close(); cmProfile(x.uid); };
-            ln.appendChild(nb); ln.appendChild(cmBadges(x)); ln.appendChild(document.createTextNode(" " + x.body));
-            bd.appendChild(ln); bd.appendChild(h("div", "cmtm", cmAgo(x.at)));
-            r.appendChild(bd); list.appendChild(r);
+            list.appendChild(row(x, false, x.id));
+            var rs = by[x.id] || [];
+            if (!rs.length) return;
+            var box = h("div", "cmreps" + (openR[x.id] ? "" : " shut"));
+            rs.forEach(function (r) { box.appendChild(row(r, true, x.id)); });
+            var tg = h("button", "cmvr", openR[x.id] ? "Hide replies" : "View " + rs.length + (rs.length === 1 ? " reply" : " replies")); tg.type = "button";
+            tg.onclick = function () { openR[x.id] = !openR[x.id]; box.className = "cmreps" + (openR[x.id] ? "" : " shut"); tg.textContent = openR[x.id] ? "Hide replies" : "View " + rs.length + (rs.length === 1 ? " reply" : " replies"); };
+            list.appendChild(tg); list.appendChild(box);
           });
-          if (onCount) onCount(p.cmts || j.comments.length);
+          if (j.total != null) { p.cmts = j.total; }
+          if (onCount) onCount(p.cmts || 0);
         });
       }
-      load();
-      if (muted) { bx.appendChild(cmNote("You are muted right now, so you can read but not comment.", "sm")); return; }
-      var row = h("div", "cmsend");
-      row.appendChild(cmAvatar(CM.me ? CM.me.name : "?", CM.me ? CM.me.id : ""));
-      var inp = document.createElement("input"); inp.type = "text"; inp.maxLength = 300; inp.placeholder = "Add a comment..."; inp.className = "cminp"; inp.setAttribute("aria-label", "Add a comment");
+      if (muted) { load(); bx.appendChild(cmNote("You are muted right now, so you can read but not comment.", "sm")); return; }
+      var sugHost = h("div"); bx.appendChild(sugHost);
+      rbar = h("div", "cmrb"); bx.appendChild(rbar);
+      var rw = h("div", "cmsend");
+      rw.appendChild(cmAvatar(CM.me ? CM.me.name : "?", CM.me ? CM.me.id : ""));
+      inp = document.createElement("input"); inp.type = "text"; inp.maxLength = 300; inp.placeholder = "Add a comment..."; inp.className = "cminp"; inp.setAttribute("aria-label", "Add a comment");
       var go = h("button", "cmsendbtn", "Post"); go.type = "button"; go.disabled = true;
-      row.appendChild(inp); row.appendChild(go); bx.appendChild(row);
+      rw.appendChild(inp); rw.appendChild(go); bx.appendChild(rw);
       var er = h("div", "cmerr"); bx.appendChild(er);
+      mnt = cmMention(inp, sugHost);
       inp.oninput = function () { go.disabled = inp.value.trim().length < 2; };
       function send() {
         var v = inp.value.trim(); er.textContent = "";
         if (v.length < 2) { er.textContent = "Write a little more."; return; }
         go.disabled = true;
-        cmApi("/api/community/feed/comment", { id: p.id, text: v }, function (e) {
+        var o = { id: p.id, text: v, mn: mnt.ids(v) }; if (reply) o.par = reply.id;
+        cmApi("/api/community/feed/comment", o, function (e) {
           if (e) { go.disabled = false; er.textContent = e.m; return; }
-          inp.value = ""; p.cmts = (p.cmts || 0) + 1; load();
+          if (reply) openR[reply.top] = 1;
+          inp.value = ""; setReply(null); mnt.reset(); p.cmts = (p.cmts || 0) + 1; load();
         });
       }
       go.onclick = send; inp.onkeydown = function (ev) { if (ev.key === "Enter") send(); };
+      load();
     });
   }
   // ----- profiles -----
   function cmProfile(uid) {
+    if (!uid || typeof uid !== "string") { toast("That profile isn't available."); return; }
     var b = cmBody(); b.textContent = ""; cmTitle("Profile", function () { cmShow(CM.tab); });
     b.appendChild(cmNote("Loading..."));
     cmApi("/api/community/profile", { uid: uid }, function (e, o) {
@@ -12962,7 +13241,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     });
   }
   // ----- notifications -----
-  var CM_NTXT = { like: "👍", love: "❤️", comment: "💬", reshare: "🔁", follow: "👤", request: "📋" };
+  var CM_NTXT = { like: "👍", love: "❤️", clike: "❤️", comment: "💬", reply: "↩️", mention: "@", reshare: "🔁", follow: "👤", request: "📋" };
   function cmNotifs() {
     var b = cmBody(); b.textContent = ""; cmTitle("Notifications", function () { cmShow(CM.tab); });
     b.appendChild(cmNote("Loading..."));
@@ -12985,6 +13264,12 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
     });
   }
   $("mdm").onclick = cmEnter;
+  try {
+    if (/[?&]cm=1/.test(location.search)) {
+      history.replaceState(null, "", location.pathname);
+      setTimeout(function () { if (canWatch()) { cmEnter(); var w = 0, iv = setInterval(function () { if (CM.me || ++w > 20) { clearInterval(iv); if (CM.me) cmNotifs(); } }, 400); } }, 1800);
+    }
+  } catch (e) {}
   $("mdc").onclick = function () { if (CM.on) cmLeave(); };
   $("cmexit").onclick = cmLeave;
   $("cmbell").onclick = cmNotifs;
@@ -14147,7 +14432,7 @@ $("smclose").onclick = function () {
           box.appendChild(head); box.appendChild(lst); syncs.push(paint); paint();
           return box;
         }
-        bar.appendChild(dropRow("Max file size", [["auto", "Auto (up to 5 GB)"], ["1", "Up to 1 GB"], ["2", "Up to 2 GB"], ["5", "Up to 5 GB"], ["10", "Up to 10 GB"], ["inf", "Any size (10 GB+)"]], function () { return MAXG; }, function (v) { MAXG = v; lsSet("boa_maxgb", v); }));
+        bar.appendChild(dropRow("Max file size", [["auto", "Auto (up to 5 GB)"], ["0.5", "Up to 500 MB (smallest)"], ["0.75", "Up to 750 MB"], ["1", "Under 1 GB"], ["2", "Up to 2 GB"], ["5", "Up to 5 GB"], ["10", "Up to 10 GB"], ["inf", "Any size (10 GB+)"]], function () { return MAXG; }, function (v) { MAXG = v; lsSet("boa_maxgb", v); }));
         bar.appendChild(dropRow("Max quality", [["any", "Any quality"], ["380", "380p"], ["480", "480p"], ["720", "720p HD"], ["1080", "1080p Full HD"], ["2160", "4K Ultra HD"], ["4320", "8K"]], function () { return TIER; }, function (v) { TIER = v; lsSet("boa_tier", v); }));
         var torBox = h("div", "gdrop gtor");
         bar.appendChild(torBox);
@@ -14327,6 +14612,7 @@ $("smclose").onclick = function () {
           if (bi > 0) servers.unshift(servers.splice(bi, 1)[0]);
         })();
         if (servers.length && servers[0].tier === "y" && servers[0].main.sd.sc >= 100) servers[0].tier = "g";
+        servers.forEach(function (sv) { if (sv.tier === "g" || sv.tier === "y") GREEN_SET[sv.main.st.url] = 1; });
         if (APP) {
           var have = {}, provHave = {};
           PREV.forEach(function (sv) { have[ukey(sv.main.st.url)] = 1; provHave[pv(sv.main)] = 1; sv.alts.forEach(function (a2) { have[ukey(a2.st.url)] = 1; }); });
