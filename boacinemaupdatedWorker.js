@@ -1183,7 +1183,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-02.113";
+const APP_VERSION = "2026-12-02.114";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 self.addEventListener("install",function(e){self.skipWaiting();});
@@ -6420,15 +6420,12 @@ select.ainp,.mdsel,#smsubs select,#streammodal select{appearance:none;-webkit-ap
 select.ainp:focus,.mdsel:focus,#smsubs select:focus,#streammodal select:focus{border-color:var(--accent);box-shadow:0 0 0 2px rgba(255,255,255,.12)}
 select:disabled{opacity:.55}
 #brand{position:absolute}
-#brand .xhat{display:none;position:absolute;left:-7px;top:-6px;width:19px;height:19px;transform:rotate(-16deg);pointer-events:none;filter:drop-shadow(0 1px 2px rgba(0,0,0,.6))}
-html.xmas #brand .xhat{display:block}
 #brand b{margin-left:1px}
 @media (max-width:767px){
   #brand{font-size:20px;left:16px;height:40px}
   #tsform{left:152px}
   #modesw{left:50%;transform:translateX(-50%);top:calc(var(--sat) + 60px);white-space:nowrap}
   #modesw button{padding:6px 18px}
-  #segfb{min-height:86px}
 }
 /* ---- v.113: bell removed, Profile badge, detail buttons, downloads thumbs ---- */
 #bell{display:none!important}
@@ -6460,6 +6457,32 @@ html.xmas #brand .xhat{display:block}
 .dlacc .dlpick button{background:#1f1f23;color:#f4f4f5;border:1px solid rgba(255,255,255,.12);border-radius:999px;padding:7px 12px;font:inherit;font-size:12.5px;font-weight:700;white-space:nowrap}
 .dlacc .dlpick button.pri{background:var(--accent);color:var(--on-accent);border-color:transparent}
 #player .ptry{max-width:calc(100% - 24px);box-sizing:border-box;overflow:hidden;text-overflow:ellipsis}
+/* ---- v.114: professional mobile header, Christmas cap on avatars ---- */
+@media (max-width:767px){
+  #v-home{padding-top:calc(var(--sat) + 106px)}
+  #v-home::before{content:"";position:absolute;left:0;right:0;top:0;height:calc(var(--sat) + 110px);background:linear-gradient(180deg,var(--bg) 0,var(--bg) 80%,rgba(10,10,10,0) 100%);z-index:6;pointer-events:none}
+  #brand{text-shadow:none}
+}
+html.xmas #navav,html.xmas .me .big,html.xmas .cmav.big,html.xmas #profiles .pav:not(.add){position:relative;overflow:visible}
+html.xmas #navav img,html.xmas .me .big img{border-radius:50%}
+html.xmas #navav::after,html.xmas .me .big::after,html.xmas .cmav.big::after,html.xmas #profiles .pav:not(.add)::after{content:"";position:absolute;z-index:3;width:74%;aspect-ratio:64/56;left:-3%;top:-36%;transform:rotate(-14deg);background:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 56'><defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='%23f0343f'/><stop offset='1' stop-color='%23b80f1a'/></linearGradient></defs><path d='M9 42C9 21 23 6 45 6c0 10 5 19 14 25l-2 12z' fill='url(%23g)'/><path d='M45 6c0 10 5 19 14 25' fill='none' stroke='%23920b14' stroke-width='1.4' opacity='.5'/><rect x='3' y='36' width='58' height='15' rx='7.5' fill='%23fff'/><rect x='3' y='46' width='58' height='5' rx='2.5' fill='%23dfe3ea'/><circle cx='47.5' cy='8' r='7' fill='%23fff'/><circle cx='49.5' cy='10' r='3' fill='%23dfe3ea'/></svg>") center/contain no-repeat;filter:drop-shadow(0 2px 3px rgba(0,0,0,.45));pointer-events:none}
+html.xmas #navav::after{width:92%;left:-12%;top:-50%}
+html.xmas .me .big::after{width:70%;left:2%;top:-34%}
+@keyframes xsnow{from{background-position:0 0,0 0,0 0}to{background-position:40px 110px,-30px 90px,20px 130px}}
+html.xmas #v-home::after{content:"";position:absolute;left:0;right:0;top:0;height:calc(var(--sat) + 110px);z-index:6;pointer-events:none;opacity:.55;background-image:radial-gradient(1.5px 1.5px at 20px 30px,#fff,transparent),radial-gradient(1.2px 1.2px at 70px 70px,#fff,transparent),radial-gradient(1px 1px at 120px 20px,#fff,transparent);background-size:140px 110px,170px 110px,110px 110px;animation:xsnow 14s linear infinite}
+@media (min-width:768px){html.xmas #v-home::after{display:none}}
+@media (prefers-reduced-motion:reduce){html.xmas #v-home::after{animation:none}}
+@media (min-width:768px){#modesw{position:absolute;top:80px;left:var(--gx,14px);transform:none}}
+@media (min-width:768px) and (max-width:1023px){#modesw{top:132px}}
+/* community polish */
+#cmh{position:relative;box-shadow:0 10px 28px rgba(0,0,0,.35)}
+html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;height:2px;background:repeating-linear-gradient(90deg,#d4121e 0 18px,#fff 18px 24px,#1f9d55 24px 42px,#fff 42px 48px);opacity:.85}
+.cmcomp{margin:12px 0 10px!important;padding:14px 14px 12px!important;border:1px solid rgba(255,255,255,.08)!important;border-radius:20px!important;background:linear-gradient(180deg,rgba(255,255,255,.06),rgba(255,255,255,.025))!important}
+.cmcomp .cmrow2 .cmbtn.pri,.cmcomp .cmbtn.pri{min-width:88px;height:38px;padding:0 20px;box-shadow:0 6px 16px rgba(var(--accent-rgb),.35)}
+.cmcomp textarea::placeholder{color:#7b7b84}
+.cmnote:not(.sm){padding:44px 24px;line-height:1.5;font-size:14.5px}
+.cmnote:not(.sm)::before{content:"\1F4AC";display:block;font-size:34px;margin-bottom:10px}
+.cmtab.sel,.cmtabs .sel{color:#fff}
 </style>
 <div id="bsplash" aria-hidden="true"><div class="bs-bg"></div><div class="bs-word"><span class="bs-B">B</span><span class="bs-oa"><i>oa</i></span></div></div>
 <script>
@@ -6518,7 +6541,7 @@ html.xmas #brand .xhat{display:block}
   <div id="smlist"></div>
 </div>
 <div id="v-home" class="view on">
-  <button id="brand" aria-label="Boa Cinema"><svg class="xhat" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 17C4 9 9 4 16 4C16 7 18 10 21 12L21 17Z" fill="#d4121e"/><rect x="2" y="15.2" width="21" height="4.6" rx="2.3" fill="#fff"/><circle cx="17.5" cy="4.2" r="2.7" fill="#fff"/></svg><b>Boa</b>-cinema</button>
+  <button id="brand" aria-label="Boa Cinema"><b>Boa</b>-cinema</button>
   <div id="modesw" role="tablist" aria-label="Mode"><button id="mdc" class="on" role="tab" type="button">Cinema</button><button id="mdm" role="tab" type="button">Community<i id="mdbd"></i></button></div>
   <form id="tsform" role="search" autocomplete="off"><input id="tsearch" type="search" placeholder="Search movies/ TV shows" aria-label="Search movies and TV shows" enterkeyhint="search" autocomplete="off"><button type="submit" aria-label="Search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/></svg></button></form>
   <button id="bell" aria-label="Notices" aria-haspopup="dialog" aria-expanded="false" aria-controls="npop"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9a6 6 0 0 1 12 0c0 6 2.5 7.5 2.5 7.5h-17S6 15 6 9z"/><path d="M10 20a2 2 0 0 0 4 0"/></svg><i class="bdot"></i></button>
