@@ -1183,7 +1183,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-02.112";
+const APP_VERSION = "2026-12-02.113";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 self.addEventListener("install",function(e){self.skipWaiting();});
@@ -1858,7 +1858,7 @@ async function authSetup(env) {
     env.DB.prepare("CREATE TABLE IF NOT EXISTS supp_codes (h TEXT PRIMARY KEY, label TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL, used_by TEXT, used_at INTEGER)"),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS kv (uid TEXT NOT NULL, k TEXT NOT NULL, v TEXT NOT NULL, u INTEGER NOT NULL, PRIMARY KEY (uid, k))"),
     // v.111: a tiny per-account list of what a user downloaded (titles only, never video bytes) so a new phone can show it with a Download again button.
-    env.DB.prepare("CREATE TABLE IF NOT EXISTS dl_list (uid TEXT NOT NULL, k TEXT NOT NULL, t TEXT NOT NULL, mt TEXT NOT NULL, tid TEXT NOT NULL, s INTEGER NOT NULL DEFAULT 1, e INTEGER NOT NULL DEFAULT 1, q INTEGER NOT NULL DEFAULT 0, p TEXT NOT NULL DEFAULT '', nat INTEGER NOT NULL DEFAULT 0, at INTEGER NOT NULL, PRIMARY KEY (uid, k))"),
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS dl_list (uid TEXT NOT NULL, k TEXT NOT NULL, t TEXT NOT NULL, mt TEXT NOT NULL, tid TEXT NOT NULL, s INTEGER NOT NULL DEFAULT 1, e INTEGER NOT NULL DEFAULT 1, q INTEGER NOT NULL DEFAULT 0, p TEXT NOT NULL DEFAULT '', nat INTEGER NOT NULL DEFAULT 0, at INTEGER NOT NULL, pv TEXT NOT NULL DEFAULT '', PRIMARY KEY (uid, k))"),
     // Moderation (v2.0): one row per sanctioned account, plus an audit log. Written only when staff act or a user appeals.
     env.DB.prepare("CREATE TABLE IF NOT EXISTS sanctions (uid TEXT PRIMARY KEY, email TEXT, status TEXT NOT NULL DEFAULT 'active', until INTEGER, reason TEXT, note TEXT, warns INTEGER NOT NULL DEFAULT 0, warn_note TEXT, warn_at INTEGER, ack_at INTEGER, appeal TEXT, appeal_at INTEGER, by TEXT, at INTEGER)"),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS wall_posts (id INTEGER PRIMARY KEY AUTOINCREMENT, parent INTEGER NOT NULL DEFAULT 0, uid TEXT NOT NULL, name TEXT NOT NULL, body TEXT NOT NULL, at INTEGER NOT NULL, hidden INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'open', replies INTEGER NOT NULL DEFAULT 0)"),
@@ -2970,6 +2970,7 @@ async function authHandle(request, url, env, ctx) {
       const dsn = roleFor(env, dm.email) !== "user" ? "active" : sanctionNow(dm), ro = dsn === "suspended" || dsn === "blocked";
       const okK = (k) => typeof k === "string" && /^(movie|tv)_[A-Za-z0-9:._-]{1,40}_[0-9]{1,3}_[0-9]{1,4}$/.test(k);
       const st = [], now = Date.now();
+      if (!globalThis.__dlpv) { globalThis.__dlpv = 1; try { await env.DB.prepare("ALTER TABLE dl_list ADD COLUMN pv TEXT NOT NULL DEFAULT ''").run(); } catch (e) {} }
       if (!ro) {
         const add = Array.isArray(body.add) ? body.add.slice(0, 20) : [];
         if (add.length) {
@@ -2980,14 +2981,14 @@ async function authHandle(request, url, env, ctx) {
           if (!a || !okK(a.k)) return;
           const t = String(a.t || "").replace(/[\u0000-\u001f<>]/g, " ").trim().slice(0, 120) || "Video";
           const p = /^\/[A-Za-z0-9._-]{3,80}$/.test(String(a.p || "")) ? String(a.p) : "";
-          st.push(env.DB.prepare("INSERT INTO dl_list (uid,k,t,mt,tid,s,e,q,p,nat,at) VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(uid,k) DO UPDATE SET t = excluded.t, q = excluded.q, p = excluded.p, nat = excluded.nat, at = excluded.at")
-            .bind(uid, a.k, t, a.mt === "tv" ? "tv" : "movie", String(a.id || "").slice(0, 40), Math.max(0, parseInt(a.s, 10) || 0), Math.max(0, parseInt(a.e, 10) || 0), Math.max(0, Math.min(4320, parseInt(a.q, 10) || 0)), p, a.nat ? 1 : 0, now));
+          st.push(env.DB.prepare("INSERT INTO dl_list (uid,k,t,mt,tid,s,e,q,p,nat,at,pv) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(uid,k) DO UPDATE SET t = excluded.t, q = excluded.q, p = excluded.p, nat = excluded.nat, at = excluded.at, pv = excluded.pv")
+            .bind(uid, a.k, t, a.mt === "tv" ? "tv" : "movie", String(a.id || "").slice(0, 40), Math.max(0, parseInt(a.s, 10) || 0), Math.max(0, parseInt(a.e, 10) || 0), Math.max(0, Math.min(4320, parseInt(a.q, 10) || 0)), p, a.nat ? 1 : 0, now, String(a.pv || "").replace(/[\u0000-\u001f<>]/g, " ").trim().slice(0, 30)));
         });
         (Array.isArray(body.del) ? body.del : []).filter(okK).slice(0, 20).forEach((k) => st.push(env.DB.prepare("DELETE FROM dl_list WHERE uid = ? AND k = ?").bind(uid, k)));
       }
       if (st.length) await env.DB.batch(st);
-      const rows = await env.DB.prepare("SELECT k, t, mt, tid, s, e, q, p, nat, at FROM dl_list WHERE uid = ? ORDER BY at DESC LIMIT 300").bind(uid).all();
-      return authJson({ list: (rows.results || []).map((r) => ({ k: r.k, t: r.t, mt: r.mt, id: r.tid, s: r.s, e: r.e, q: r.q, p: r.p, nat: r.nat === 1, at: r.at })), ro: ro });
+      const rows = await env.DB.prepare("SELECT k, t, mt, tid, s, e, q, p, nat, at, pv FROM dl_list WHERE uid = ? ORDER BY at DESC LIMIT 300").bind(uid).all();
+      return authJson({ list: (rows.results || []).map((r) => ({ k: r.k, t: r.t, mt: r.mt, id: r.tid, s: r.s, e: r.e, q: r.q, p: r.p, nat: r.nat === 1, at: r.at, pv: r.pv || "" })), ro: ro });
     }
     if (path.indexOf("/api/acct/wall/") === 0) {
       // Community wall (v2.0): text only, one level of replies, own tables, never touches streaming. Hidden = removed from view by reports or staff.
@@ -6429,6 +6430,36 @@ html.xmas #brand .xhat{display:block}
   #modesw button{padding:6px 18px}
   #segfb{min-height:86px}
 }
+/* ---- v.113: bell removed, Profile badge, detail buttons, downloads thumbs ---- */
+#bell{display:none!important}
+.ni{position:relative}
+.nbd{position:absolute;top:2px;left:calc(50% + 8px);min-width:17px;height:17px;padding:0 4px;box-sizing:border-box;border-radius:9px;background:#ef4444;color:#fff;font-size:10px;font-weight:800;font-style:normal;line-height:17px;text-align:center;display:none;box-shadow:0 0 0 2px #1c1c1e}
+.nbd.on{display:block}
+@media (min-width:768px){.nbd{top:4px;left:auto;right:6px}}
+@media (max-width:767px){#tsform{left:152px;right:14px}}
+@media (min-width:768px) and (max-width:1023px){#tsform{right:var(--gx)}}
+@media (min-width:1024px){#tsform{right:calc(var(--gx) + 124px)}}
+.dinfo .acts{display:flex;flex-wrap:wrap;gap:8px;align-items:stretch;margin:0 0 12px}
+.dinfo .acts>.btn{display:inline-flex;box-sizing:border-box;min-width:0;width:auto;min-height:48px;padding:12px 14px;white-space:nowrap;flex:1 1 0;max-width:none}
+.dinfo .acts>.btn.primary{flex:1 1 100%;max-width:none}
+.dinfo .rxrow{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 16px}
+.dinfo .rxb{box-sizing:border-box;flex:1 1 calc(50% - 4px);min-width:0;min-height:44px;padding:9px 12px;justify-content:center;white-space:nowrap}
+@media (min-width:560px){.dinfo .rxb{flex:1 1 0;min-width:0}}
+#v-lib .dlcard:not(.dlep),#dlpg .dlcard:not(.dlep){align-items:stretch;padding:0 12px 0 0;overflow:hidden}
+#v-lib .dlcard:not(.dlep) .dlth,#dlpg .dlcard:not(.dlep) .dlth{align-self:stretch;width:96px;height:auto;min-height:96px;border-radius:0;box-shadow:none}
+#v-lib .dlcard:not(.dlep) .dlth img,#dlpg .dlcard:not(.dlep) .dlth img,.dlacc .dlth img{position:absolute!important;inset:0;width:100%!important;height:100%!important;object-fit:cover!important;object-position:center!important;display:block;filter:none;transform:none}
+#v-lib .dlcard:not(.dlep) .dlth img.dlbg,#dlpg .dlcard:not(.dlep) .dlth img.dlbg{display:none!important}
+#v-lib .dlcard:not(.dlep) .in,#dlpg .dlcard:not(.dlep) .in{padding:11px 0}
+#v-lib .dlcard:not(.dlep) .dlact,#dlpg .dlcard:not(.dlep) .dlact{align-self:center}
+.dlacc{margin:14px 0 6px}
+.dlacc h3{margin:0 0 8px;font-size:13px;font-weight:800;letter-spacing:.1em;text-transform:uppercase;color:#a1a1aa}
+.dlacc .dlcard{background:#141416!important;border:1px solid rgba(255,255,255,.1)!important;border-radius:18px}
+.dlacc .dlcard b{color:#f4f4f5}
+.dlacc .dlcard .mt{color:#a1a1aa;white-space:normal;line-height:1.35}
+.dlacc .dlpick{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.dlacc .dlpick button{background:#1f1f23;color:#f4f4f5;border:1px solid rgba(255,255,255,.12);border-radius:999px;padding:7px 12px;font:inherit;font-size:12.5px;font-weight:700;white-space:nowrap}
+.dlacc .dlpick button.pri{background:var(--accent);color:var(--on-accent);border-color:transparent}
+#player .ptry{max-width:calc(100% - 24px);box-sizing:border-box;overflow:hidden;text-overflow:ellipsis}
 </style>
 <div id="bsplash" aria-hidden="true"><div class="bs-bg"></div><div class="bs-word"><span class="bs-B">B</span><span class="bs-oa"><i>oa</i></span></div></div>
 <script>
@@ -6544,7 +6575,7 @@ html.xmas #brand .xhat{display:block}
   <button class="ni" data-tab="search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/></svg>Search</button>
   <button class="ni" data-tab="live"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="7" width="18" height="13" rx="2"/><path d="m8 3 4 4 4-4"/></svg>Live TV</button>
   <button class="ni" data-tab="lib"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M6 3h12v2H6zM4 7h16v2H4zM3 11h18a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1zm7 3v2h4v-2z"/></svg>Library</button>
-  <button class="ni" data-tab="me"><span class="av" id="navav">B</span>Profile</button>
+  <button class="ni" data-tab="me"><span class="av" id="navav">B</span>Profile<i id="nibd" class="nbd" aria-hidden="true"></i></button>
 </nav>
 
 <div id="detail">
@@ -8273,7 +8304,7 @@ html.xmas #brand .xhat{display:block}
   var DLAC = { list: [], at: 0, busy: 0, ro: false };
   try { var xm = new Date(), xmo = xm.getMonth(), xdy = xm.getDate(); if (xmo === 11 || (xmo === 0 && xdy <= 6)) document.documentElement.classList.add("xmas"); } catch (e) {}
   function dlAcctEntry(c, st, nat) {
-    return { k: c.mt + "_" + c.id + "_" + c.s + "_" + c.e, t: String(c.title || "").slice(0, 120), mt: c.mt, id: String(c.id), s: c.s, e: c.e, q: 0, p: String((c.meta && c.meta.p) || ""), nat: nat ? 1 : 0 };
+    return { k: c.mt + "_" + c.id + "_" + c.s + "_" + c.e, t: String(c.title || "").slice(0, 120), mt: c.mt, id: String(c.id), s: c.s, e: c.e, q: 0, p: String((c.meta && c.meta.p) || ""), nat: nat ? 1 : 0, pv: String((st && st.provider) || "").slice(0, 30) };
   }
   function dlAcctSync(add, del, cb) {
     if (!AT || !ACC || !dlOn() || navigator.onLine === false) { if (cb) cb(false); return; }
@@ -8285,25 +8316,39 @@ html.xmas #brand .xhat{display:block}
       if (cb) cb(!e);
     });
   }
+  var LOCALBLOB = "";
   function dlImportFile(en, f) {
-    if (!dlOn()) { toast("Sign in to use the offline library."); return; }
-    if (!dlStanding()) return;
-    if (!window.indexedDB) { toast("This browser can't store offline files."); return; }
-    if (DLAC.imp) { toast("Still adding another file. Please wait."); return; }
-    var mime = f.type && /^video\//i.test(f.type) ? f.type : dlMime({ url: f.name }, ""), nm = String(f.name || "video.mp4");
-    var bad = dlCantPlay({ url: nm, title: nm }, mime);
-    if (bad) { toast(bad); return; }
-    if (dlIsIOS() && !dlStandalone() && f.size > 7e8) { toast("Large file on iPhone Safari: add Boa Cinema to your Home Screen first."); return; }
+    if (!f || !en) return;
+    var nm = String(f.name || "video.mp4"), mime = f.type && /^video\//i.test(f.type) ? f.type : dlMime({ url: nm }, "");
+    var bu = "";
+    try { if (LOCALBLOB) URL.revokeObjectURL(LOCALBLOB); } catch (e) {}
+    LOCALBLOB = "";
+    try { bu = URL.createObjectURL(f); } catch (e) { toast("This browser can't open that file."); return; }
+    LOCALBLOB = bu;
+    SUBS = []; SUBA = []; SUBT = []; SUBU = []; SUBSEL = ""; SUBUSER = false; SUBEN = false; SUBHKEY = ""; LSTOK++;
+    var st = { url: bu, provider: "This device", title: en.t };
+    CUR = { mt: en.mt, id: en.id, title: en.t, base: en.t, s: en.s || 1, e: en.e || 1, meta: {}, resumeAt: 0, auto: false, offline: true, dlid: "",
+      servers: [{ n: 1, tier: "g", label: "This device", st: st, q: 0, f: "mp4", tor: false, last: false, urls: [bu], alts: [], sizeOK: 1 }] };
+    openPlayer(bu, st);                                // plays at once from the file itself: nothing is uploaded or sent anywhere
+    dlImportKeep(en, f, mime, nm);                     // then a copy is kept in the offline library when it can be
+  }
+  function dlImportKeep(en, f, mime, nm) {
+    var sn = (ACC && ACC.sn) || {};
+    if (!dlOn() || sn.status === "suspended" || sn.status === "blocked" || !window.indexedDB) return;
+    if (dlCantPlay({ url: nm, title: nm }, mime)) return;                      // a format this phone can't play is not worth storing
+    var dup = Object.keys(DL.items).some(function (k) { var x = DL.items[k]; return x.key === en.k && x.status === "done"; });
+    if (dup || DLAC.imp) return;
+    if (dlIsIOS() && !dlStandalone() && f.size > 7e8) { toast("Playing now. Add Boa Cinema to your Home Screen to keep big files."); return; }
+    var noRoom = function () { DLAC.imp = 0; toast("Playing now. Not enough space to keep a copy."); };
     var est = navigator.storage && navigator.storage.estimate ? navigator.storage.estimate() : Promise.resolve({});
+    DLAC.imp = 1;
     est.then(function (e) {
       var room = e && e.quota ? e.quota - (e.usage || 0) : 0;
-      if (room && f.size > room * 0.95) { toast("Not enough space: needs " + fmtB(f.size) + ", about " + fmtB(room) + " free."); return; }
-      DLAC.imp = 1;
+      if (room && f.size > room * 0.95) { noRoom(); return; }
       return dlEnsure().then(function () { return dlPoster(en.p); }).then(function (pimg) {
         var id = "d" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), ch = DLCH, n = 0, off = 0;
-        var it = { id: id, key: en.k, owner: dlWho(), mt: en.mt, tid: en.id, s: en.s, e: en.e, title: en.t, base: en.t, url: "import://" + nm, hdr: null, kind: "file", via: "import", q: en.q || 0, prov: "Added from device", ft: nm.slice(0, 160),
+        var it = { id: id, key: en.k, owner: dlWho(), mt: en.mt, tid: en.id, s: en.s, e: en.e, title: en.t, base: en.t, url: "import://" + nm, hdr: null, kind: "file", via: "import", q: en.q || 0, prov: "This device", ft: nm.slice(0, 160),
           mime: mime, ch: ch, pimg: pimg || "", bimg: "", ov: "", sub: null, status: "done", bytes: f.size, n: 0, total: f.size, cur: 0, created: Date.now(), done: Date.now(), err: "" };
-        toast("Adding to your library...");
         function step() {
           if (off >= f.size) return Promise.resolve();
           return f.slice(off, off + ch).arrayBuffer().then(function (ab) {
@@ -8313,17 +8358,27 @@ html.xmas #brand .xhat{display:block}
         }
         return step().then(function () {
           it.n = n; DL.items[id] = it;
-          return dlSave(it).then(function () { DLAC.imp = 0; dlPaint(); toast("Added. Tap Play to watch it offline."); });
-        }).catch(function () {
-          DLAC.imp = 0; dlDelChunks(id).catch(function () {}); toast("Couldn't add that file. Storage may be full.");
+          return dlSave(it).then(function () { DLAC.imp = 0; dlPaint(); toast("Saved a copy to your library."); });
+        }).catch(function (er) {
+          dlDelChunks(id).catch(function () {});
+          noRoom();                                    // QuotaExceededError or any storage failure: playback already started, so only say so
         });
       });
     }).catch(function () { DLAC.imp = 0; });
   }
   function dlImportPick(en) {
-    var inp = document.createElement("input"); inp.type = "file"; inp.accept = "video/*,.mkv,.mp4,.m4v,.webm,.mov"; inp.style.display = "none";
-    inp.onchange = function () { var f = inp.files && inp.files[0]; try { document.body.removeChild(inp); } catch (x) {} if (f) dlImportFile(en, f); };
-    document.body.appendChild(inp); inp.click();
+    var inp = DLAC.inp;
+    if (!inp || !document.body.contains(inp)) {
+      inp = document.createElement("input"); inp.type = "file"; inp.id = "dlfile"; inp.accept = "video/*,.mp4,.mkv,.webm,.mov";
+      inp.style.cssText = "position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0"; inp.tabIndex = -1; inp.setAttribute("aria-hidden", "true");
+      inp.addEventListener("change", function () {
+        var f = inp.files && inp.files[0], en2 = DLAC.en;
+        inp.value = "";                                // the same file can be picked again
+        if (f && en2) dlImportFile(en2, f);
+      });
+      document.body.appendChild(inp); DLAC.inp = inp;
+    }
+    DLAC.en = en; inp.value = ""; inp.click();
   }
   function dlAcctPaint(c, ls) {
     if (!dlOn() || !ACC) return;
@@ -8339,7 +8394,7 @@ html.xmas #brand .xhat{display:block}
       r.appendChild(th);
       var inn = h("div", "in");
       inn.appendChild(h("b", null, en.mt === "tv" ? en.t + " \u2022 S" + en.s + " E" + en.e : en.t));
-      inn.appendChild(h("div", "mt", en.nat ? "Saved to your phone's Downloads folder" : "Saved earlier. Not on this device"));
+      inn.appendChild(h("div", "mt", (en.nat ? "Saved to your phone's Downloads folder" : "Saved earlier. Not on this device") + (en.pv ? " \u2022 From " + en.pv : "")));
       var act = h("div", "dlpick");
       act.appendChild(dlBtn("Add saved file", "pri", function () { dlImportPick(en); }));
       act.appendChild(dlBtn("Download again", "", function () { openTitle(en.mt, en.id); toast("Pick a server and tap Download."); }));
@@ -8537,6 +8592,7 @@ html.xmas #brand .xhat{display:block}
       if (stop === "cancel") { it.status = "gone"; return; }
       if (stop === "pause") { it.status = "paused"; it.err = ""; }
       else if (e && e.hard) { it.status = "failed"; it.err = e.message || "Failed"; }
+      else if (e && e.name !== "AbortError" && it.kind === "file" && !(it.bytes > 0) && it.via !== "relay") { it.status = "paused"; it.err = "Couldn't save in-app. Tap Resume to download with your browser."; }
       else { it.status = "paused"; it.err = (e && e.name === "AbortError") ? "" : (e && e.message ? e.message : "Connection lost.") + " Tap Resume."; }
       return dlSave(it);
     }).then(function () {
@@ -8849,7 +8905,15 @@ html.xmas #brand .xhat{display:block}
   }
   // ---- controls ----
   function dlPause(id) { if (DL.act === id && DL.ctl) { DL.stop = "pause"; try { DL.ctl.abort(); } catch (e) {} } }
-  function dlResume(id) { var it = DL.items[id]; if (!it) return; it.status = "queued"; it.err = ""; dlSave(it); dlPaint(); dlPump(); }
+  function dlResume(id) {
+    var it = DL.items[id]; if (!it) return;
+    if (!dlStanding()) return;
+    if (it.kind === "file" && !(it.bytes > 0) && it.via !== "relay" && /fetch|network|load failed|in-app|blocked|cors|connection/i.test(String(it.err || "")) && !/interrupted/i.test(String(it.err || ""))) {
+      // stuck at 0 KB: the host refuses in-app saving, so the browser's own download manager takes over (no bytes through our servers)
+      if (dlNative({ url: it.url, provider: it.prov, quality: it.q, title: it.title }, { id: it.tid, mt: it.mt, s: it.s, e: it.e, title: it.title, meta: {} })) { dlRemove(id); }
+      return;
+    }
+    it.status = "queued"; it.err = ""; dlSave(it); dlPaint(); dlPump(); }
   // a finished download is test-opened once: if this phone cannot decode it, the user hears it now instead of meeting a frozen player later
   function dlVerify(it) {
     if (!it || it.kind === "hls" || !(navigator.serviceWorker && navigator.serviceWorker.controller)) return;
@@ -9124,7 +9188,8 @@ html.xmas #brand .xhat{display:block}
     if (tg.childNodes.length) inn.appendChild(tg);
     if (it.ov) inn.appendChild(h("p", "dlov", it.ov));
     var mt = ready ? fmtB(it.total || it.bytes) + (it.sub ? " • subtitles" : "") : dlStatusLine(it);
-    if (ready && it.prov && DL.open) mt += " • " + String(it.prov).slice(0, 30) + (it.q ? " " + it.q + "p" : "");
+    if (it.prov && !ep) mt += " \u2022 From " + String(it.prov).slice(0, 30) + (it.q && ready ? " " + it.q + "p" : "");
+    else if (ready && it.prov && DL.open) mt += " \u2022 " + String(it.prov).slice(0, 30) + (it.q ? " " + it.q + "p" : "");
     inn.appendChild(h("div", "mt", mt));
     if (ready && it.dur > 0 && it.pos > 10 && !it.fin) {
       var rb = h("div", "dlbar rs"), rf = h("i"); rf.style.width = Math.min(100, 100 * it.pos / it.dur) + "%"; rb.appendChild(rf); inn.appendChild(rb);
@@ -10578,7 +10643,7 @@ html.xmas #brand .xhat{display:block}
     var srcGen = 0, triedU = {}, autoN = 0, curSt = st, probed = {}, whyEl = null, failedU = {}, dead = false, hadFail = {}, upd = {}, chkAt = {}, rescueN = 0, relayTried = {}, hfd = {};
     var tried = {}, bad = {}, curSrv = -1, why = "", stallT = null, nextInfo = null, nextShown = false, nextDismissed = false, nextT = null, nextEl = null, wasPlaying = false;
     (function () { var L0 = (ctx && ctx.servers) || []; for (var i0 = 0; i0 < L0.length; i0++) if (L0[i0].urls.indexOf(url) > -1) { curSrv = i0; tried[i0] = 1; } })();
-    var skT = 0, skAt = 0, skTry = {}, skGone = {}, noHF = false, seekKeep = 0;
+    var skT = 0, skAt = 0, skTry = {}, skGone = {}, noHF = false, seekKeep = 0, rsDone = {};
     var dash = null, menuEl = null, seekAfter = 0, BRI = 1, gestEnd = 0, rate = 1, fitI = 0, mqL = null;
     var dimEl = h("div", "pdim"), hud = h("div", "phud"), hudT = null;
     var amb = document.createElement("canvas");
@@ -10821,7 +10886,7 @@ html.xmas #brand .xhat{display:block}
     var tryEl = h("div", "ptry"); tryEl.setAttribute("role", "status"); tryEl.setAttribute("aria-live", "polite");
     root.appendChild(tryEl);
     var lastWhy = "";
-    function showTry(n) { tryEl.textContent = "Trying another server\u2026" + (n ? " (SERVER " + n + ")" : "") + (lastWhy && ACC && ACC.role === "admin" ? " \u2022 " + lastWhy : ""); tryEl.className = "ptry on"; }
+    function showTry(n, old) { tryEl.textContent = (old && n ? "Server " + old + " timed out. " : "") + (n ? "Trying Server " + n + "..." : "Trying another server..."); tryEl.className = "ptry on"; }
     function clearTry() { if (tryEl.className !== "ptry") { tryEl.className = "ptry"; tryEl.textContent = ""; } }
     function fail() {
       dead = true; clearTry(); root.classList.remove("hide"); spin.className = "pspin"; clearTimeout(stallT);
@@ -10857,7 +10922,7 @@ html.xmas #brand .xhat{display:block}
       clearTimeout(stallT);
       stallT = setTimeout(function () {
         if (closed || adActive) return;
-        if (!(v.duration > 0) || v.readyState < 2) { why = why || "No data after " + (autoN ? "8" : "10") + " seconds (stuck at 00:00 / 00:00): the host is too slow or is blocking this link."; if (fatalFn) fatalFn(); }
+        if (!(v.duration > 0) || v.readyState < 2) { why = why || "No data after " + (autoN ? "8" : "10") + " seconds. The host is too slow or is blocking this link."; if (fatalFn) fatalFn(); }
       }, autoN ? 8000 : 10000);
     }
     var fatalFn = null;
@@ -10876,13 +10941,14 @@ html.xmas #brand .xhat{display:block}
         sizeGate(sv.st, stGB(sv.st), null, function () { sv.sizeOK = 1; switchTo(i, false); });
         return;
       }
+      var oldN = curSrv > -1 && ((ctx && ctx.servers) || [])[curSrv] ? ((ctx && ctx.servers) || [])[curSrv].n : 0;
       tried[i] = 1; curSrv = i; bad[i] = 0; upd[i] = 0; paintDots();
       if (!auto) { autoN = 0; failedU[sv.st.url] = 0; triedU[sv.st.url] = 0; }   // a manual pick gets a fresh failover budget and a clean retry
       var t = curPos();
       if (t > 1 && !isLive) seekAfter = t;
       url = sv.st.url; curSt = sv.st; relayed = false; retried = false; why = "";
       msg.className = "pmsg"; msg.textContent = "";
-      if (auto) showTry(sv.n); else { clearTry(); toast("SERVER " + sv.n); }
+      if (auto) showTry(sv.n, oldN !== sv.n ? oldN : 0); else { clearTry(); toast("SERVER " + sv.n); }
       startSource(url, false);
     }
     function stepOrFail() {
@@ -10986,6 +11052,7 @@ html.xmas #brand .xhat{display:block}
         var onFatal = function () {
           clearTimeout(stallT);
           if (gen !== srcGen) return;
+          if (/^blob:/i.test(src0)) { spin.className = "pspin"; dead = true; root.classList.remove("hide"); msg.className = "pmsg on"; msg.textContent = "This phone can't play this file here. Open it in VLC or Odyssey."; return; }
           lastWhy = String(why || "unknown").slice(0, 90) + " [" + (relayed ? "via proxy" : "direct") + (forceNat ? ", phone player" : isHls ? ", script player" : "") + (isHls && netFail ? ", blocked/CORS" : "") + "]";
           var tpf = resumeT(); if (tpf > 1 && !isLive) seekAfter = tpf;
           // the toggle is read live: a relay retry only happens while it is ON, and never when it is OFF
@@ -11228,6 +11295,7 @@ html.xmas #brand .xhat{display:block}
           var p2 = v.play(); if (p2 && p2.catch) p2.catch(function () {});
         }
       }
+      if (/^blob:/i.test(src0)) { relayed = false; go(src0); return; }
       if (RELAY_ON() || viaProxy) {
         relayed = true;
         relaySign(src0, curSt).then(function (ru) {
@@ -11709,6 +11777,9 @@ html.xmas #brand .xhat{display:block}
         if (!skTry[url]) { skTry[url] = 1; try { v.currentTime = want; } catch (e) {} return; }
         if (skGone[url]) return;
         skGone[url] = 1;
+        tryEl.textContent = "This server can't skip ahead. Try another server or open in VLC / Odyssey."; tryEl.className = "ptry on";
+        setTimeout(function () { if (/skip ahead/.test(tryEl.textContent)) clearTry(); }, 7000);
+        return;
         var L = (ctx && ctx.servers) || [], left = false, q, z;
         for (q = 0; q < L.length && !left; q++) {
           if (L[q].tor || L[q].tier === "r" || triedU[L[q].st.url] || failedU[L[q].st.url]) { } else left = true;
@@ -11726,7 +11797,8 @@ html.xmas #brand .xhat{display:block}
     v.addEventListener("loadedmetadata", function () {
       if (ctx && v.duration >= 120) {
         var rp0 = bestPos(ctx);
-        if (rp0 > 10 && rp0 < v.duration - 30 && (v.currentTime || 0) < rp0 - 3) { try { v.currentTime = rp0; } catch (e) {} }
+        if (!rsDone[url] && rp0 > 10 && rp0 < v.duration - 30 && (v.currentTime || 0) < rp0 - 3 && Date.now() - skAt > 8000) { try { v.currentTime = rp0; } catch (e) {} }
+        rsDone[url] = 1;                                // the saved position is applied once per source, never again after a seek
         ctx.resumeAt = 0;
       }
       clearTimeout(stallT); clearTry();
@@ -12674,6 +12746,7 @@ html.xmas #brand .xhat{display:block}
     function closeP() {
       if (closed) return;
       closed = true;
+      if (LOCALBLOB && url === LOCALBLOB) { try { URL.revokeObjectURL(LOCALBLOB); } catch (e) {} LOCALBLOB = ""; }
       if (ctx) { ctx.keep = null; ctx.rebind = null; ctx.reopen = null; }
       save(true);
       clearInterval(saveT); clearInterval(ambT); clearTimeout(hideT); clearInterval(lockWatch); clearTimeout(lockPk);
@@ -12826,6 +12899,7 @@ html.xmas #brand .xhat{display:block}
       var t = b.getAttribute("data-tab");
       if (t === tab && t === "home") { window.scrollTo({ top: 0, behavior: "smooth" }); return; }
       showTab(t);
+      if (t === "me" && typeof unreadCount === "function" && unreadCount() > 0) setTimeout(function () { if (tab === "me" && !popOpen()) openPop(b); }, 260);
     };
   });
 
@@ -14641,6 +14715,8 @@ html.xmas #brand .xhat{display:block}
       b.onclick = fn;
       list.appendChild(b);
     }
+    var gnt = group(box, "Notifications"), lnt = mkList(gnt), ucn = unreadCount();
+    item(lnt, "Notices & what's new", ucn ? (ucn > 99 ? "99+" : String(ucn)) + " new" : "", function (ev) { var r = ev && ev.currentTarget; if (popOpen()) closePop(); else openPop(r); }, "nrow");
     // 1. Account (short summary; sign in / out and the rest live in Settings)
     var g1 = group(box, "Account");
     g1.appendChild(acctCard(false));
@@ -16074,7 +16150,21 @@ $("smclose").onclick = function () {
   var BELL = { v: "", list: [], at: 0 };
   function nvGet() { var v = ""; try { v = localStorage.getItem("boa_nview") || ""; } catch (e) {} return v; }
   function nvSet(v) { try { localStorage.setItem("boa_nview", v); } catch (e) {} }
+  function unreadCount() {
+    var n = 0, sn = updSeen();
+    if (BELL.list.length && BELL.v && nvGet() !== BELL.v && nsGet() !== BELL.v) n += BELL.list.length;
+    UPD.list.forEach(function (u) { if (u.id > sn) n++; });
+    return n;
+  }
+  function paintNavBadge() {
+    var d = $("nibd"); if (!d) return;
+    var n = unreadCount();
+    d.textContent = n > 99 ? "99+" : String(n); d.className = n > 0 ? "nbd on" : "nbd";
+    var pb = document.querySelector('.ni[data-tab="me"]');
+    if (pb) pb.setAttribute("aria-label", n > 0 ? "Profile, " + n + " unread" : "Profile");
+  }
   function paintBell() {
+    paintNavBadge();
     var b = $("bell");
     if (!b) return;
     var fresh = (BELL.list.length && BELL.v && nvGet() !== BELL.v && nsGet() !== BELL.v) || updFresh();
@@ -16118,9 +16208,11 @@ $("smclose").onclick = function () {
     }
     drawPushRow(pop);
   }
+  var NPANC = null;
   function placePop() {
-    var b = $("bell"), pop = $("npop"), r = b.getBoundingClientRect();
-    pop.style.top = Math.round(r.bottom + 8) + "px";
+    var a = NPANC || document.querySelector('.ni[data-tab="me"]') || $("bell"), pop = $("npop"), r = a.getBoundingClientRect();
+    if (r.top > window.innerHeight / 2) { pop.style.top = "auto"; pop.style.bottom = Math.round(window.innerHeight - r.top + 8) + "px"; }
+    else { pop.style.bottom = "auto"; pop.style.top = Math.round(r.bottom + 8) + "px"; }
     pop.style.right = Math.max(8, Math.round(window.innerWidth - r.right)) + "px";
   }
   function popOpen() { return $("npop").classList.contains("on"); }
@@ -16131,13 +16223,14 @@ $("smclose").onclick = function () {
     document.removeEventListener("keydown", popKey, true);
     UPD.seen0 = null; paintBell();
   }
-  function popOut(e) { var t = e.target; if (t && (t.closest ? (t.closest("#npop") || t.closest("#bell")) : false)) return; closePop(); }
+  function popOut(e) { var t = e.target; if (t && (t.closest ? (t.closest("#npop") || t.closest("#bell") || t.closest(".ni[data-tab=me]") || t.closest(".nrow")) : false)) return; closePop(); }
   function popKey(e) { if (e.key === "Escape") { closePop(); try { $("bell").focus(); } catch (x) {} } }
-  function openPop() {
+  function openPop(anchor) {
+    NPANC = anchor && anchor.getBoundingClientRect ? anchor : null;
     UPD.seen0 = updSeen();
     drawPop(); placePop();
     $("npop").classList.add("on");
-    if (UPD.list.length) { lsSet("boa_upd", String(UPD.list[0].id)); }
+    if (UPD.list.length) { lsSet("boa_upd", String(UPD.list[0].id)); paintNavBadge(); }
     $("bell").setAttribute("aria-expanded", "true");
     document.addEventListener("pointerdown", popOut, true);
     document.addEventListener("keydown", popKey, true);
@@ -16145,6 +16238,7 @@ $("smclose").onclick = function () {
     if (Date.now() - BELL.at > 20000) loadBell(function () { if (popOpen()) { drawPop(); if (BELL.v) { nvSet(BELL.v); paintBell(); } } });
   }
   $("bell").onclick = function () { if (popOpen()) closePop(); else openPop(); };
+  paintNavBadge();
   window.addEventListener("resize", function () { if (popOpen()) placePop(); });
   loadBell();
   setInterval(function () { if (!document.hidden) loadBell(); }, 300000);
