@@ -1183,7 +1183,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-02.111";
+const APP_VERSION = "2026-12-02.112";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 self.addEventListener("install",function(e){self.skipWaiting();});
@@ -6410,6 +6410,25 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
 .lchips{margin-top:8px}
 .srvdisc{font-size:11.5px;opacity:.8}
 .srv .note:empty{display:none}
+/* ---- v.112: dark dropdowns, Christmas logo, header spacing ---- */
+select,select.ainp,.mdsel,#smsubs select,#streammodal select,#player .pcc,.dsel select{color-scheme:dark}
+select option,select optgroup{background-color:#18181b;color:#f4f4f5}
+select option:checked,select option:focus{background-color:#2c2c32;color:#fff}
+#player .pcc option{background-color:#18181b;color:#f4f4f5}
+select.ainp,.mdsel,#smsubs select,#streammodal select{appearance:none;-webkit-appearance:none;background-color:#141416;color:#f4f4f5;border:1px solid rgba(255,255,255,.14);border-radius:14px;min-height:46px;padding:0 40px 0 14px;font-size:15px;font-weight:600;line-height:1.2;outline:none;background-repeat:no-repeat;background-position:right 14px center;background-size:14px;background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23d4d4d8' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'><path d='M6 9l6 6 6-6'/></svg>")}
+select.ainp:focus,.mdsel:focus,#smsubs select:focus,#streammodal select:focus{border-color:var(--accent);box-shadow:0 0 0 2px rgba(255,255,255,.12)}
+select:disabled{opacity:.55}
+#brand{position:absolute}
+#brand .xhat{display:none;position:absolute;left:-7px;top:-6px;width:19px;height:19px;transform:rotate(-16deg);pointer-events:none;filter:drop-shadow(0 1px 2px rgba(0,0,0,.6))}
+html.xmas #brand .xhat{display:block}
+#brand b{margin-left:1px}
+@media (max-width:767px){
+  #brand{font-size:20px;left:16px;height:40px}
+  #tsform{left:152px}
+  #modesw{left:50%;transform:translateX(-50%);top:calc(var(--sat) + 60px);white-space:nowrap}
+  #modesw button{padding:6px 18px}
+  #segfb{min-height:86px}
+}
 </style>
 <div id="bsplash" aria-hidden="true"><div class="bs-bg"></div><div class="bs-word"><span class="bs-B">B</span><span class="bs-oa"><i>oa</i></span></div></div>
 <script>
@@ -6468,7 +6487,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
   <div id="smlist"></div>
 </div>
 <div id="v-home" class="view on">
-  <button id="brand" aria-label="Boa Cinema"><b>Boa</b>-cinema</button>
+  <button id="brand" aria-label="Boa Cinema"><svg class="xhat" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 17C4 9 9 4 16 4C16 7 18 10 21 12L21 17Z" fill="#d4121e"/><rect x="2" y="15.2" width="21" height="4.6" rx="2.3" fill="#fff"/><circle cx="17.5" cy="4.2" r="2.7" fill="#fff"/></svg><b>Boa</b>-cinema</button>
   <div id="modesw" role="tablist" aria-label="Mode"><button id="mdc" class="on" role="tab" type="button">Cinema</button><button id="mdm" role="tab" type="button">Community<i id="mdbd"></i></button></div>
   <form id="tsform" role="search" autocomplete="off"><input id="tsearch" type="search" placeholder="Search movies/ TV shows" aria-label="Search movies and TV shows" enterkeyhint="search" autocomplete="off"><button type="submit" aria-label="Search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/></svg></button></form>
   <button id="bell" aria-label="Notices" aria-haspopup="dialog" aria-expanded="false" aria-controls="npop"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9a6 6 0 0 1 12 0c0 6 2.5 7.5 2.5 7.5h-17S6 15 6 9z"/><path d="M10 20a2 2 0 0 0 4 0"/></svg><i class="bdot"></i></button>
@@ -8252,6 +8271,7 @@ body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #na
   }
   // ---- v.111: account download list + saved-file import (titles only, no video bytes leave the device) ----
   var DLAC = { list: [], at: 0, busy: 0, ro: false };
+  try { var xm = new Date(), xmo = xm.getMonth(), xdy = xm.getDate(); if (xmo === 11 || (xmo === 0 && xdy <= 6)) document.documentElement.classList.add("xmas"); } catch (e) {}
   function dlAcctEntry(c, st, nat) {
     return { k: c.mt + "_" + c.id + "_" + c.s + "_" + c.e, t: String(c.title || "").slice(0, 120), mt: c.mt, id: String(c.id), s: c.s, e: c.e, q: 0, p: String((c.meta && c.meta.p) || ""), nat: nat ? 1 : 0 };
   }
