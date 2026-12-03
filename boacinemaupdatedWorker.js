@@ -1183,7 +1183,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-03.116";
+const APP_VERSION = "2026-12-03.117";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 self.addEventListener("install",function(e){self.skipWaiting();});
@@ -10649,7 +10649,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       }
       if (!out.length) return false;
       window.__nativeCtx = ctx;
-      W.callHandler("boaPlay", { title: ctx.title || "", mt: ctx.mt, id: ctx.id, s: ctx.s || 1, e: ctx.e || 1, resume: ctx.resumeAt || 0, live: !!ctx.live, servers: out });
+      W.callHandler("boaPlay", { tok: (typeof AT === "string" ? AT : ""), title: ctx.title || "", mt: ctx.mt, id: ctx.id, s: ctx.s || 1, e: ctx.e || 1, resume: ctx.resumeAt || 0, live: !!ctx.live, servers: out });
       return true;
     } catch (e) { return false; }
   }
