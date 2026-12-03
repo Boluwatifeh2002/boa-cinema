@@ -1183,7 +1183,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-02.114";
+const APP_VERSION = "2026-12-03.116";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 self.addEventListener("install",function(e){self.skipWaiting();});
@@ -3246,8 +3246,11 @@ function wallPage() {
 function legalPage(kind) {
   const priv = kind === "privacy";
   const legal = kind === "legal";
+  const lic = kind === "licenses";
   const B = BRAND;
-  const body = legal
+  const body = lic
+    ? "<h1>Open-source licences</h1>\n<p>" + B + " is built with the help of open-source software. We thank the people behind it.</p>\n<h2>The " + B + " app</h2>\n<p>The app plays video with <b>libmpv</b> (the engine of the mpv player, mpv.io) and <b>FFmpeg</b> (ffmpeg.org), loaded through the <b>media_kit</b> package (github.com/media-kit/media-kit, MIT licence) and built with <b>Flutter</b> (flutter.dev, BSD licence). mpv is licensed under the GNU GPL v2 or later, or the LGPL v2.1 or later when built without GPL-only parts, and FFmpeg under the LGPL v2.1 or later. They are used under those licences and remain the property of their authors.</p>\n<p>The full licence texts and the source code of these libraries are published by their authors at the addresses above. To ask for the corresponding source, write to boacinema001@gmail.com.</p>\n<h2>The website</h2>\n<p>The web player uses hls.js (Apache 2.0) and dash.js (BSD) for adaptive streams. Movie and TV data and images are provided by TMDB, which is not endorsed by or affiliated with this service.</p>\n<p>" + B + " does not host any media files. Streams and metadata come from online sources, TMDB and your installed plugins.</p>"
+    : legal
     ? "<h1>Legal and Takedown</h1>\n<p>" + B + " does not host any media files. Streams and metadata come from online sources, TMDB and installed plugins. We do not own or control those sources.</p>\n<h2>Rights holders</h2>\n<p>If you own rights to a work and believe a link or listing should not appear, email boacinema001@gmail.com with: the title and where it appears, a way to contact you, and a statement that you are the rights holder or authorised to act for them. We review every request and act on valid ones promptly.</p>\n<h2>Support is optional</h2>\n<p>" + B + " never charges for streams. Optional support unlocks nothing you need to watch. If nobody supports the site, it stays as it is. Any support goes into keeping the site stable and stronger.</p>\n<h2>Community</h2>\n<p>Posts that break the rules can be hidden, and accounts that abuse the service can be muted, suspended or blocked by the team.</p>\n<h2>Other concerns</h2>\n<p>For privacy, account or safety questions, write to the same address.</p>"
     : priv
     ? `<h1>Privacy Policy</h1>
@@ -3283,7 +3286,7 @@ function legalPage(kind) {
 <p>To the extent allowed by law, ${B} is not liable for losses arising from use of the service.</p>
 <h2>Changes</h2>
 <p>We may update these terms. Continued use means you accept the updated terms.</p>`;
-  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${legal ? "Legal and Takedown" : priv ? "Privacy Policy" : "Terms of Use"} · ${B}</title><style>body{margin:0;background:#0a0a0a;color:#e4e4e7;font:16px/1.65 -apple-system,system-ui,Segoe UI,Roboto,sans-serif;padding:max(22px,env(safe-area-inset-top)) 20px 60px}main{max-width:680px;margin:0 auto}h1{font-size:28px;color:#fff;margin:8px 0 14px}h2{font-size:17px;color:#fff;margin:26px 0 6px}p{margin:0 0 10px;color:#c4c4c9}a{color:#fff}.nav{margin-bottom:18px;font-size:14px}</style></head><body><main><div class="nav"><a href="/app">&larr; Back to ${B}</a> &nbsp;·&nbsp; <a href="${priv ? "/terms" : "/privacy"}">${priv ? "Terms of Use" : "Privacy Policy"}</a></div>${body}</main></body></html>`;
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${lic ? "Open-source licences" : legal ? "Legal and Takedown" : priv ? "Privacy Policy" : "Terms of Use"} · ${B}</title><style>body{margin:0;background:#0a0a0a;color:#e4e4e7;font:16px/1.65 -apple-system,system-ui,Segoe UI,Roboto,sans-serif;padding:max(22px,env(safe-area-inset-top)) 20px 60px}main{max-width:680px;margin:0 auto}h1{font-size:28px;color:#fff;margin:8px 0 14px}h2{font-size:17px;color:#fff;margin:26px 0 6px}p{margin:0 0 10px;color:#c4c4c9}a{color:#fff}.nav{margin-bottom:18px;font-size:14px}</style></head><body><main><div class="nav"><a href="/app">&larr; Back to ${B}</a> &nbsp;·&nbsp; <a href="${priv ? "/terms" : "/privacy"}">${priv ? "Terms of Use" : "Privacy Policy"}</a></div>${body}</main></body></html>`;
   return new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=3600" } });
 }
 
@@ -8152,7 +8155,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     c.appendChild(row);
     if (nolinks) return c;
     var lk = h("div", "lk");
-    [["Terms", "/terms"], ["Privacy", "/privacy"], ["Legal", "/legal"]].forEach(function (l) {
+    [["Terms", "/terms"], ["Privacy", "/privacy"], ["Legal", "/legal"], ["Licences", "/licenses"]].forEach(function (l) {
       var a = document.createElement("a"); a.href = l[1]; a.target = "_blank"; a.rel = "noopener"; a.textContent = l[0]; lk.appendChild(a);
     });
     if (ACC) { var scl = document.createElement("a"); scl.href = "#"; scl.textContent = "Support chat"; scl.onclick = function (ev) { ev.preventDefault(); cmSupChat(); }; lk.appendChild(scl); }
@@ -10625,8 +10628,36 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     if (w && !w.nx) return "Resume" + (w.dur > 0 && w.pos > 0 ? " • " + Math.max(1, Math.round((w.dur - w.pos) / 60)) + "m left" : "");
     return "Play";
   }
+  // Boa Cinema app (Flutter WebView): the same web screens, but the video itself plays in the app's native player (libmpv: MKV, HEVC, DTS, custom headers).
+  function nativeHandoff(url, st, ctx) {
+    try {
+      var W = window.flutter_inappwebview;
+      if (!W || typeof W.callHandler !== "function" || (navigator.userAgent || "").indexOf("BoaNative") < 0) return false;
+      if (!ctx || ctx.offline || String(url).indexOf("blob:") === 0) return false;
+      var out = [], seen = {};
+      function add(x) {
+        if (!x || !x.url || x.tor || seen[x.url] || /^https?:/i.test(x.url) === false) return;
+        seen[x.url] = 1;
+        out.push({ url: x.url, title: x.title || x.n || "", quality: x.q || x.quality || "", provider: x.provider || x.src || "", size: x.size || "", headers: x.headers || {} });
+      }
+      add(st);
+      var L = ctx.servers || [], i, j;
+      for (i = 0; i < L.length; i++) {
+        add(L[i].st);
+        var al = L[i].alts || [];
+        for (j = 0; j < al.length; j++) add(al[j].st);
+      }
+      if (!out.length) return false;
+      window.__nativeCtx = ctx;
+      W.callHandler("boaPlay", { title: ctx.title || "", mt: ctx.mt, id: ctx.id, s: ctx.s || 1, e: ctx.e || 1, resume: ctx.resumeAt || 0, live: !!ctx.live, servers: out });
+      return true;
+    } catch (e) { return false; }
+  }
+  window.__nativeProg = function (pos, dur) { try { if (window.__nativeCtx) recordWatch(window.__nativeCtx, Number(pos) || 0, Number(dur) || 0, true); } catch (e) {} };
+
   function openPlayer(url, st) {
     var ctx = CUR, advU = url;
+    if (nativeHandoff(url, st, ctx)) return;
     function advC() { return advFor(ctx, advU); }
     var root = $("player");
     root.textContent = "";
@@ -14863,6 +14894,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     item(lz, "Privacy Policy", "", function () { openLink(location.origin + "/privacy"); });
     item(lz, "Terms of Use", "", function () { openLink(location.origin + "/terms"); });
     item(lz, "Legal & takedown", "", function () { openLink(location.origin + "/legal"); });
+    item(lz, "Open-source licences", "", function () { openLink(location.origin + "/licenses"); });
     bd.scrollTop = keep;
   }
   function paintNavAvatar() {
@@ -19044,7 +19076,7 @@ export default {
       const addonRes = await addonRoute(request, url, env, ctx);
       if (addonRes) return addonRes;
       { const pw = pwaResponse(url.pathname); if (pw) return pw; }
-      if (url.pathname === "/privacy" || url.pathname === "/terms" || url.pathname === "/legal") return legalPage(url.pathname.slice(1));
+      if (url.pathname === "/privacy" || url.pathname === "/terms" || url.pathname === "/legal" || url.pathname === "/licenses") return legalPage(url.pathname.slice(1));
       if (url.pathname === "/wall") return wallPage();
       if (url.pathname === "/" || url.pathname === "/app") return sharePage(request, env, url);
       const asset = siteAsset(url.pathname);
