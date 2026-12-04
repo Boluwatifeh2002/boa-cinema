@@ -1183,7 +1183,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-03.117";
+const APP_VERSION = "2026-12-03.118";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 self.addEventListener("install",function(e){self.skipWaiting();});
@@ -7889,6 +7889,10 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     document.addEventListener("visibilitychange", function () { if (document.visibilityState === "hidden") acctFlush(true); });
     window.addEventListener("pagehide", function () { acctFlush(true); });
   } catch (e) {}
+  function hardReload() {
+    try { if (window.flutter_inappwebview && window.flutter_inappwebview.callHandler) { window.flutter_inappwebview.callHandler("boaAuth"); return; } } catch (e) {}
+    try { location.reload(); } catch (e) {}
+  }
   function acctDrop(expired) {
     try { acctFlush(true); } catch (e) {}
     AT = ""; ACC = null; cloud = TGCLOUD;
@@ -7896,7 +7900,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     try { localStorage.removeItem("boa_tok"); localStorage.removeItem("boa_acc"); } catch (e) {}
     if (expired) toast("Session expired. Sign in again.");
     try { sessionStorage.removeItem("boa_sp"); } catch (e) {}
-    setTimeout(function () { try { location.reload(); } catch (e) {} }, expired ? 1200 : 300);
+    setTimeout(hardReload, expired ? 1200 : 300);
   }
   // After signing in: copy what is on this device up to the account (never overwrites what the account already has).
   function acctMergeUp(done) {
@@ -7950,7 +7954,9 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     AT = res.token; ACC = res.user;
     lsSet("boa_tok", AT); lsSet("boa_acc", JSON.stringify(ACC));
     cloud = acctCloud;
-    acctMergeUp(function () { try { sessionStorage.removeItem("boa_sp"); } catch (e) {} try { location.reload(); } catch (e) {} });
+    var fin = 0; function go() { if (fin) return; fin = 1; try { sessionStorage.removeItem("boa_sp"); } catch (e) {} hardReload(); }
+    setTimeout(go, 3500);
+    acctMergeUp(go);
   }
   function canWatch() { return !!(AT && ACC) || !!IS_OWNER; }
   function needAuth(why) { openAuth("login", why || "Sign in to watch, build your Library and keep your watch history."); }
@@ -14806,7 +14812,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     item(l4, "Settings", "Account, appearance, privacy", openSettings);
     var bot = h("div", "mebot");
     var f = h("footer");
-    f.appendChild(h("p", null, "Movie data and images by TMDB. Streaming availability by JustWatch. This product uses the TMDB API but is not endorsed or certified by TMDB. Boa Entertainment is a discovery platform. Netflix is a trademark of Netflix, Inc. Boa Entertainment is not affiliated with Netflix."));
+    f.appendChild(h("p", null, "Movie data and images by TMDB. Streaming availability by JustWatch. This product uses the TMDB API but is not endorsed or certified by TMDB. Boa Entertainment is a discovery platform and does not host any media. Netflix is a trademark of Netflix, Inc. Boa Entertainment is not affiliated with Netflix."));
     bot.appendChild(f);
     box.appendChild(bot);
     try { paintSettings(); } catch (e) {}
