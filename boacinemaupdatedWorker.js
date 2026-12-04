@@ -1183,7 +1183,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-04.120";
+const APP_VERSION = "2026-12-04.122";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 self.addEventListener("install",function(e){self.skipWaiting();});
@@ -6717,13 +6717,14 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     return parent;
   }
   function fsHost() { return document.fullscreenElement || document.webkitFullscreenElement || document.body; }
-  function toast(msg) {
+  var IN_APP = (navigator.userAgent || "").indexOf("BoaNative") >= 0;   // inside the Boa Cinema app: storage is the app's own, never cleared like a browser tab
+  function toast(msg, ms) {
     var t = $("toast");
     try { var fh = fsHost(); if (t.parentNode !== fh) fh.appendChild(t); } catch (e) {}      // in full screen only the full-screen element is drawn
     t.textContent = msg;
     t.className = "toast on";
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(function () { t.className = "toast"; }, 1800);
+    toastTimer = setTimeout(function () { t.className = "toast"; }, ms || 1800);
   }
   function clean(t) { return String(t || "").replace(/^[^A-Za-z0-9]+/, ""); }
   function fmtDate(d) {
@@ -8324,7 +8325,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     document.body.appendChild(a);
     try { a.click(); } catch (e) { try { window.open(a.href, "_blank", "noopener"); } catch (e2) {} }
     setTimeout(function () { try { document.body.removeChild(a); } catch (e) {} }, 1500);
-    toast("Downloading directly to your device...");
+    toast("Downloading to your device. Find it in your phone's Downloads, and under Library > Downloads.", 5000);
     try { if (c && c.id != null) dlAcctSync([dlAcctEntry(c, st, 1)], []); } catch (e) {}
     return true;
   }
@@ -8521,7 +8522,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       var key = c.mt + "_" + c.id + "_" + c.s + "_" + c.e, dup = null;
       dlMine().forEach(function (x) { if (x.key === key && x.status !== "failed") dup = x; });
       if (dup) { toast(dup.status === "done" ? "Already saved on this device." : "Already downloading."); return; }
-      toast("Saving to offline library...");
+      toast("Saving to offline library... Find it under Library > Downloads.", 5000);
       dlProbe(st.url, st, el.kind).then(function (pr) {
         if (!pr.ok) {
           if (/does not allow saving|Blocked by the host/i.test(String(pr.note || ""))) {
@@ -8553,8 +8554,8 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
             it.pimg = r[0]; it.sub = r[1];
             DL.items[it.id] = it;
             dlSave(it).then(function () {
-              try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (x) {}
-              toast("Saving for offline" + (it.sub ? " with subtitles" : "") + ". Track it under Library, Downloads.");
+              try { if (!IN_APP && navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (x) {}
+              toast("Saving for offline" + (it.sub ? " with subtitles" : "") + ". Find it under Library > Downloads.", 5000);
               try { if (window.Notification && Notification.permission === "default") Notification.requestPermission(); } catch (x) {}
               try { dlAcctSync([dlAcctEntry(c, st, 0)], []); } catch (x) {}
               dlPaint(); dlPump(); dlFill1(it).then(function (ch) { if (ch) dlPaint(); });
@@ -9347,7 +9348,12 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
         fi.style.width = q ? Math.min(100, 100 * u / q) + "%" : "0";
       }).catch(function () { line.textContent = "Storage numbers are not available."; });
     } else line.textContent = "This browser does not report storage.";
-    if (navigator.storage && navigator.storage.persisted) {
+    if (IN_APP) {
+      per.textContent = "";
+      per.appendChild(document.createTextNode("Persistent storage: "));
+      per.appendChild(h("span", "ok", "Active (saved to device storage)"));
+      S.storBusy = 0;
+    } else if (navigator.storage && navigator.storage.persisted) {
       navigator.storage.persisted().then(function (p) {
         per.textContent = "";
         per.appendChild(document.createTextNode("Persistent storage: "));
@@ -10762,15 +10768,18 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     bVlc.setAttribute("aria-label", "Open in VLC");
     bVlc.onclick = function () { adThenVlc(false); };
     tr.appendChild(bVlc);
-    var bOdy = h("button", "ptxt", "Odyssey");
-    bOdy.setAttribute("aria-label", "Open in Odyssey");
+    // website: Open in VLC + Open in Mobile App (Odyssey is still in development, so it is not offered). Inside the Boa app neither is needed.
+    var bOdy = h("button", "ptxt", "Open in App");
+    bOdy.setAttribute("aria-label", "Open in the Boa Cinema mobile app");
     bOdy.onclick = function () {
       if (!url || /^magnet:/i.test(url)) return;
       v.pause();
-      location.href = odysseyLink(url, (ctx && ctx.title) || (st && st.title) || "", curSt);
-      setTimeout(function () { if (!document.hidden) toast("Odyssey isn't installed on this device"); }, 1500);
+      var tt = (ctx && ctx.title) || (st && st.title) || "";
+      location.href = "boacinema://play?u=" + encodeURIComponent(url) + "&t=" + encodeURIComponent(tt) + "&pos=" + Math.floor(curPos() || 0);
+      setTimeout(function () { if (!document.hidden) toast("The Boa Cinema app isn't installed on this device"); }, 1500);
     };
     tr.appendChild(bOdy);
+    if (IN_APP) { bVlc.style.display = "none"; bOdy.style.display = "none"; }
     if (ctx && ctx.offline && !ctx.live) {
       bVlc.style.display = "none"; bOdy.style.display = "none";
       ttl.appendChild(h("span", "poffb", "Downloaded \u2022 Offline"));
@@ -12145,7 +12154,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     }
     function audHand(m) {
       var hr = h("div", "ahrow"); hr.style.cssText = "display:flex;gap:8px;margin-top:8px";
-      [["Servers", function () { openServers(); }], ["VLC", function () { bVlc.onclick(); }], ["Odyssey", function () { bOdy.onclick(); }]].forEach(function (x) {
+      [["Servers", function () { openServers(); }]].concat(IN_APP ? [] : [["VLC", function () { bVlc.onclick(); }], ["Open in App", function () { bOdy.onclick(); }]]).forEach(function (x) {
         var bb = h("button", "arow ahand", x[0]); bb.type = "button"; bb.style.cssText = "flex:1;justify-content:center;font-weight:700;margin:0;padding:11px 6px";
         bb.onclick = function () { closeMenu(); try { x[1](); } catch (e) {} };
         hr.appendChild(bb);
@@ -12248,7 +12257,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
         if (why) m.appendChild(h("div", "awhy", why));
         if (M.switchable <= 1 && !why) m.appendChild(h("div", "awhy", "Why: this stream carries a single default audio track, so there is nothing to switch to."));
         var hr = h("div", "ahrow"); hr.style.cssText = "display:flex;gap:8px;margin-top:8px";
-        [["VLC", function () { bVlc.onclick(); }], ["Odyssey", function () { bOdy.onclick(); }], ["Server Room", function () { openServers(); }]].forEach(function (x) {
+        (IN_APP ? [] : [["VLC", function () { bVlc.onclick(); }], ["Open in App", function () { bOdy.onclick(); }]]).concat([["Server Room", function () { openServers(); }]]).forEach(function (x) {
           var bb = h("button", "arow ahand", x[0]); bb.type = "button"; bb.style.cssText = "flex:1;justify-content:center;font-weight:700;margin:0;padding:11px 6px";
           bb.onclick = function () { closeMenu(); try { x[1](); } catch (e) {} };
           hr.appendChild(bb);
@@ -12287,8 +12296,8 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       if (can) btn("Download", "srdl srdlp", function () { var e1 = dlEligible(st); if (!e1.ok) { toast(e1.reason); return; } dlAdd(st, { q: o.q, f: o.f }, ctx); }, "Download");
       else if (!o.tor && !off) {
         if (dlOn() && dlEligible(st).kind === "file") btn("Download", "srdl", function () { dlNative(st, ctx); }, "Download to device");
-        btn("Open in VLC", "srvlc", function () { vlcOpen(st); }, "Open in VLC");
-        btn("Odyssey", "srody", function () { odyOpen(st); }, "Open in Odyssey");
+        if (!IN_APP) btn("Open in VLC", "srvlc", function () { vlcOpen(st); }, "Open in VLC");
+        if (!IN_APP) btn("Open in App", "srody", function () { try { location.href = "boacinema://play?u=" + encodeURIComponent(st.url) + "&t=" + encodeURIComponent((ctx && ctx.title) || ""); } catch (e) {} setTimeout(function () { if (!document.hidden) toast("The Boa Cinema app isn't installed on this device"); }, 1500); }, "Open in the Boa Cinema app");
       }
       if (!off) btn("Copy Link", "srcl", function () { copyLink(st.url); }, "Copy link");
       if (!can && dlOn() && !o.tor && dlBlocked(st.url)) box.appendChild(h("span", "srblk", "Saves to your device"));
