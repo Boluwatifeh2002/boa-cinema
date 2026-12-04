@@ -1183,7 +1183,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-04.119";
+const APP_VERSION = "2026-12-04.120";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 self.addEventListener("install",function(e){self.skipWaiting();});
@@ -10643,10 +10643,11 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       var W = window.flutter_inappwebview;
       if (!W || typeof W.callHandler !== "function" || (navigator.userAgent || "").indexOf("BoaNative") < 0) return false;
       if (!ctx || ctx.offline || String(url).indexOf("blob:") === 0) return false;
-      var out = [], seen = {};
+      var out = [], seen = {}, sts = [];
       function add(x) {
         if (!x || !x.url || x.tor || seen[x.url] || /^https?:/i.test(x.url) === false) return;
         seen[x.url] = 1;
+        sts.push(x);
         out.push({ url: x.url, title: x.title || x.n || "", quality: x.q || x.quality || "", provider: x.provider || x.src || "", size: x.size || "", headers: x.headers || {} });
       }
       add(st);
@@ -10658,10 +10659,21 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       }
       if (!out.length) return false;
       window.__nativeCtx = ctx;
+      window.__nativeSts = sts;
       W.callHandler("boaPlay", { tok: (typeof AT === "string" ? AT : ""), title: ctx.title || "", mt: ctx.mt, id: ctx.id, s: ctx.s || 1, e: ctx.e || 1, resume: ctx.resumeAt || 0, live: !!ctx.live, servers: out });
       return true;
     } catch (e) { return false; }
   }
+  // Download from the app's native player: same engine and same Library > Downloads list as the website.
+  window.__nativeDl = function (i) {
+    try {
+      var L = window.__nativeSts || [], st = null, k, c = window.__nativeCtx;
+      if (typeof i === "string") { for (k = 0; k < L.length; k++) if (L[k].url === i) { st = L[k]; break; } } else st = L[Number(i)];
+      if (!st || !c) { toast("Can't start that download."); return false; }
+      dlAdd(st, { q: st.q || st.quality || "" }, c);
+      return true;
+    } catch (e) { return false; }
+  };
   window.__nativeProg = function (pos, dur) { try { if (window.__nativeCtx) recordWatch(window.__nativeCtx, Number(pos) || 0, Number(dur) || 0, true); } catch (e) {} };
 
   function openPlayer(url, st) {
