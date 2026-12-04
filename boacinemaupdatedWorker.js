@@ -1183,7 +1183,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-04.122";
+const APP_VERSION = "2026-12-05.123";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 self.addEventListener("install",function(e){self.skipWaiting();});
@@ -6086,6 +6086,24 @@ body.cmode{overflow:hidden}
 .dlplay{z-index:2}
 .dlcard .dlact{flex-direction:column;align-items:center;gap:6px}
 .dlcard .dlrm{padding:6px 12px}
+/* player layout v2: matches the app (round controls left, pills right, wide scrub bar, top-right glass container) */
+#player .ptitle{display:none}
+#player .ptop{justify-content:flex-end;background:none;padding-bottom:0}
+#player .pright{align-items:center;gap:6px;padding:5px 6px;border-radius:26px;background:rgba(0,0,0,.4);border:1px solid rgba(255,255,255,.12);-webkit-backdrop-filter:blur(16px);backdrop-filter:blur(16px);flex-wrap:wrap;justify-content:flex-end}
+#player .pbot{background:none;padding-top:0}
+#player .pbot::before{display:none}
+#player .psbar{display:flex;align-items:center;gap:12px;padding:0 16px;height:46px;border-radius:24px;background:rgba(20,20,24,.55);border:1px solid rgba(255,255,255,.12);-webkit-backdrop-filter:blur(16px);backdrop-filter:blur(16px)}
+#player .psbar .pscrub{flex:1;margin:0;position:relative}
+#player .psbar .ptime{margin:0}
+#player .prow{padding:10px 0 0;gap:8px;flex-wrap:wrap}
+#player .pcirc{width:46px;height:46px;border-radius:50%;background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.16);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);display:flex;align-items:center;justify-content:center;padding:0}
+#player .pcirc svg{width:22px;height:22px}
+#player .prow .pspace{flex:1;min-width:0}
+@media (max-width:760px){#player .prow .pspace{flex-basis:100%;height:0}}
+#player .pvol{display:none}
+@media (min-width:900px){#player .pvol{display:block}}
+#player .pgear{position:absolute;right:calc(env(safe-area-inset-right,0px) + 14px);top:calc(var(--sat) + 72px);z-index:5;display:none;gap:6px;padding:8px;border-radius:18px;background:rgba(20,20,24,.82);border:1px solid rgba(255,255,255,.12);-webkit-backdrop-filter:blur(16px);backdrop-filter:blur(16px)}
+#player .pgear.on{display:flex}
 </style>
 </head>
 <body>
@@ -10842,6 +10860,34 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     if (ctx && (ctx.mt === "movie" || ctx.mt === "tv")) row2.appendChild(bSet);
     bot.appendChild(row2);
     root.appendChild(bot);
+    // ---- layout v2 (same as the app): wide scrub bar with the time, round controls left, action pills right, options gear on top ----
+    (function () {
+      var sbar = h("div", "psbar");
+      bot.insertBefore(sbar, scrub); sbar.appendChild(scrub); sbar.appendChild(tim);
+      row.textContent = "";
+      [bPlay, bBack, bFwd, bMute].forEach(function (b) { b.classList.add("pcirc"); row.appendChild(b); });
+      if (!isLive) { bLock.classList.add("pcirc"); row.appendChild(bLock); }
+      row.appendChild(vol); row.appendChild(sp);
+      bAud.textContent = "Audio & Subtitles"; bAud.setAttribute("aria-label", "Audio track and subtitles");
+      var isTv = !!(ctx && ctx.mt === "tv" && !isLive);
+      if (ctx && ctx.mt === "tv") row.appendChild(bEps);
+      row.appendChild(bAud); row.appendChild(ccBtn);
+      if (isTv) {
+        var bNext = h("button", "ptxt", "Next episode"); bNext.type = "button"; bNext.setAttribute("aria-label", "Play the next episode");
+        bNext.onclick = function () { if (nextInfo) { playNext(); return; } try { if (nextInfo === false) nextInfo = null; planNext(); } catch (e) {} toast("Looking for the next episode... tap again in a moment."); };
+        try { setTimeout(function () { try { planNext(); } catch (e) {} }, 1500); } catch (e) {}
+        row.appendChild(bNext);
+      }
+      row.appendChild(bSrv);
+      if (ctx && (ctx.mt === "movie" || ctx.mt === "tv")) row.appendChild(bSet);
+      try { bot.removeChild(row2); } catch (e) {}
+      // options gear: Fit and Speed live here, off the main bar
+      var gp = h("div", "pgear"), bGear = pbtn("&#9881;", "Player options");
+      gp.appendChild(bFit); gp.appendChild(bSpd); root.appendChild(gp);
+      bGear.onclick = function (ev) { try { ev.stopPropagation(); } catch (e) {} gp.classList.toggle("on"); };
+      try { tr.insertBefore(bGear, bFs); } catch (e) { tr.appendChild(bGear); }
+      bAmb.style.display = "none"; bTg.style.display = "none";
+    })();
     if (ctx && (ctx.mt === "movie" || ctx.mt === "tv") && ctx.id && !ctx.live && !ctx.offline) root.appendChild(reactMini({ mt: ctx.mt, id: ctx.id }));
     var fileIn = document.createElement("input");
     fileIn.type = "file"; fileIn.accept = ".srt,.vtt,text/vtt"; fileIn.style.display = "none";
