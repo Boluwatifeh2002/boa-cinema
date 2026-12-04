@@ -1183,7 +1183,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-03.118";
+const APP_VERSION = "2026-12-04.119";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 self.addEventListener("install",function(e){self.skipWaiting();});
@@ -5486,8 +5486,11 @@ body.amoled{--bg:#000;--card:#09090a;--card2:#111113;--line:#18181a}
 #player .pvol{width:80px;accent-color:var(--accent);margin-left:2px}
 #player .pcc{background:rgba(255,255,255,.12);color:#fff;border:0;border-radius:10px;padding:7px 8px;font-size:12px;font-weight:700;max-width:110px}
 #player .pcc option{color:#000}
-#player .pspin{position:absolute;left:50%;top:50%;width:54px;height:54px;margin:-27px 0 0 -27px;border-radius:50%;border:4px solid rgba(255,255,255,.2);border-top-color:var(--accent);animation:pspin .8s linear infinite;z-index:2;display:none;pointer-events:none}
-#player .pspin.on{display:block}
+#player .pspin{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);display:none;align-items:center;padding:11px 20px;border-radius:999px;background:rgba(15,19,28,.82);border:1px solid rgba(255,255,255,.14);box-shadow:0 8px 28px rgba(0,0,0,.45);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);color:#fff;font:700 14px/1 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;letter-spacing:.2px;z-index:2;pointer-events:none;white-space:nowrap}
+#player .pspin::before{content:"Buffering"}
+#player .pspin::after{content:"...";display:inline-block;width:0;overflow:hidden;vertical-align:bottom;text-align:left;animation:bdots 1.2s steps(4,end) infinite}
+#player .pspin.on{display:inline-flex}
+@keyframes bdots{to{width:1.15em}}
 @keyframes pspin{to{transform:rotate(360deg)}}
 #player .pmsg{position:absolute;left:24px;right:24px;top:50%;transform:translateY(-50%);text-align:center;font-size:15px;font-weight:700;z-index:2;display:none;line-height:1.5}
 #player .pmsg.on{display:block}
