@@ -1183,7 +1183,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-05.123";
+const APP_VERSION = "2026-12-05.124";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 self.addEventListener("install",function(e){self.skipWaiting();});
@@ -6104,6 +6104,11 @@ body.cmode{overflow:hidden}
 @media (min-width:900px){#player .pvol{display:block}}
 #player .pgear{position:absolute;right:calc(env(safe-area-inset-right,0px) + 14px);top:calc(var(--sat) + 72px);z-index:5;display:none;gap:6px;padding:8px;border-radius:18px;background:rgba(20,20,24,.82);border:1px solid rgba(255,255,255,.12);-webkit-backdrop-filter:blur(16px);backdrop-filter:blur(16px)}
 #player .pgear.on{display:flex}
+#player .pgrp{display:flex;gap:8px;flex:none}
+#player .pgear .prx{position:static;transform:none;flex-direction:row;gap:6px}
+#player.hide .pgear{display:none}
+#player .pright{flex-wrap:nowrap;max-width:100%}
+@media (max-width:560px){#player .pright{gap:4px;padding:4px}#player .pright .ptxt{padding:7px 9px;font-size:11px}#player .pright .pbtn{width:36px;height:36px;padding:6px}#player .pright .pbtn svg{width:20px;height:20px}}
 </style>
 </head>
 <body>
@@ -10878,8 +10883,10 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
         try { setTimeout(function () { try { planNext(); } catch (e) {} }, 1500); } catch (e) {}
         row.appendChild(bNext);
       }
-      row.appendChild(bSrv);
-      if (ctx && (ctx.mt === "movie" || ctx.mt === "tv")) row.appendChild(bSet);
+      var grp = h("div", "pgrp");
+      grp.appendChild(bSrv);
+      if (ctx && (ctx.mt === "movie" || ctx.mt === "tv")) grp.appendChild(bSet);
+      row.appendChild(grp);                                    // Servers and Settings always stay together on one line
       try { bot.removeChild(row2); } catch (e) {}
       // options gear: Fit and Speed live here, off the main bar
       var gp = h("div", "pgear"), bGear = pbtn("&#9881;", "Player options");
@@ -10888,7 +10895,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       try { tr.insertBefore(bGear, bFs); } catch (e) { tr.appendChild(bGear); }
       bAmb.style.display = "none"; bTg.style.display = "none";
     })();
-    if (ctx && (ctx.mt === "movie" || ctx.mt === "tv") && ctx.id && !ctx.live && !ctx.offline) root.appendChild(reactMini({ mt: ctx.mt, id: ctx.id }));
+    if (ctx && (ctx.mt === "movie" || ctx.mt === "tv") && ctx.id && !ctx.live && !ctx.offline) { var gpx = root.querySelector(".pgear"); if (gpx) gpx.appendChild(reactMini({ mt: ctx.mt, id: ctx.id })); }   // like / love live in the options gear, not floating over the picture
     var fileIn = document.createElement("input");
     fileIn.type = "file"; fileIn.accept = ".srt,.vtt,text/vtt"; fileIn.style.display = "none";
     root.appendChild(fileIn);
@@ -11936,7 +11943,24 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       nativeSubs(v); keepSub(v); paintAud();
       paintTime();
     });
-    try { v.volume = +vol.value; } catch (e) {}
+    try { v.muted = false; v.defaultMuted = false; if (!(+vol.value > 0.05)) { vol.value = "1"; lsSet("boa_vol", "1"); } v.volume = +vol.value; } catch (e) {}   // always start with sound on
+    // no-sound watchdog: if the picture runs but no audio is decoded, say why and offer a way out
+    (function () {
+      var chkT = null, warned = "";
+      v.addEventListener("playing", function () {
+        clearTimeout(chkT);
+        chkT = setTimeout(function () {
+          try {
+            if (v.paused || v.muted || v.volume === 0 || v.currentTime < 2 || warned === String(v.currentSrc)) return;
+            var none = (typeof v.webkitAudioDecodedByteCount === "number" && v.webkitAudioDecodedByteCount === 0) || v.mozHasAudio === false;
+            if (!none) return;
+            warned = String(v.currentSrc);
+            toast("No sound from this stream (its audio format isn't supported here). Try another server or Open in VLC.", 5000);
+            try { openAudio(); } catch (e) {}
+          } catch (e) {}
+        }, 3500);
+      });
+    })();
     paintPlay();
     saveT = setInterval(function () { if (!v.paused) save(false); }, 5000);
 
