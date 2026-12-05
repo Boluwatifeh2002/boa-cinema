@@ -1190,7 +1190,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-06.137";
+const APP_VERSION = "2026-12-06.138";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 self.addEventListener("install",function(e){self.skipWaiting();});
@@ -8327,7 +8327,9 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
         var it = DL.items[id] || (DL.items[id] = { id: id, nat: 1, kind: "file", sub: null, pimg: "", bimg: "", ov: "", mime: "video/mp4" });
         it.nid = x.id; it.owner = dlWho(); it.mt = x.mt || "movie"; it.tid = x.tid || ""; it.s = x.s || 1; it.e = x.e || 1;
         it.title = x.title; it.base = x.base || x.title; it.key = (x.mt || "movie") + "_" + (x.tid || "") + "_" + (x.s || 1) + "_" + (x.e || 1);
-        it.status = x.state === "done" ? "done" : x.state === "failed" ? "failed" : "active";
+        it.status = x.state === "done" ? "done" : (x.state === "failed" || x.state === "missing") ? "failed" : x.state === "paused" ? "paused" : "active";
+        it.miss = x.state === "missing" ? 1 : 0; it.rc = !!x.rc;
+        if (x.p && /^https?:/i.test(String(x.p)) && !it.pimg) it.pimg = String(x.p);
         it.bytes = x.bytes || 0; it.cur = it.bytes; it.total = x.total || 0; it.q = parseInt(x.q, 10) || 0; it.prov = x.prov || "";
         it.created = x.created || Date.now(); it.err = x.err || ""; it.open = !!x.open;
       });
@@ -8368,10 +8370,18 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       if (i >= its.length) { dlPaint(); return; }
       var it = its[i++], want = it.kind === "hls" ? (it.nseg || 0) + (it.nsa || 0) + (it.hasInit ? 1 : 0) + (it.hasAInit ? 1 : 0) : Math.ceil((it.total || 0) / (it.ch || DLCH));
       dlTx("chunks", "readonly", function (st) { return st.getAllKeys(IDBKeyRange.bound(it.id + ":", it.id + ":\uffff")); }).then(function (keys) {
-        if (want > 0 && keys.length < want) { it.bad = 1; it.badWhy = "part of it was removed by your browser to free space."; dlSave(it); }
+        if (want > 0 && keys.length < want) { it.bad = 1; it.badWhy = "part of it was removed by your browser to free space."; if (IN_APP) it.miss = 1; dlSave(it); }
       }).catch(function () {}).then(next);
     }
     next();
+  }
+  // an old browser-stored copy whose parts were cleared: same title, cover and link, saved again as a real file by the app
+  function dlRedoLegacy(it) {
+    try {
+      window.flutter_inappwebview.callHandler("boaSave", { url: it.url, headers: it.hdr || null, ft: String(it.ft || it.title || ""), quality: it.q || "", prov: it.prov || "", title: it.title, base: it.base || it.title, mt: it.mt, tid: it.tid, s: it.s, e: it.e, poster: /^https?:/i.test(String(it.pimg || "")) ? it.pimg : "" });
+      toast("Saving again... Find it under Library > Downloads.", 3500);
+      dlRemove(it.id);
+    } catch (x) { toast("Couldn't start the download."); }
   }
   function dlRemove(id) {
     var it = DL.items[id];
@@ -8635,7 +8645,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       dlMine().forEach(function (x) { if (x.key === key0 && x.status !== "failed") dup0 = x; });
       if (dup0) { toast(dup0.status === "done" ? "Already saved on this device." : "Already downloading."); return; }
       try {
-        window.flutter_inappwebview.callHandler("boaSave", { url: st.url, headers: st.headers || null, ft: String(st.title || ""), quality: sd && sd.q ? sd.q : "", prov: st.provider || "", title: c.title, base: c.base, mt: c.mt, tid: c.id, s: c.s, e: c.e });
+        window.flutter_inappwebview.callHandler("boaSave", { url: st.url, headers: st.headers || null, ft: String(st.title || ""), quality: sd && sd.q ? sd.q : "", prov: st.provider || "", title: c.title, base: c.base, mt: c.mt, tid: c.id, s: c.s, e: c.e, poster: (c.meta && c.meta.p && /^https?:/i.test(String(c.meta.p))) ? c.meta.p : "" });
         toast("Saving to the app... Find it under Library > Downloads.", 3500);
       } catch (x) { toast("Couldn't start the download."); }
       return;
@@ -9065,10 +9075,11 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     });
   }
   // ---- controls ----
-  function dlPause(id) { if (DL.act === id && DL.ctl) { DL.stop = "pause"; try { DL.ctl.abort(); } catch (e) {} } }
+  function dlPause(id) { var n0 = DL.items[id]; if (n0 && n0.nat) { try { window.flutter_inappwebview.callHandler("boaPause", n0.nid); } catch (e) {} return; }
+    if (DL.act === id && DL.ctl) { DL.stop = "pause"; try { DL.ctl.abort(); } catch (e) {} } }
   function dlResume(id) {
     var it = DL.items[id]; if (!it) return;
-    if (it.nat) { toast("Remove it and download again from the server list."); return; }
+    if (it.nat) { try { window.flutter_inappwebview.callHandler(it.rc ? "boaResume" : "boaRedownload", it.nid); } catch (e) { toast("Couldn't resume it."); } return; }
     if (!dlStanding()) return;
     if (it.kind === "file" && !(it.bytes > 0) && it.via !== "relay" && /fetch|network|load failed|in-app|blocked|cors|connection/i.test(String(it.err || "")) && !/interrupted/i.test(String(it.err || ""))) {
       // stuck at 0 KB: the host refuses in-app saving, so the browser's own download manager takes over (no bytes through our servers)
@@ -9146,11 +9157,30 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     }, 15000);
     return true;
   }
+  // ---- Test for files the app keeps: checks the REAL file on the phone, then plays it in the native player ----
+  function dlTestNat(it, T, row) {
+    row(!T.online, T.online ? "Network: ONLINE. For a true offline check, turn on Airplane Mode and run it again." : "Network: OFFLINE (Airplane Mode check valid).");
+    var hc = window.flutter_inappwebview;
+    if (!hc || !hc.callHandler) { row(false, "The app's file check is not available."); T.done = 1; dlPaintTest(); return; }
+    hc.callHandler("boaVerify", it.nid).then(function (r) {
+      r = r || {};
+      var okFile = !!r.exists && r.bytes > 0 && (!(r.expected > 0) || r.bytes === r.expected);
+      row(!!r.exists, r.exists ? "File on phone storage: " + (r.name || "found") + "." : "File on phone storage: MISSING.");
+      if (r.hls && r.segs) row(r.segsDone === r.segs, "Stored parts: " + r.segsDone + " of " + r.segs + (r.segsDone === r.segs ? " (complete)." : " (INCOMPLETE)."));
+      row(okFile, "Size on disk: " + fmtB(r.bytes || 0) + " of " + fmtB(r.expected || 0) + (okFile ? " (matches)." : " (DOES NOT MATCH)."));
+      row(r.state === "done" && !!r.whole, "Saved status: " + (r.state || "unknown") + (r.whole ? " (whole file)." : "."));
+      if (!okFile || r.state !== "done") { T.done = 1; dlPaintTest(); toast("Offline playback test: FAIL"); return; }
+      if (!dlPlay(it)) { row(false, "Could not start the player."); T.done = 1; dlPaintTest(); return; }
+      row(true, "Player opened from the saved file (no network used). Check that picture and sound start.");
+      T.done = 1; dlPaintTest(); toast("File check: PASS");
+    }).catch(function (e) { row(false, "Test error: " + (e && e.message ? e.message : e)); T.done = 1; dlPaintTest(); });
+  }
   // ---- Test Offline Playback (Airplane Mode check) ----
   function dlTest(it) {
     var T = { id: it.id, title: it.title, t: Date.now(), online: navigator.onLine !== false, sw: !!(navigator.serviceWorker && navigator.serviceWorker.controller), rows: [], done: 0 };
     DL.test = T; dlPaintTest();
     function row(ok, txt) { T.rows.push({ ok: ok, t: txt }); dlPaintTest(); }
+    if (it.nat) { dlTestNat(it, T, row); return; }
     row(!T.online, T.online ? "Network: ONLINE. For a true offline check, turn on Airplane Mode and run it again." : "Network: OFFLINE (Airplane Mode check valid).");
     row(T.sw, T.sw ? "Offline player (service worker): active." : "Offline player (service worker) is NOT active. Reload the app once while online.");
     if (!T.sw) { T.done = 1; dlPaintTest(); return; }
@@ -9266,6 +9296,8 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
   }
   function dlStatusLine(it) {
     var pct = it.kind === "hls" && it.nseg ? Math.round(100 * (it.n + (it.na || 0)) / (it.nseg + (it.nsa || 0))) : it.total ? Math.round(100 * (it.cur || it.bytes) / it.total) : 0;
+    if (it.miss && it.status !== "done") return "Needs re-download" + (it.rc && it.bytes ? " \u2022 " + fmtB(it.bytes) + " kept, Resume carries on" : " \u2022 the saved file is missing or incomplete");
+    if (it.status === "done" && it.bad && it.miss) return "Needs re-download: this copy was cleared when the app updated. Your title is kept.";
     if (it.status === "done" && it.bad) return "Can't play: " + (it.badWhy || "this phone can't open it") + " Remove it and save again.";
     if (it.status === "done") return "Saved • " + fmtB(it.total || it.bytes) + (it.sub ? " • subtitles" : "") + (it.kind === "hls" ? " • HLS" : "");
     if (it.status === "active") return "Downloading " + (pct ? pct + "% • " : "") + fmtB(it.cur || it.bytes) + (it.total && it.kind !== "hls" ? " of " + fmtB(it.total) : "");
@@ -9276,7 +9308,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
   }
   function dlBadge(it) {
     var k = it.status === "done" ? (it.bad ? "bad" : "ok") : it.status === "failed" ? "bad" : it.status === "active" ? "run" : "";
-    var t = it.status === "done" ? (it.bad ? "Can't play" : "Ready") : it.status === "active" ? "Downloading" : it.status === "queued" ? "Waiting" : it.status === "paused" ? "Paused" : it.status === "pick" ? "Choose audio" : "Failed";
+    var t = it.miss ? "Needs re-download" : it.status === "done" ? (it.bad ? "Can't play" : "Ready") : it.status === "active" ? "Downloading" : it.status === "queued" ? "Waiting" : it.status === "paused" ? "Paused" : it.status === "pick" ? "Choose audio" : "Failed";
     return h("span", "dlbadge " + k, t);
   }
   function dlLeft(it) {
@@ -9410,7 +9442,9 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       if (dlCanOpen(it)) act.appendChild(dlRound("Play", "Play", "pri", function () { dlOpenNow(it); }));      // Play / Open now while downloading
       if (it.status === "active") act.appendChild(dlRound("Pause", "Pause", "", function () { dlPause(it.id); }));
       if (it.status === "paused") act.appendChild(dlRound("Resume", "Resume", "pri", function () { dlResume(it.id); }));
-      if (it.status === "failed") act.appendChild(dlRound("Retry", "Retry", "pri", function () { dlResume(it.id); }));
+      if (it.status === "failed" && !(it.miss && !it.rc)) act.appendChild(dlRound(it.miss ? "Resume" : "Retry", it.miss ? "Resume" : "Retry", "pri", function () { dlResume(it.id); }));
+      if (it.nat && (it.status === "failed" || it.status === "paused") && (it.miss || it.status === "failed")) act.appendChild(dlRound("Re-download", "Re-download", it.rc ? "" : "pri", function () { try { window.flutter_inappwebview.callHandler("boaRedownload", it.nid); } catch (e) {} }));
+      if (!it.nat && it.miss && IN_APP && it.url) act.appendChild(dlRound("Re-download", "Re-download", "pri", function () { dlRedoLegacy(it); }));
       if (ready && dlAdmin() && DL.open) act.appendChild(dlRound("Test", "Test", "", function () { dlTest(it); if (DL.sec.test && DL.sec.test.scrollIntoView) DL.sec.test.scrollIntoView({ behavior: "smooth", block: "center" }); }));
       if (!ready || DL.open) {
         var del = dlBtn(it.status === "done" || it.status === "failed" ? "Remove" : "Cancel", "dlrm", function () {});
