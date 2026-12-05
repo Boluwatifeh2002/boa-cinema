@@ -1183,7 +1183,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-05.129";
+const APP_VERSION = "2026-12-05.131";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 self.addEventListener("install",function(e){self.skipWaiting();});
@@ -6129,6 +6129,14 @@ body.cmode{overflow:hidden}
 #player.ccb-o video::cue{background:transparent;text-shadow:0 0 3px #000,0 0 3px #000,1px 1px 2px #000}
 #player .pright.col > *:not(.pcolb){display:none!important}
 #player .pright.col{padding:4px}
+#player .audtabs{display:flex;gap:8px;padding:2px 2px 8px}
+#player .paud .audtabs button.ccto{display:inline-block;width:auto;margin:0;padding:7px 14px;font-size:12px;font-weight:700;border-radius:999px;background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.14);color:#fff;text-align:center}
+#player .paud .audtabs button.ccto.on{background:rgba(229,9,20,.3);border-color:rgba(229,9,20,.8)}
+/* caption position v3: Position alone sets the height (Bottom / Lower / High), whether the controls are showing or hidden */
+#player .pcap,#player.hide .pcap,#player.ccp-m .pcap,#player.ccp-m.hide .pcap,#player.ccp-h .pcap,#player.ccp-h.hide .pcap{top:auto;bottom:calc(var(--sab) + 28px)}
+#player.ccp-m .pcap,#player.ccp-m.hide .pcap{bottom:calc(var(--sab) + 96px)}
+#player.ccp-h .pcap,#player.ccp-h.hide .pcap{bottom:calc(var(--sab) + 170px)}
+@media (orientation:landscape) and (max-height:560px){#player .pcap,#player.hide .pcap{bottom:calc(var(--sab) + 20px)}#player.ccp-m .pcap,#player.ccp-m.hide .pcap{bottom:calc(var(--sab) + 64px)}#player.ccp-h .pcap,#player.ccp-h.hide .pcap{bottom:calc(var(--sab) + 110px)}}
 </style>
 </head>
 <body>
@@ -9544,7 +9552,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
   // Hard cap: 1 pre-roll + 1 mid-roll per video. Memory + sessionStorage only (never KV).
   var ADV = null;
   function advFor(c, u) {
-    var k = c && c.id ? lpKey(c) : "u|" + u;
+    var k = c && c.id ? lpKey(c) : "t|" + ((c && (c.title || c.name)) || u);   // per video; the stream URL is only the last resort, so a server switch never looks like a new video
     if (!ADV) { try { var j = JSON.parse(sessionStorage.getItem("boa_adv") || "null"); if (j && j.key) ADV = j; } catch (e) {} }
     if (!ADV || ADV.key !== k) ADV = { key: k, pre: 0, mid: 0, n: 0, w: 0, at: 0 };
     return ADV;
@@ -9719,7 +9727,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
   }
   // explicit: the chosen track is "showing", every other text track is "disabled"
   // captions sit above the control bar while it is showing and drop low when it is hidden (cue line counts from the bottom edge)
-  function ccLineNow() { return CCPOS === "h" ? (CCHID ? -10 : -16) : CCPOS === "m" ? (CCHID ? -6 : -11) : (CCHID ? -2 : -8); }
+  function ccLineNow() { return CCPOS === "h" ? -9 : CCPOS === "m" ? -5 : -2; }   // fixed rows from the bottom of the picture: the Position setting alone decides, controls never push captions up
   function liftCues(v) {
     var ln = ccLineNow();
     try {
@@ -11004,9 +11012,20 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       });
       return tb;
     }
+    // Audio | Subtitles tabs shared by both halves of the "Audio & Subtitles" sheet (same layout as the app)
+    function audSubTabs(active) {
+      var w = h("div", "cctab audtabs");
+      [["a", "Audio"], ["s", "Subtitles"]].forEach(function (t) {
+        var b = h("button", "ccto" + (active === t[0] ? " on" : ""), t[1]); b.type = "button";
+        b.onclick = function (ev) { ev.stopPropagation(); if (active === t[0]) return; if (t[0] === "a") { try { openAudio(); } catch (e) {} } else openCC(); };
+        w.appendChild(b);
+      });
+      return w;
+    }
     function openCC() {
       closeMenu();
       var m = h("div", "pmenu pcc2");
+      m.appendChild(audSubTabs("s"));
       m.appendChild(h("b", null, "Subtitles"));
       Array.prototype.forEach.call(cc.options, function (o) {
         var b;
@@ -12382,6 +12401,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       var rt = h("span", null, M.count + (M.count === 1 ? " track" : " tracks")); hd.appendChild(rt);
       var cx = h("button", "ax", "\u00D7"); cx.type = "button"; cx.setAttribute("aria-label", "Close audio tracks"); cx.onclick = closeMenu; hd.appendChild(cx);
       m.appendChild(hd);
+      m.appendChild(audSubTabs("a"));
       if (AUDFAIL && AUDFAIL.url === String((curSt && curSt.url) || url || "")) {
         m.appendChild(h("div", "awhy", "Couldn't switch to " + AUDFAIL.want + ". This server locked its default audio" + (AUDFAIL.now ? " (" + AUDFAIL.now + ")" : "") + ". Try another server, or open it in VLC / Odyssey."));
         audHand(m);
