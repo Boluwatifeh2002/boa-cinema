@@ -1183,7 +1183,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-05.128";
+const APP_VERSION = "2026-12-05.129";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 self.addEventListener("install",function(e){self.skipWaiting();});
@@ -10952,6 +10952,8 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       // options gear: Fit and Speed live here, off the main bar
       var gp = h("div", "pgear"), bGear = pbtn("&#9881;", "Player options");
       gp.appendChild(bFit); gp.appendChild(bSpd); root.appendChild(gp);
+      // taps inside the options popover must not reach the player (they would hide the controls and the speed menu with them)
+      ["click", "touchstart", "touchend", "pointerdown", "pointerup", "mousedown", "mouseup"].forEach(function (t) { gp.addEventListener(t, function (ev) { ev.stopPropagation(); }); });
       bGear.onclick = function (ev) { try { ev.stopPropagation(); } catch (e) {} gp.classList.toggle("on"); };
       try { tr.insertBefore(bGear, bFs); } catch (e) { tr.appendChild(bGear); }
       // collapse / expand: folds the whole top action bar into one compact "Menu" pill
