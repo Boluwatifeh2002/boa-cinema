@@ -1190,7 +1190,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-05.136";
+const APP_VERSION = "2026-12-06.137";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 self.addEventListener("install",function(e){self.skipWaiting();});
@@ -6154,6 +6154,13 @@ body.cmode{overflow:hidden}
 #player .plockov{justify-content:flex-start;padding-top:19%}
 #player .plockbtn{transition:opacity .38s ease,transform .38s ease}
 #player .plockhint{transition:opacity .38s ease}
+
+/* v.137: compact dark-glass lock + volume/brightness HUD (matches the app) */
+#player .plockbtn{width:62px;height:62px;background:rgba(0,0,0,.55);border:1px solid rgba(255,255,255,.12);box-shadow:0 8px 26px rgba(0,0,0,.45);-webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px)}
+#player .plockbtn svg{width:26px;height:26px;color:var(--accent,#00d4c8);stroke:currentColor}
+#player .plockhint{padding:6px 13px;background:rgba(0,0,0,.55);border:1px solid rgba(255,255,255,.1);font-size:11.5px;font-weight:600;letter-spacing:.3px;color:rgba(255,255,255,.85)}
+#player .phud{top:22%;background:rgba(0,0,0,.55);border:1px solid rgba(255,255,255,.1);-webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px);border-radius:14px;padding:9px 14px;gap:8px;font-weight:700;font-size:13px;letter-spacing:.2px;box-shadow:0 8px 26px rgba(0,0,0,.4)}
+#player .phud svg{width:18px;height:18px;color:var(--accent,#00d4c8)}
 #player .ptitle{display:block;flex:1 1 0;min-width:0;margin-right:10px;font-size:15px;text-shadow:0 2px 10px rgba(0,0,0,.9)}
 #player .ptop .pright{flex:0 0 auto}
 #player .ptl{flex:1 1 0;min-width:0}
@@ -13036,7 +13043,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       ["touchstart", "touchmove", "touchend", "touchcancel", "pointerdown", "pointerup", "mousedown", "mouseup", "dblclick", "contextmenu", "wheel"].forEach(function (t) {
         ov.addEventListener(t, function (ev) { ev.stopPropagation(); if (ev.target === ov && ev.cancelable && (t === "touchmove" || t === "wheel" || t === "contextmenu")) ev.preventDefault(); }, { passive: false });
       });
-      ov.addEventListener("click", function (ev) { ev.stopPropagation(); if (ev.target === ov || ev.target === hint) lockPeek(2500); });
+      ov.addEventListener("click", function (ev) { ev.stopPropagation(); if (ev.target === ov || ev.target === hint) { if (ov.classList.contains("peek")) { clearTimeout(lockPk); ov.classList.remove("peek"); } else lockPeek(4000); } });
       ub.addEventListener("click", function (ev) { ev.stopPropagation(); lockOff(); });
       root.appendChild(ov); lockOv = ov;
       lockPeek(1800, "Screen locked");
