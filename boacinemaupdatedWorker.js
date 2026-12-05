@@ -1183,7 +1183,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-05.131";
+const APP_VERSION = "2026-12-05.132";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 self.addEventListener("install",function(e){self.skipWaiting();});
@@ -6137,6 +6137,12 @@ body.cmode{overflow:hidden}
 #player.ccp-m .pcap,#player.ccp-m.hide .pcap{bottom:calc(var(--sab) + 96px)}
 #player.ccp-h .pcap,#player.ccp-h.hide .pcap{bottom:calc(var(--sab) + 170px)}
 @media (orientation:landscape) and (max-height:560px){#player .pcap,#player.hide .pcap{bottom:calc(var(--sab) + 20px)}#player.ccp-m .pcap,#player.ccp-m.hide .pcap{bottom:calc(var(--sab) + 64px)}#player.ccp-h .pcap,#player.ccp-h.hide .pcap{bottom:calc(var(--sab) + 110px)}}
+/* buffering v2: cinematic ring, same look as the app */
+#player .pspin{flex-direction:column;align-items:center;gap:16px;font-size:0;text-shadow:none}
+#player .pspin.on{display:flex}
+#player .pspin::before{content:"";display:block;width:68px;height:68px;border-radius:50%;box-sizing:border-box;border:4px solid rgba(255,255,255,.14);border-top-color:#e50914;border-right-color:#e50914;box-shadow:0 0 28px rgba(229,9,20,.35),inset 0 0 18px rgba(229,9,20,.12);animation:pspinr 1.1s cubic-bezier(.5,.1,.5,.9) infinite}
+#player .pspin::after{content:"BUFFERING";display:block;width:auto;overflow:visible;animation:none;font-size:13px;font-weight:800;letter-spacing:4px;color:#fff;text-shadow:0 2px 12px rgba(0,0,0,.95),0 0 3px rgba(0,0,0,.85);padding-left:4px}
+@keyframes pspinr{to{transform:rotate(360deg)}}
 </style>
 </head>
 <body>
