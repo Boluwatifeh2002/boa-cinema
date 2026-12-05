@@ -1183,7 +1183,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-05.124";
+const APP_VERSION = "2026-12-05.128";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 self.addEventListener("install",function(e){self.skipWaiting();});
@@ -6109,6 +6109,26 @@ body.cmode{overflow:hidden}
 #player.hide .pgear{display:none}
 #player .pright{flex-wrap:nowrap;max-width:100%}
 @media (max-width:560px){#player .pright{gap:4px;padding:4px}#player .pright .ptxt{padding:7px 9px;font-size:11px}#player .pright .pbtn{width:36px;height:36px;padding:6px}#player .pright .pbtn svg{width:20px;height:20px}}
+#player .pright .ppty{position:static !important;left:auto !important;top:auto !important;transform:none !important}
+#player .pcap{bottom:calc(var(--sab) + 235px)}
+#player.hide .pcap{bottom:calc(var(--sab) + 26px)}
+@media (orientation:landscape) and (max-height:560px){#player .pcap{bottom:calc(var(--sab) + 150px)}#player.hide .pcap{bottom:calc(var(--sab) + 26px)}}
+#player .pspin{background:none;border:0;box-shadow:none;-webkit-backdrop-filter:none;backdrop-filter:none;padding:0;font-size:18px;text-shadow:0 2px 14px rgba(0,0,0,.95),0 0 3px rgba(0,0,0,.85)}
+#player.ccp-h .pcap,#player.ccp-h .shk-tx{bottom:calc(var(--sab) + 310px)}
+#player.ccp-h.hide .pcap,#player.ccp-h.hide .shk-tx{bottom:calc(var(--sab) + 120px)}
+@media (orientation:landscape) and (max-height:560px){#player.ccp-h .pcap{bottom:calc(var(--sab) + 210px)}#player.ccp-h.hide .pcap{bottom:calc(var(--sab) + 100px)}}
+#player.ccc-y .pcap span,#player.ccc-y .shk-tx span{color:#ffe14d!important}
+#player.ccc-c .pcap span,#player.ccc-c .shk-tx span{color:#5ee7ff!important}
+#player.ccc-g .pcap span,#player.ccc-g .shk-tx span{color:#6cff8a!important}
+#player.ccc-y video::cue{color:#ffe14d}
+#player.ccc-c video::cue{color:#5ee7ff}
+#player.ccc-g video::cue{color:#6cff8a}
+#player.ccb-b .pcap span,#player.ccb-b .shk-tx span{background:rgba(0,0,0,.78)!important;text-shadow:none!important}
+#player.ccb-o .pcap span,#player.ccb-o .shk-tx span{background:transparent!important;text-shadow:0 0 3px #000,0 0 3px #000,0 1px 4px #000,1px 1px 2px #000!important}
+#player.ccb-b video::cue{background:rgba(0,0,0,.78)}
+#player.ccb-o video::cue{background:transparent;text-shadow:0 0 3px #000,0 0 3px #000,1px 1px 2px #000}
+#player .pright.col > *:not(.pcolb){display:none!important}
+#player .pright.col{padding:4px}
 </style>
 </head>
 <body>
@@ -8254,7 +8274,35 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       });
     });
   }
-  function dlSave(it) { return dlTx("items", "readwrite", function (s) { s.put(it); }).catch(function () {}); }
+  function dlSave(it) { if (it && it.nat) return Promise.resolve(); return dlTx("items", "readwrite", function (s) { s.put(it); }).catch(function () {}); }
+  // ---- files the Boa app saved itself (real files on the phone): shown in Library > Downloads, played by the native player ----
+  window.__boaNative = function (list) {
+    try {
+      var seen = {};
+      (list || []).forEach(function (x) {
+        var id = "nat_" + x.id; seen[id] = 1;
+        var it = DL.items[id] || (DL.items[id] = { id: id, nat: 1, kind: "file", sub: null, pimg: "", bimg: "", ov: "", mime: "video/mp4" });
+        it.nid = x.id; it.owner = dlWho(); it.mt = x.mt || "movie"; it.tid = x.tid || ""; it.s = x.s || 1; it.e = x.e || 1;
+        it.title = x.title; it.base = x.base || x.title; it.key = (x.mt || "movie") + "_" + (x.tid || "") + "_" + (x.s || 1) + "_" + (x.e || 1);
+        it.status = x.state === "done" ? "done" : x.state === "failed" ? "failed" : "active";
+        it.bytes = x.bytes || 0; it.cur = it.bytes; it.total = x.total || 0; it.q = parseInt(x.q, 10) || 0; it.prov = x.prov || "";
+        it.created = x.created || Date.now(); it.err = x.err || "";
+      });
+      Object.keys(DL.items).forEach(function (k) { if (DL.items[k].nat && !seen[k]) delete DL.items[k]; });
+      dlPaint();
+    } catch (e) {}
+  };
+  // a finished downloaded copy of an episode (used by Next episode and the Episodes list before any streaming)
+  function localEp(tid, s2, e2) {
+    try {
+      var L = dlMine();
+      for (var i = 0; i < L.length; i++) {
+        var it = L[i];
+        if (it.mt === "tv" && String(it.tid) === String(tid) && (it.s || 1) === s2 && (it.e || 1) === e2 && it.status === "done" && !it.bad) return it;
+      }
+    } catch (e) {}
+    return null;
+  }
   function dlDelChunks(id) { return dlTx("chunks", "readwrite", function (s) { s.delete(IDBKeyRange.bound(id + ":", id + ":￿")); }); }
   function dlEnsure() {
     if (DL.init) return DL.init;
@@ -8285,6 +8333,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
   function dlRemove(id) {
     var it = DL.items[id];
     if (!it) return Promise.resolve();
+    if (it.nat) { try { window.flutter_inappwebview.callHandler("boaRemove", it.nid); } catch (e) {} delete DL.items[id]; dlPaint(); return Promise.resolve(); }
     if (DL.act === id && DL.ctl) { DL.stop = "cancel"; try { DL.ctl.abort(); } catch (e) {} return Promise.resolve(); }
     delete DL.items[id];
     return dlDelChunks(id).catch(function () {}).then(function () { return dlTx("items", "readwrite", function (s) { s.delete(id); }); }).catch(function () {}).then(function () { dlPaint(); });
@@ -8348,7 +8397,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     document.body.appendChild(a);
     try { a.click(); } catch (e) { try { window.open(a.href, "_blank", "noopener"); } catch (e2) {} }
     setTimeout(function () { try { document.body.removeChild(a); } catch (e) {} }, 1500);
-    toast("Downloading to your device. Find it in your phone's Downloads, and under Library > Downloads.", 5000);
+    toast("Downloading to your device. Find it in your phone's Downloads, and under Library > Downloads.", 3500);
     try { if (c && c.id != null) dlAcctSync([dlAcctEntry(c, st, 1)], []); } catch (e) {}
     return true;
   }
@@ -8538,6 +8587,16 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     var el = dlEligible(st);
     if (!el.ok) { toast(el.reason); return; }
     if (!dlStanding()) return;
+    if (IN_APP && window.flutter_inappwebview && window.flutter_inappwebview.callHandler) {      // inside the app: the app saves a real file (MKV, MP4 or HLS) and plays it in its own player
+      var key0 = c.mt + "_" + c.id + "_" + c.s + "_" + c.e, dup0 = null;
+      dlMine().forEach(function (x) { if (x.key === key0 && x.status !== "failed") dup0 = x; });
+      if (dup0) { toast(dup0.status === "done" ? "Already saved on this device." : "Already downloading."); return; }
+      try {
+        window.flutter_inappwebview.callHandler("boaSave", { url: st.url, headers: st.headers || null, ft: String(st.title || ""), quality: sd && sd.q ? sd.q : "", prov: st.provider || "", title: c.title, base: c.base, mt: c.mt, tid: c.id, s: c.s, e: c.e });
+        toast("Saving to the app... Find it under Library > Downloads.", 3500);
+      } catch (x) { toast("Couldn't start the download."); }
+      return;
+    }
     var cp0 = dlCantPlay(st, "");
     if (cp0) { if (el.kind === "file") dlNative(st, c); else toast(cp0); return; }     // MKV / AVI / HEVC etc: the device's download manager saves it
     if (!window.indexedDB) { if (el.kind === "file") dlNative(st, c); else toast("This browser can't store offline files."); return; }
@@ -8545,7 +8604,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       var key = c.mt + "_" + c.id + "_" + c.s + "_" + c.e, dup = null;
       dlMine().forEach(function (x) { if (x.key === key && x.status !== "failed") dup = x; });
       if (dup) { toast(dup.status === "done" ? "Already saved on this device." : "Already downloading."); return; }
-      toast("Saving to offline library... Find it under Library > Downloads.", 5000);
+      toast("Saving to offline library... Find it under Library > Downloads.", 3500);
       dlProbe(st.url, st, el.kind).then(function (pr) {
         if (!pr.ok) {
           if (/does not allow saving|Blocked by the host/i.test(String(pr.note || ""))) {
@@ -8578,7 +8637,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
             DL.items[it.id] = it;
             dlSave(it).then(function () {
               try { if (!IN_APP && navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (x) {}
-              toast("Saving for offline" + (it.sub ? " with subtitles" : "") + ". Find it under Library > Downloads.", 5000);
+              toast("Saving for offline" + (it.sub ? " with subtitles" : "") + ". Find it under Library > Downloads.", 3500);
               try { if (window.Notification && Notification.permission === "default") Notification.requestPermission(); } catch (x) {}
               try { dlAcctSync([dlAcctEntry(c, st, 0)], []); } catch (x) {}
               dlPaint(); dlPump(); dlFill1(it).then(function (ch) { if (ch) dlPaint(); });
@@ -8966,6 +9025,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
   function dlPause(id) { if (DL.act === id && DL.ctl) { DL.stop = "pause"; try { DL.ctl.abort(); } catch (e) {} } }
   function dlResume(id) {
     var it = DL.items[id]; if (!it) return;
+    if (it.nat) { toast("Remove it and download again from the server list."); return; }
     if (!dlStanding()) return;
     if (it.kind === "file" && !(it.bytes > 0) && it.via !== "relay" && /fetch|network|load failed|in-app|blocked|cors|connection/i.test(String(it.err || "")) && !/interrupted/i.test(String(it.err || ""))) {
       // stuck at 0 KB: the host refuses in-app saving, so the browser's own download manager takes over (no bytes through our servers)
@@ -8992,6 +9052,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
   // ---- offline playback ----
   function dlPlay(it) {
     if (it.status !== "done") { toast("Not finished yet."); return false; }
+    if (it.nat) { try { window.flutter_inappwebview.callHandler("boaPlayLocal", it.nid, (typeof AT !== "undefined" && AT) || ""); return true; } catch (e) { toast("Couldn't open it."); return false; } }
     if (it.bad) { toast("This saved file can't play on this phone. Delete it and save a different MP4 or HLS stream."); return false; }
     if (!(navigator.serviceWorker && navigator.serviceWorker.controller)) { toast("Offline player isn't ready. Reload the app once while online, then try again."); return false; }
     if (it.kind !== "hls") {
@@ -9606,7 +9667,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
   var SUBSEL = "", SUBUSER = false, SUBEN = false, SUBHKEY = "";
   var GREEN_SET = {};
   var TIER = lsGet("boa_tier", "any"), MAXG = lsGet("boa_maxgb", "auto");   // stream picker: resolution tier + hard file-size ceiling (GB)
-  var CCSIZE = lsGet("boa_ccsize", "m"), CCPOS = lsGet("boa_ccpos", "b"), CCHID = false;   // caption size (s/m/l) and position (b = bottom, m = lower-mid)
+  var CCSIZE = lsGet("boa_ccsize", "m"), CCPOS = lsGet("boa_ccpos", "b"), CCCOL = lsGet("boa_cccol", "w"), CCBG = lsGet("boa_ccbg", "b"), CCHID = false;   // caption size (s/m/l) and position (b = bottom, m = lower-mid)
   function isEn(x) { return !!x && (x.lang === "eng" || x.lang === "en" || /english/i.test(x.label || x.name || "")); }
   var LANGS = { eng: "English", spa: "Spanish", fre: "French", fra: "French", por: "Portuguese", ara: "Arabic", ger: "German", deu: "German", ita: "Italian", rus: "Russian", hin: "Hindi", tur: "Turkish", chi: "Chinese", zho: "Chinese", jpn: "Japanese", kor: "Korean", dut: "Dutch", pol: "Polish", ind: "Indonesian", swa: "Swahili", yor: "Yoruba" };
   var DM = { en: ["eng"], fr: ["fre", "fra"], es: ["spa"], pt: ["por"], ar: ["ara"], de: ["ger", "deu"], it: ["ita"], ru: ["rus"], hi: ["hin"], tr: ["tur"], zh: ["chi", "zho"], ja: ["jpn"], ko: ["kor"], nl: ["dut"], pl: ["pol"], id: ["ind"], sw: ["swa"] };
@@ -9658,7 +9719,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
   }
   // explicit: the chosen track is "showing", every other text track is "disabled"
   // captions sit above the control bar while it is showing and drop low when it is hidden (cue line counts from the bottom edge)
-  function ccLineNow() { return CCPOS === "m" ? (CCHID ? -6 : -11) : (CCHID ? -2 : -8); }
+  function ccLineNow() { return CCPOS === "h" ? (CCHID ? -10 : -16) : CCPOS === "m" ? (CCHID ? -6 : -11) : (CCHID ? -2 : -8); }
   function liftCues(v) {
     var ln = ccLineNow();
     try {
@@ -10893,6 +10954,14 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       gp.appendChild(bFit); gp.appendChild(bSpd); root.appendChild(gp);
       bGear.onclick = function (ev) { try { ev.stopPropagation(); } catch (e) {} gp.classList.toggle("on"); };
       try { tr.insertBefore(bGear, bFs); } catch (e) { tr.appendChild(bGear); }
+      // collapse / expand: folds the whole top action bar into one compact "Menu" pill
+      var bCol = h("button", "ptxt pcolb", "\u25B2"); bCol.type = "button"; bCol.setAttribute("aria-label", "Collapse the top menu");
+      bCol.onclick = function (ev) {
+        try { ev.stopPropagation(); } catch (e) {}
+        var c2 = tr.classList.toggle("col"); bCol.textContent = c2 ? "Menu \u25BE" : "\u25B2";
+        bCol.setAttribute("aria-label", c2 ? "Expand the top menu" : "Collapse the top menu"); gp.classList.remove("on");
+      };
+      tr.insertBefore(bCol, tr.firstChild);
       bAmb.style.display = "none"; bTg.style.display = "none";
     })();
     if (ctx && (ctx.mt === "movie" || ctx.mt === "tv") && ctx.id && !ctx.live && !ctx.offline) { var gpx = root.querySelector(".pgear"); if (gpx) gpx.appendChild(reactMini({ mt: ctx.mt, id: ctx.id })); }   // like / love live in the options gear, not floating over the picture
@@ -10946,7 +11015,9 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       });
       m.appendChild(ccTable("Subtitle settings", [
         { label: "Size", opts: [["s", "Small"], ["m", "Medium"], ["l", "Large"]], get: function () { return CCSIZE; }, set: function (k) { CCSIZE = k; lsSet("boa_ccsize", k); paintCCStyle(); } },
-        { label: "Position", opts: [["b", "Bottom"], ["m", "Lower"]], get: function () { return CCPOS; }, set: function (k) { CCPOS = k; lsSet("boa_ccpos", k); paintCCStyle(); } }
+        { label: "Position", opts: [["b", "Bottom"], ["m", "Lower"], ["h", "High"]], get: function () { return CCPOS; }, set: function (k) { CCPOS = k; lsSet("boa_ccpos", k); paintCCStyle(); } },
+        { label: "Colour", opts: [["w", "White"], ["y", "Yellow"], ["c", "Cyan"], ["g", "Green"]], get: function () { return CCCOL; }, set: function (k) { CCCOL = k; lsSet("boa_cccol", k); paintCCStyle(); } },
+        { label: "Background", opts: [["o", "Outline"], ["b", "Box"]], get: function () { return CCBG; }, set: function (k) { CCBG = k; lsSet("boa_ccbg", k); paintCCStyle(); } }
       ]));
       root.appendChild(m); menuEl = m;
       clearTimeout(hideT);
@@ -10985,8 +11056,8 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     var ccMo = null;
     try { ccMo = new MutationObserver(function () { var hd = root.classList.contains("hide"); if (hd !== CCHID) { CCHID = hd; liftCues(v); refreshCC(v); } }); ccMo.observe(root, { attributes: true, attributeFilter: ["class"] }); } catch (e) {}
     function paintCCStyle() {
-      root.classList.remove("ccs-s", "ccs-m", "ccs-l"); root.classList.add("ccs-" + CCSIZE); root.classList.toggle("ccp-m", CCPOS === "m");
-      liftCues(v); refreshCC(v);
+      root.classList.remove("ccs-s", "ccs-m", "ccs-l", "ccc-w", "ccc-y", "ccc-c", "ccc-g", "ccb-o", "ccb-b"); root.classList.add("ccs-" + CCSIZE, "ccc-" + CCCOL, "ccb-" + CCBG); root.classList.toggle("ccp-m", CCPOS === "m"); root.classList.toggle("ccp-h", CCPOS === "h");
+      liftCues(v); refreshCC(v);   // applies live, with or without playback running (online, offline, uploaded .srt/.vtt)
     }
     paintCCStyle();
 
@@ -12018,6 +12089,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     function unlockO() { try { if (screen.orientation && screen.orientation.unlock) screen.orientation.unlock(); } catch (e) {} }
     var isPortrait = function () { return window.innerHeight > window.innerWidth; };
     bFs.onclick = function () {
+      if (IN_APP && window.flutter_inappwebview) { try { window.flutter_inappwebview.callHandler("boaRotate"); return; } catch (e) {} }   // inside the app the phone itself rotates
       try {
         if (isFs()) { (document.exitFullscreen || document.webkitExitFullscreen).call(document); unlockO(); return; }
         if (root.classList.contains("rot")) { root.classList.remove("rot"); return; }
@@ -12136,7 +12208,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     function closeMenu() { if (menuEl && menuEl.parentNode) menuEl.parentNode.removeChild(menuEl); menuEl = null; menuKey = ""; showCtl(); }
     // tap a control: its panel pops up; tap it again: the panel goes back in
     function tog(k, fn) { return function () { if (menuEl && menuKey === k) { closeMenu(); return; } fn(); if (menuEl) menuKey = k; }; }
-    var RATES = [1, 1.5, 2, 2.5];
+    var RATES = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
     function paintSpd() { bSpd.textContent = rate === 1 ? "Speed" : rate + "x"; bSpd.className = "ptxt pspd" + (rate === 1 ? "" : " fast"); bSpd.setAttribute("aria-label", "Playback speed, now " + rate + "x"); }
     function setRate(r) { rate = r; try { v.playbackRate = r; } catch (e) {} paintSpd(); }
     // glass popover above the Speed pill: the rate changes at once, playback and position are untouched
@@ -12156,12 +12228,14 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
         var rr = root.getBoundingClientRect(), br = bSpd.getBoundingClientRect(), w = 150;
         m.style.left = Math.max(8, Math.min(rr.width - w - 8, br.left - rr.left + br.width / 2 - w / 2)) + "px";
         m.style.right = "auto"; m.style.width = w + "px"; m.style.bottom = Math.max(8, rr.bottom - br.top + 8) + "px";
+        if (!br.width || br.top < rr.top + 120) { m.style.left = "auto"; m.style.right = "14px"; m.style.bottom = "auto"; m.style.top = "78px"; }   // opened from the top options gear
       } catch (e) {}
     }
-    bSpd.onclick = tog("spd", openSpeed);
+    bSpd.onclick = tog("spd", function () { var g = root.querySelector(".pgear"); if (g) g.classList.remove("on"); openSpeed(); });
     paintSpd();
     var FITS = [["Fit", "contain"], ["Fill", "cover"], ["Stretch", "fill"]];
     bFit.onclick = function () {
+      try { var g2 = root.querySelector(".pgear"); if (g2) g2.classList.remove("on"); } catch (e) {}
       fitI = (fitI + 1) % FITS.length;
       v.style.objectFit = FITS[fitI][1]; bFit.textContent = FITS[fitI][0];
     };
@@ -12504,7 +12578,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
         else if (v.audioTracks) n = v.audioTracks.length;
       } catch (e) {}
       try { var am = audioModel(); if (am.count > n) n = am.count; } catch (e) {}
-      bAud.textContent = n > 1 ? "Au (" + n + ")" : "Au";
+      bAud.textContent = n > 1 ? "Audio & Subtitles (" + n + ")" : "Audio & Subtitles";
     }
     try { if (v.audioTracks && v.audioTracks.addEventListener) v.audioTracks.addEventListener("addtrack", paintAud); } catch (e) {}
     // ----- next episode (library-connected) -----
@@ -12532,7 +12606,9 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       if (!nx || !ctx) return;
       if (v.duration) recordWatch(ctx, v.duration, v.duration, true);
       var c0 = ctx;
+      var li = localEp(c0.id, nx.s, nx.e);
       closeP();
+      if (li) { setTimeout(function () { if (dlPlay(li)) toast("Playing your downloaded copy"); }, 60); return; }   // downloaded copy first, online only when there is none
       openStreams("tv", c0.id, c0.base + " (S" + nx.s + "E" + nx.e + ")", nx.s, nx.e, c0.meta, 0, true);
     }
     function showNext() {
@@ -12567,7 +12643,9 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       if (v.duration && v.currentTime / v.duration > 0.9) { recordWatch(c0, v.duration, v.duration, true); finished = true; }
       var w = watchGet("tv", c0.id), ra = w && !w.nx && w.s === s2 && w.e === e2 ? w.pos : 0;
       clearTimeout(nextT);
+      var li2 = localEp(c0.id, s2, e2);
       closeP();
+      if (li2) { setTimeout(function () { if (dlPlay(li2)) toast("Playing your downloaded copy"); }, 60); return; }
       openStreams("tv", c0.id, c0.base + " (S" + s2 + "E" + e2 + ")", s2, e2, c0.meta, ra, true);
     }
     function openEpisodes() {
@@ -12610,7 +12688,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
           var mid = h("div", "pepm");
           var tr1 = h("div", "pept");
           tr1.appendChild(h("b", null, x.t || "Episode " + x.n));
-          if (cur) tr1.appendChild(h("span", "srlive", "NOW PLAYING")); else if (isNx) tr1.appendChild(h("span", "pepup", "UP NEXT")); else if (fut) tr1.appendChild(h("span", "pepd", "Airs " + String(x.d).slice(0, 10)));
+          if (cur) tr1.appendChild(h("span", "srlive", "NOW WATCHING")); else if (isNx) tr1.appendChild(h("span", "pepup", "UP NEXT")); else if (fut) tr1.appendChild(h("span", "pepd", "Airs " + String(x.d).slice(0, 10)));
           mid.appendChild(tr1);
           if (x.o) mid.appendChild(h("div", "peps", x.o));
           var mt1 = [];
@@ -12830,13 +12908,22 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     // subtitle size and position, remembered on this device
     function openCCStyle() {
       function setS(k) { CCSIZE = k; lsSet("boa_ccsize", k); paintCCStyle(); openCCStyle(); }
-      function setP(k) { CCPOS = k; lsSet("boa_ccpos", k); liftCues(v); refreshCC(v); openCCStyle(); }
+      function setP(k) { CCPOS = k; lsSet("boa_ccpos", k); paintCCStyle(); openCCStyle(); }
+      function setK(k) { CCCOL = k; lsSet("boa_cccol", k); paintCCStyle(); openCCStyle(); }
+      function setB(k) { CCBG = k; lsSet("boa_ccbg", k); paintCCStyle(); openCCStyle(); }
       popMenu("Subtitle style", [
         { label: "Text size: Small", on: CCSIZE === "s", fn: function () { setS("s"); } },
         { label: "Text size: Medium", on: CCSIZE === "m", fn: function () { setS("m"); } },
         { label: "Text size: Large", on: CCSIZE === "l", fn: function () { setS("l"); } },
         { label: "Position: Bottom", on: CCPOS === "b", fn: function () { setP("b"); } },
-        { label: "Position: Lower-mid", on: CCPOS === "m", fn: function () { setP("m"); } }
+        { label: "Position: Lower-mid", on: CCPOS === "m", fn: function () { setP("m"); } },
+        { label: "Position: High", on: CCPOS === "h", fn: function () { setP("h"); } },
+        { label: "Colour: White", on: CCCOL === "w", fn: function () { setK("w"); } },
+        { label: "Colour: Yellow", on: CCCOL === "y", fn: function () { setK("y"); } },
+        { label: "Colour: Cyan", on: CCCOL === "c", fn: function () { setK("c"); } },
+        { label: "Colour: Green", on: CCCOL === "g", fn: function () { setK("g"); } },
+        { label: "Background: Outline", on: CCBG === "o", fn: function () { setB("o"); } },
+        { label: "Background: Box", on: CCBG === "b", fn: function () { setB("b"); } }
       ]);
     }
     function nextEnded() {
@@ -12900,6 +12987,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     function closeP() {
       if (closed) return;
       closed = true;
+      if (IN_APP && window.flutter_inappwebview) { try { window.flutter_inappwebview.callHandler("boaRotate", "portrait"); } catch (e) {} }
       if (LOCALBLOB && url === LOCALBLOB) { try { URL.revokeObjectURL(LOCALBLOB); } catch (e) {} LOCALBLOB = ""; }
       if (ctx) { ctx.keep = null; ctx.rebind = null; ctx.reopen = null; }
       save(true);
