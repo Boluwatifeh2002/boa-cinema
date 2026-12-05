@@ -245,7 +245,14 @@ const clip = (s, n) => {
   return t.length > n ? t.slice(0, n - 1).trimEnd() + "…" : t;
 };
 
-const titleOf = (m) => m.title || m.name || "Untitled";
+// a language / audio label is never a title: if TMDB hands back "English" as the title, use the original title instead
+const LANG_ONLY_TITLE = /^(english|yoruba|french|spanish|hindi|portuguese|german|italian|russian|arabic|turkish|japanese|korean|chinese|en|eng|yo|yor|fr|fre|fra|es|spa|hi|hin|und|original|dub|dubbed)$/i;
+const titleOf = (m) => {
+  const t = String(m.title || m.name || "").trim();
+  if (t && !LANG_ONLY_TITLE.test(t)) return t;
+  const o = String(m.original_title || m.original_name || "").trim();
+  return o && !LANG_ONLY_TITLE.test(o) ? o : t || "Untitled";
+};
 const dateOf = (m) => m.release_date || m.first_air_date || "";
 const yearOf = (m) => dateOf(m).slice(0, 4) || "N/A";
 const ratingOf = (m) => (m.vote_average || 0).toFixed(1);
@@ -1183,7 +1190,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-05.132";
+const APP_VERSION = "2026-12-05.136";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 self.addEventListener("install",function(e){self.skipWaiting();});
@@ -6143,6 +6150,21 @@ body.cmode{overflow:hidden}
 #player .pspin::before{content:"";display:block;width:68px;height:68px;border-radius:50%;box-sizing:border-box;border:4px solid rgba(255,255,255,.14);border-top-color:#e50914;border-right-color:#e50914;box-shadow:0 0 28px rgba(229,9,20,.35),inset 0 0 18px rgba(229,9,20,.12);animation:pspinr 1.1s cubic-bezier(.5,.1,.5,.9) infinite}
 #player .pspin::after{content:"BUFFERING";display:block;width:auto;overflow:visible;animation:none;font-size:13px;font-weight:800;letter-spacing:4px;color:#fff;text-shadow:0 2px 12px rgba(0,0,0,.95),0 0 3px rgba(0,0,0,.85);padding-left:4px}
 @keyframes pspinr{to{transform:rotate(360deg)}}
+/* v.133: lock sits above the buffering ring and dissolves fast; title in the top bar; download covers; Play on active downloads */
+#player .plockov{justify-content:flex-start;padding-top:19%}
+#player .plockbtn{transition:opacity .38s ease,transform .38s ease}
+#player .plockhint{transition:opacity .38s ease}
+#player .ptitle{display:block;flex:1 1 0;min-width:0;margin-right:10px;font-size:15px;text-shadow:0 2px 10px rgba(0,0,0,.9)}
+#player .ptop .pright{flex:0 0 auto}
+#player .ptl{flex:1 1 0;min-width:0}
+#player.tbmin .ptop>*:not(.pright){display:none!important}
+#v-lib .dlcard:not(.dlep) .dlth,#dlpg .dlcard:not(.dlep) .dlth{width:104px;min-height:148px}
+#v-lib .dlcard:not(.dlep) .dlth img,#dlpg .dlcard:not(.dlep) .dlth img,#v-lib .dlth img.dlfit,#dlpg .dlth img.dlfit,#v-lib .dlth img.dlcov,#dlpg .dlth img.dlcov{object-fit:cover!important;object-position:top center!important}
+#player .pcc2 .ccdlw{margin:2px 0 6px}
+#player .pcc2 .ccdlb{display:block;width:100%;text-align:left;font-weight:700}
+#player .pcc2 .ccdlb[disabled]{opacity:.55}
+#player .pcc2 .ccdlm{font-size:12px;line-height:1.4;color:#a1a1aa;padding:3px 12px 0}
+#player .pcc2 .ccdlm.busy{color:#fff}
 </style>
 </head>
 <body>
@@ -8300,7 +8322,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
         it.title = x.title; it.base = x.base || x.title; it.key = (x.mt || "movie") + "_" + (x.tid || "") + "_" + (x.s || 1) + "_" + (x.e || 1);
         it.status = x.state === "done" ? "done" : x.state === "failed" ? "failed" : "active";
         it.bytes = x.bytes || 0; it.cur = it.bytes; it.total = x.total || 0; it.q = parseInt(x.q, 10) || 0; it.prov = x.prov || "";
-        it.created = x.created || Date.now(); it.err = x.err || "";
+        it.created = x.created || Date.now(); it.err = x.err || ""; it.open = !!x.open;
       });
       Object.keys(DL.items).forEach(function (k) { if (DL.items[k].nat && !seen[k]) delete DL.items[k]; });
       dlPaint();
@@ -9064,6 +9086,31 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     v.src = location.origin + "/offline/" + it.id + ".mp4";
   }
   // ---- offline playback ----
+  // Open now: watch a title that is still downloading. The download keeps running; Pause / Cancel keep working.
+  var DL_OPEN_MIN = 15 * 1048576;
+  function dlCanOpen(it) {
+    if (!it || it.status !== "active") return false;
+    return it.nat ? !!it.open : (it.cur || it.bytes || 0) >= DL_OPEN_MIN && !!it.url;
+  }
+  function dlOpenNow(it) {
+    if (!dlCanOpen(it)) { toast("Needs a little more downloaded first."); return false; }
+    if (it.nat) {                      // the app plays the partly saved file in its native player and falls back to the stream by itself
+      try { window.flutter_inappwebview.callHandler("boaPlayLocal", it.nid, (typeof AT !== "undefined" && AT) || "", true); return true; } catch (e) { toast("Couldn't open it."); return false; }
+    }
+    // browser: the saved file is only readable once finished, so play the same link live (same player: lock, speed, subtitles); the download carries on
+    var st = { url: it.url, provider: it.prov || "", title: it.ft || it.title, q: it.q || 0 };
+    if (it.hdr) st.headers = it.hdr;
+    var u = it.url, f = it.kind === "hls" ? "hls" : "mp4";
+    SUBS = []; SUBA = []; SUBT = []; SUBU = []; SUBSEL = ""; SUBUSER = false; SUBEN = false; SUBHKEY = ""; LSTOK++;
+    if (it.sub && it.sub.vtt) {
+      SUBA = [{ lang: it.sub.lang, label: it.sub.label, u: URL.createObjectURL(new Blob([it.sub.vtt], { type: "text/vtt" })), n: 1 }];
+      rebuildSubs(); SUBSEL = "0"; SUBUSER = true;
+    }
+    CUR = { mt: it.mt, id: it.tid, title: it.title, base: it.base || it.title, s: it.s || 1, e: it.e || 1, meta: {}, resumeAt: (!it.fin && it.pos > 10) ? it.pos : 0, auto: false, offline: false, dlid: "",
+      servers: [{ n: 1, tier: "g", label: it.prov || "Stream", st: st, q: it.q || 0, f: f, tor: false, last: false, urls: [u], alts: [], sizeOK: 1 }] };
+    openPlayer(u, st);
+    return true;
+  }
   function dlPlay(it) {
     if (it.status !== "done") { toast("Not finished yet."); return false; }
     if (it.nat) { try { window.flutter_inappwebview.callHandler("boaPlayLocal", it.nid, (typeof AT !== "undefined" && AT) || ""); return true; } catch (e) { toast("Couldn't open it."); return false; } }
@@ -9299,6 +9346,12 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       bx.appendChild(row);
     });
   }
+  // the card header is the movie / series title; a language label ("English") saved by an older version never shows there
+  var DL_LANGT = /^(english|yoruba|french|spanish|hindi|portuguese|german|italian|russian|arabic|turkish|japanese|korean|chinese|en|eng|yo|yor|fr|fre|fra|es|spa|hi|hin|und|original|dub|dubbed)$/i;
+  function dlTitle(it) {
+    var t = String(it.title || "").trim(), b = String(it.base || "").replace(/ \(S\d+E\d+\)$/, "").trim();
+    return DL_LANGT.test(t) && b && !DL_LANGT.test(b) ? b : t;
+  }
   function dlRow(it, ep, tag) {
     var ready = dlReady(it);
     var r = h("div", "dlrow dlcard" + (ep ? " dlep" : "") + (ready ? " rdy" : "") + (tag ? " tg-" + tag : ""));
@@ -9313,7 +9366,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       r.appendChild(th);
     } else r.appendChild(h("div", "dlnum", String(it.e || 1)));
     var inn = h("div", "in");
-    var ttl = ep ? (it.en ? it.en : "Episode " + (it.e || 1)) : (it.mt === "tv" ? (it.title || "Video") + " • S" + (it.s || 1) + " E" + (it.e || 1) : (it.title || "Video"));
+    var tt0 = dlTitle(it), ttl = ep ? (it.en ? it.en : "Episode " + (it.e || 1)) : (it.mt === "tv" ? (tt0 || "Video") + " • S" + (it.s || 1) + " E" + (it.e || 1) : (tt0 || "Video"));
     inn.appendChild(h("b", null, ttl));
     var tg = h("div", "dltags");
     if (tag === "now") tg.appendChild(h("span", "dltag now", "Now Watching"));
@@ -9347,6 +9400,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     if (DL.edit && !DL.open) act.appendChild(dlX(function () { dlRemove(it.id); }));
     else {
       if (ready) act.appendChild(dlRound("Play", "Play", "pri", function () { dlPlay(it); }));
+      if (dlCanOpen(it)) act.appendChild(dlRound("Play", "Play", "pri", function () { dlOpenNow(it); }));      // Play / Open now while downloading
       if (it.status === "active") act.appendChild(dlRound("Pause", "Pause", "", function () { dlPause(it.id); }));
       if (it.status === "paused") act.appendChild(dlRound("Resume", "Resume", "pri", function () { dlResume(it.id); }));
       if (it.status === "failed") act.appendChild(dlRound("Retry", "Retry", "pri", function () { dlResume(it.id); }));
@@ -9683,7 +9737,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
   var TIER = lsGet("boa_tier", "any"), MAXG = lsGet("boa_maxgb", "auto");   // stream picker: resolution tier + hard file-size ceiling (GB)
   var CCSIZE = lsGet("boa_ccsize", "m"), CCPOS = lsGet("boa_ccpos", "b"), CCCOL = lsGet("boa_cccol", "w"), CCBG = lsGet("boa_ccbg", "b"), CCHID = false;   // caption size (s/m/l) and position (b = bottom, m = lower-mid)
   function isEn(x) { return !!x && (x.lang === "eng" || x.lang === "en" || /english/i.test(x.label || x.name || "")); }
-  var LANGS = { eng: "English", spa: "Spanish", fre: "French", fra: "French", por: "Portuguese", ara: "Arabic", ger: "German", deu: "German", ita: "Italian", rus: "Russian", hin: "Hindi", tur: "Turkish", chi: "Chinese", zho: "Chinese", jpn: "Japanese", kor: "Korean", dut: "Dutch", pol: "Polish", ind: "Indonesian", swa: "Swahili", yor: "Yoruba" };
+  var LANGS = { yor: "Yoruba", yo: "Yoruba", eng: "English", spa: "Spanish", fre: "French", fra: "French", por: "Portuguese", ara: "Arabic", ger: "German", deu: "German", ita: "Italian", rus: "Russian", hin: "Hindi", tur: "Turkish", chi: "Chinese", zho: "Chinese", jpn: "Japanese", kor: "Korean", dut: "Dutch", pol: "Polish", ind: "Indonesian", swa: "Swahili", yor: "Yoruba" };
   var DM = { en: ["eng"], fr: ["fre", "fra"], es: ["spa"], pt: ["por"], ar: ["ara"], de: ["ger", "deu"], it: ["ita"], ru: ["rus"], hi: ["hin"], tr: ["tur"], zh: ["chi", "zho"], ja: ["jpn"], ko: ["kor"], nl: ["dut"], pl: ["pol"], id: ["ind"], sw: ["swa"] };
   // .srt text -> valid WEBVTT
   function toVtt(t) {
@@ -11028,6 +11082,42 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       });
       return w;
     }
+    // ----- Download Subtitle: fetch the best match online, keep it with the saved copy, turn it on -----
+    function ccDownload(btn, msgEl) {
+      function say(t, cls) { msgEl.textContent = t; msgEl.className = "ccdlm" + (cls ? " " + cls : ""); }
+      if (!CUR || CUR.live || CUR.mt === "live") { say("Subtitles aren't available for live TV."); return; }
+      if (navigator.onLine === false) { say("You're offline. Connect to the internet and try again."); return; }
+      btn.disabled = true; say("Finding subtitles\u2026", "busy");
+      var key = CUR.mt + "_" + CUR.id + "_" + (CUR.s || 1) + "_" + (CUR.e || 1);
+      var have = SUBA.length ? SUBA.slice() : null;
+      (have ? Promise.resolve(have) : api("/api/subs?type=" + CUR.mt + "&id=" + encodeURIComponent(CUR.id) + "&s=" + (CUR.s || 1) + "&e=" + (CUR.e || 1), 1, 20000)).then(function (list) {
+        if (!list || !list.length) throw "none";
+        var pick = null;
+        list.forEach(function (x) { if (!pick && isEn(x)) pick = x; });
+        pick = pick || list[0];
+        say("Downloading subtitle\u2026", "busy");
+        return fetch(pick.u).then(function (r) { if (!r.ok) throw "net"; return r.text(); }).then(function (t) {
+          return { pick: pick, sub: { lang: pick.lang || "und", label: pick.label || LANGS[pick.lang] || pick.lang || "Subtitles", vtt: toVtt(t) } };
+        });
+      }).then(function (o) {
+        if (!o.sub.vtt || o.sub.vtt.indexOf("-->") < 0) throw "bad";
+        try { dlMine().forEach(function (x) { if (!x.nat && (x.id === CUR.dlid || x.key === key)) { x.sub = o.sub; dlSave(x); } }); } catch (e) {}   // saved with the offline copy
+        var idx = -1;
+        SUBS.forEach(function (x, i) { if (x.u === o.pick.u) idx = i; });
+        if (idx < 0) {
+          var u = URL.createObjectURL(new Blob([o.sub.vtt], { type: "text/vtt" }));
+          SUBA.push({ lang: o.sub.lang, label: o.sub.label, u: u, n: 1 });
+          rebuildSubs(); SUBS.forEach(function (x, i) { if (x.u === u) idx = i; });
+        }
+        SUBUSER = true; SUBSEL = String(idx);
+        if (hls) hls.subtitleTrack = -1;
+        fillCC(); applySub(); ccLabel(); closeMenu();
+        toast("Subtitles saved and turned on");
+      }).catch(function (er) {
+        btn.disabled = false;
+        say(er === "none" ? "No matching subtitles found online. You can upload your own .srt / .vtt." : "Couldn't download the subtitle. Check your connection and try again.");
+      });
+    }
     function openCC() {
       closeMenu();
       var m = h("div", "pmenu pcc2");
@@ -11040,6 +11130,13 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
         b.onclick = function () { closeMenu(); cc.value = o.value; if (typeof cc.onchange === "function") cc.onchange(); ccLabel(); };
         m.appendChild(b);
       });
+      var savedSub = false;
+      try { dlMine().forEach(function (x) { if (!x.nat && x.id === (CUR && CUR.dlid) && x.sub && x.sub.vtt) savedSub = true; }); } catch (e) {}
+      if (!savedSub && CUR && !CUR.live) {
+        var dlw = h("div", "ccdlw"), dlb = h("button", "ccdlb", "Download subtitle"), dlm = h("div", "ccdlm", "");
+        dlb.type = "button"; dlb.onclick = function (ev) { ev.stopPropagation(); ccDownload(dlb, dlm); };
+        dlw.appendChild(dlb); dlw.appendChild(dlm); m.appendChild(dlw);
+      }
       m.appendChild(ccTable("Subtitle settings", [
         { label: "Size", opts: [["s", "Small"], ["m", "Medium"], ["l", "Large"]], get: function () { return CCSIZE; }, set: function (k) { CCSIZE = k; lsSet("boa_ccsize", k); paintCCStyle(); } },
         { label: "Position", opts: [["b", "Bottom"], ["m", "Lower"], ["h", "High"]], get: function () { return CCPOS; }, set: function (k) { CCPOS = k; lsSet("boa_ccpos", k); paintCCStyle(); } },
@@ -11326,10 +11423,9 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
                 var pi = audIdx(at, AUDPREF);
                 if (pi > -1 && pi !== sh.audioTrack && !sh._want) sh.audioTrack = pi;      // the user's pick is applied on every new link
                 sh._aud = 1;
-              } else if (at.length > 1 && !AUDUSER && !sh._aud && ctx && ctx.ol) {
+              } else if (at.length > 1 && !AUDUSER && !sh._aud) {
                 sh._aud = 1;
-                var want = langName(ctx.ol).toLowerCase(), pick = -1;
-                at.forEach(function (t2, q) { if (pick < 0 && (langName(t2.lang).toLowerCase() === want || String(t2.name || "").toLowerCase().indexOf(want) > -1)) pick = q; });
+                var pick = audPickAuto(at);
                 if (pick > -1 && pick !== sh.audioTrack) sh.audioTrack = pick;
               }
             } catch (e) {}
@@ -11489,9 +11585,8 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
               if (at.length && hls.audioTrack < 0) hls.audioTrack = 0;
               if (at.length > 1 && AUDPREF) { var pj = audIdx(at, AUDPREF); if (pj > -1 && pj !== hls.audioTrack) hls.audioTrack = pj; }
               // several languages in the stream: start on the title's original language (Korean film -> Korean), never auto-switch after the viewer picks one
-              if (at.length > 1 && !AUDUSER && !AUDPREF && ctx && ctx.ol) {
-                var want = langName(ctx.ol).toLowerCase(), pick = -1;
-                at.forEach(function (t2, q) { if (pick < 0 && (langName(t2.lang).toLowerCase() === want || String(t2.name || "").toLowerCase().indexOf(want) > -1)) pick = q; });
+              if (at.length > 1 && !AUDUSER && !AUDPREF) {
+                var pick = audPickAuto(at);
                 if (pick > -1 && pick !== hls.audioTrack) hls.audioTrack = pick;
               }
             } catch (e) {}
@@ -11867,6 +11962,32 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     v.addEventListener("play", function () { paintPlay(); });
     v.addEventListener("pause", function () { paintPlay(); root.classList.remove("hide"); save(true); });
     v.addEventListener("waiting", function () { spin.className = "pspin on"; });
+    // network hiccup: the server stays; a stalled picture is re-attached on the same stream near where it stopped (short, growing waits)
+    var netT = null, netTry = 0, netPos = 0, NETW = [2000, 3000, 5000, 8000, 12000, 20000];
+    function netNudge() {
+      if (closed || adActive || isLive) return;
+      var p0 = v.currentTime || netPos || 0;
+      try {
+        if (hls) { hls.startLoad(p0); try { hls.recoverMediaError(); } catch (e) {} }
+        else if (v.readyState < 2 && (v.currentSrc || v.src)) {
+          var again = function () { v.removeEventListener("loadedmetadata", again); try { v.currentTime = p0; } catch (e) {} };
+          v.addEventListener("loadedmetadata", again); v.load();
+        }
+        var pr = v.play(); if (pr && pr.catch) pr.catch(function () {});
+      } catch (e) {}
+    }
+    function netWatch() {
+      clearTimeout(netT);
+      if (netTry >= NETW.length) return;
+      netT = setTimeout(function () {
+        netT = null;
+        if (closed || adActive || v.paused || v.readyState >= 3) { netTry = 0; return; }
+        netTry++; netNudge(); netWatch();
+      }, NETW[netTry]);
+    }
+    v.addEventListener("waiting", function () { netPos = v.currentTime || netPos; if (!netT && !adActive) netWatch(); });
+    ["playing", "canplay"].forEach(function (n) { v.addEventListener(n, function () { clearTimeout(netT); netT = null; netTry = 0; }); });
+    window.addEventListener("online", function () { if (!closed && !adActive && !v.paused && v.readyState < 3) { netTry = 0; netNudge(); netWatch(); } });
     // a live feed that stalls for 20s moves to the next backup by itself (a single feed just gets a reload nudge)
     var liveT = null;
     function liveClear() { clearTimeout(liveT); liveT = null; }
@@ -12273,7 +12394,27 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       v.playbackRate = rate;
     });
     // ----- audio: one selector that merges every source of track info -----
-    var LANGS = { english: "English", eng: "English", en: "English", hindi: "Hindi", hin: "Hindi", spanish: "Spanish", espanol: "Spanish", "español": "Spanish", latino: "Spanish (Latino)", french: "French", "français": "French", francais: "French", vf: "French", german: "German", deutsch: "German", italian: "Italian", portuguese: "Portuguese", russian: "Russian", japanese: "Japanese", korean: "Korean", chinese: "Chinese", mandarin: "Mandarin", cantonese: "Cantonese", arabic: "Arabic", turkish: "Turkish", tamil: "Tamil", telugu: "Telugu", malayalam: "Malayalam", kannada: "Kannada", bengali: "Bengali", urdu: "Urdu", punjabi: "Punjabi", thai: "Thai", vietnamese: "Vietnamese", indonesian: "Indonesian", dutch: "Dutch", polish: "Polish", swedish: "Swedish", yoruba: "Yoruba", igbo: "Igbo", hausa: "Hausa", pidgin: "Pidgin", swahili: "Swahili" };
+    var LANGS = { yoruba: "Yoruba", yor: "Yoruba", yo: "Yoruba", english: "English", eng: "English", en: "English", hindi: "Hindi", hin: "Hindi", spanish: "Spanish", espanol: "Spanish", "español": "Spanish", latino: "Spanish (Latino)", french: "French", "français": "French", francais: "French", vf: "French", german: "German", deutsch: "German", italian: "Italian", portuguese: "Portuguese", russian: "Russian", japanese: "Japanese", korean: "Korean", chinese: "Chinese", mandarin: "Mandarin", cantonese: "Cantonese", arabic: "Arabic", turkish: "Turkish", tamil: "Tamil", telugu: "Telugu", malayalam: "Malayalam", kannada: "Kannada", bengali: "Bengali", urdu: "Urdu", punjabi: "Punjabi", thai: "Thai", vietnamese: "Vietnamese", indonesian: "Indonesian", dutch: "Dutch", polish: "Polish", swedish: "Swedish", yoruba: "Yoruba", igbo: "Igbo", hausa: "Hausa", pidgin: "Pidgin", swahili: "Swahili" };
+    // Which audio track should start? Original language first, never a foreign dub by accident (e.g. a Yoruba film defaulting to French).
+    var AUD_DUBS = { fr: 1, fre: 1, fra: 1, es: 1, spa: 1, hi: 1, hin: 1, pt: 1, por: 1, de: 1, ger: 1, deu: 1, it: 1, ita: 1, ru: 1, rus: 1, ar: 1, ara: 1, tr: 1, tur: 1, ja: 1, jpn: 1, ko: 1, kor: 1, zh: 1, zho: 1, chi: 1 };
+    function audKey(t) { return String((t && (t.lang || t.language)) || "").toLowerCase().replace(/[-_].*$/, "").trim(); }
+    function audPickAuto(at) {
+      if (!at || at.length < 2) return -1;
+      var i, k, nm, ol = ctx && ctx.ol ? String(ctx.ol).toLowerCase() : "";
+      var olName = ol ? langName(ol).toLowerCase() : "";
+      if (olName) for (i = 0; i < at.length; i++) { nm = String(at[i].name || at[i].label || "").toLowerCase(); if (langName(audKey(at[i])).toLowerCase() === olName || nm.indexOf(olName) > -1) return i; }
+      for (i = 0; i < at.length; i++) { k = audKey(at[i]); nm = String(at[i].name || at[i].label || "").toLowerCase(); if (k === "yo" || k === "yor" || /yoruba|original/.test(nm)) return i; }
+      var hasDub = false; for (i = 0; i < at.length; i++) if (AUD_DUBS[audKey(at[i])]) hasDub = true;
+      if (hasDub) for (i = 0; i < at.length; i++) { k = audKey(at[i]); if (!k || k === "und" || k === "unk" || k === "mul") return i; }
+      return -1;
+    }
+    // readable names: yo/yor -> "Yoruba (Original)", untagged -> "Original / Track N", fr/fre/fra -> French, en/eng -> English
+    function audNice(lang, nm, n) {
+      var k = String(lang || "").toLowerCase().replace(/[-_].*$/, "").trim(), low = String(nm || "").toLowerCase().trim();
+      if (k === "yo" || k === "yor" || low === "yoruba") return "Yoruba (Original)";
+      if ((!k || k === "und" || k === "unk" || k === "mul") && (!low || low === "und" || low === "unknown" || /^track \d+$/.test(low))) return "Original / Track " + n;
+      return "";
+    }
     function langName(c) {
       var k = String(c || "").toLowerCase().trim();
       if (!k) return "";
@@ -12340,7 +12481,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
           src = "HLS";
           hls.audioTracks.forEach(function (tr, i) {
             var ln = langName(tr.lang) || "", nm = tr.name && String(tr.name) !== String(tr.lang) ? String(tr.name) : "";
-            rows.push({ label: nm || ln || "Track " + (i + 1), sub: [ln && nm && nm.toLowerCase() !== ln.toLowerCase() ? ln : "", codecName(tr.audioCodec), chName(tr.channels), tr.default ? "default" : "", hls._shk ? "Shaka" : "HLS"], on: hls.audioTrack === i, fn: function () { AUDPREF = { lang: String(tr.lang || ""), name: String(tr.name || "") }; audSave(); hls.audioTrack = i; }, idx: i, lang: ln });
+            rows.push({ label: audNice(tr.lang, nm, i + 1) || nm || ln || "Track " + (i + 1), sub: [ln && nm && nm.toLowerCase() !== ln.toLowerCase() ? ln : "", codecName(tr.audioCodec), chName(tr.channels), tr.default ? "default" : "", hls._shk ? "Shaka" : "HLS"], on: hls.audioTrack === i, fn: function () { AUDPREF = { lang: String(tr.lang || ""), name: String(tr.name || "") }; audSave(); hls.audioTrack = i; }, idx: i, lang: ln });
           });
         } else if (dash && dash.getTracksFor) {
           var dt = dash.getTracksFor("audio") || [], dc = dash.getCurrentTrackFor ? dash.getCurrentTrackFor("audio") : null;
@@ -12895,10 +13036,10 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       ["touchstart", "touchmove", "touchend", "touchcancel", "pointerdown", "pointerup", "mousedown", "mouseup", "dblclick", "contextmenu", "wheel"].forEach(function (t) {
         ov.addEventListener(t, function (ev) { ev.stopPropagation(); if (ev.target === ov && ev.cancelable && (t === "touchmove" || t === "wheel" || t === "contextmenu")) ev.preventDefault(); }, { passive: false });
       });
-      ov.addEventListener("click", function (ev) { ev.stopPropagation(); if (ev.target === ov || ev.target === hint) lockPeek(3000); });
+      ov.addEventListener("click", function (ev) { ev.stopPropagation(); if (ev.target === ov || ev.target === hint) lockPeek(2500); });
       ub.addEventListener("click", function (ev) { ev.stopPropagation(); lockOff(); });
       root.appendChild(ov); lockOv = ov;
-      lockPeek(2200, "Screen locked");
+      lockPeek(1800, "Screen locked");
     }
     function lockOff() {
       clearTimeout(lockPk);
@@ -15210,11 +15351,19 @@ $("smclose").onclick = function () {
     $("smplayer").style.display = "none";
     $("smplayer").textContent = "";
   };
+  // titles stay tied to the matched record: a language label ("English") never replaces the movie's own title
+  var TITLE_MEMO = {};
+  function goodTitle(mt, id, t) {
+    var k = mt + "_" + id, x = String(t || "").trim();
+    if (x && !/^(english|yoruba|french|spanish|hindi|portuguese|german|italian|russian|arabic|turkish|japanese|korean|chinese|en|eng|yo|yor|fr|fre|fra|es|spa|hi|hin|und|original|dub|dubbed)(\s*\(s\d+e\d+\))?$/i.test(x)) { TITLE_MEMO[k] = x; return x; }
+    return TITLE_MEMO[k] || x;
+  }
   function openStreams(mt, id, title, s, e, meta, resumeAt, auto) {
     if (!canWatch()) { needAuth(); return; }
     paintPriv();
     try { partyPending(); } catch (e) {}
     loadSubs(mt, id, s, e);
+    title = goodTitle(mt, id, title);
     CUR = { mt: mt, id: id, title: title, base: String(title || "").replace(/ \(S\d+E\d+\)$/, ""), s: s || 1, e: e || 1, meta: meta || {}, resumeAt: resumeAt || 0, auto: !!auto || mt === "movie" };
     var slowT = setTimeout(function () {
       var f = $("smlist").firstChild;
