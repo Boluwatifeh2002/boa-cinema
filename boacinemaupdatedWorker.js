@@ -1190,7 +1190,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-06.138";
+const APP_VERSION = "2026-12-06.140";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 self.addEventListener("install",function(e){self.skipWaiting();});
@@ -6155,6 +6155,8 @@ body.cmode{overflow:hidden}
 #player .plockbtn{transition:opacity .38s ease,transform .38s ease}
 #player .plockhint{transition:opacity .38s ease}
 
+.dlbar.ind i{width:35%!important;animation:dlind 1.3s ease-in-out infinite}
+@keyframes dlind{0%{margin-left:-35%}100%{margin-left:100%}}
 /* v.137: compact dark-glass lock + volume/brightness HUD (matches the app) */
 #player .plockbtn{width:62px;height:62px;background:rgba(0,0,0,.55);border:1px solid rgba(255,255,255,.12);box-shadow:0 8px 26px rgba(0,0,0,.45);-webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px)}
 #player .plockbtn svg{width:26px;height:26px;color:var(--accent,#00d4c8);stroke:currentColor}
@@ -8327,7 +8329,8 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
         var it = DL.items[id] || (DL.items[id] = { id: id, nat: 1, kind: "file", sub: null, pimg: "", bimg: "", ov: "", mime: "video/mp4" });
         it.nid = x.id; it.owner = dlWho(); it.mt = x.mt || "movie"; it.tid = x.tid || ""; it.s = x.s || 1; it.e = x.e || 1;
         it.title = x.title; it.base = x.base || x.title; it.key = (x.mt || "movie") + "_" + (x.tid || "") + "_" + (x.s || 1) + "_" + (x.e || 1);
-        it.status = x.state === "done" ? "done" : (x.state === "failed" || x.state === "missing") ? "failed" : x.state === "paused" ? "paused" : "active";
+        it.status = x.state === "done" ? "done" : (x.state === "failed" || x.state === "missing") ? "failed" : x.state === "paused" ? "paused" : x.state === "queued" ? "queued" : "active";
+        it.frac = typeof x.frac === "number" ? x.frac : -1; it.est = !!x.hls;
         it.miss = x.state === "missing" ? 1 : 0; it.rc = !!x.rc;
         if (x.p && /^https?:/i.test(String(x.p)) && !it.pimg) it.pimg = String(x.p);
         it.bytes = x.bytes || 0; it.cur = it.bytes; it.total = x.total || 0; it.q = parseInt(x.q, 10) || 0; it.prov = x.prov || "";
@@ -9113,7 +9116,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
   function dlOpenNow(it) {
     if (!dlCanOpen(it)) { toast("Needs a little more downloaded first."); return false; }
     if (it.nat) {                      // the app plays the partly saved file in its native player and falls back to the stream by itself
-      try { window.flutter_inappwebview.callHandler("boaPlayLocal", it.nid, (typeof AT !== "undefined" && AT) || "", true); return true; } catch (e) { toast("Couldn't open it."); return false; }
+      try { window.flutter_inappwebview.callHandler("boaPlayLocal", it.nid, (typeof AT !== "undefined" && AT) || "", true, (dlMeta(it) && dlMeta(it).t) || ""); return true; } catch (e) { toast("Couldn't open it."); return false; }
     }
     // browser: the saved file is only readable once finished, so play the same link live (same player: lock, speed, subtitles); the download carries on
     var st = { url: it.url, provider: it.prov || "", title: it.ft || it.title, q: it.q || 0 };
@@ -9131,7 +9134,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
   }
   function dlPlay(it) {
     if (it.status !== "done") { toast("Not finished yet."); return false; }
-    if (it.nat) { try { window.flutter_inappwebview.callHandler("boaPlayLocal", it.nid, (typeof AT !== "undefined" && AT) || ""); return true; } catch (e) { toast("Couldn't open it."); return false; } }
+    if (it.nat) { try { window.flutter_inappwebview.callHandler("boaPlayLocal", it.nid, (typeof AT !== "undefined" && AT) || "", false, (dlMeta(it) && dlMeta(it).t) || ""); return true; } catch (e) { toast("Couldn't open it."); return false; } }
     if (it.bad) { toast("This saved file can't play on this phone. Delete it and save a different MP4 or HLS stream."); return false; }
     if (!(navigator.serviceWorker && navigator.serviceWorker.controller)) { toast("Offline player isn't ready. Reload the app once while online, then try again."); return false; }
     if (it.kind !== "hls") {
@@ -9294,14 +9297,22 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     el.appendChild(box);
     dlPaint();
   }
+  // percent 0-100, or -1 when it is not really known (never a made-up number, never "of 0 KB")
+  function dlPctOf(it) {
+    var p;
+    if (it.nat) { if (typeof it.frac !== "number" || it.frac < 0) return -1; p = it.frac * 100; }
+    else if (it.kind === "hls" && it.nseg) { var dn = it.nseg + (it.nsa || 0); if (!(dn > 0)) return -1; p = 100 * (it.n + (it.na || 0)) / dn; }
+    else { var t = +it.total || 0, c = +(it.cur || it.bytes) || 0; if (!(t > 0) || (t < c * 0.5 && t < 1048576)) return -1; p = 100 * c / t; }
+    return isFinite(p) ? Math.max(0, Math.min(100, Math.round(p))) : -1;
+  }
   function dlStatusLine(it) {
-    var pct = it.kind === "hls" && it.nseg ? Math.round(100 * (it.n + (it.na || 0)) / (it.nseg + (it.nsa || 0))) : it.total ? Math.round(100 * (it.cur || it.bytes) / it.total) : 0;
+    var pct = dlPctOf(it);
     if (it.miss && it.status !== "done") return "Needs re-download" + (it.rc && it.bytes ? " \u2022 " + fmtB(it.bytes) + " kept, Resume carries on" : " \u2022 the saved file is missing or incomplete");
     if (it.status === "done" && it.bad && it.miss) return "Needs re-download: this copy was cleared when the app updated. Your title is kept.";
     if (it.status === "done" && it.bad) return "Can't play: " + (it.badWhy || "this phone can't open it") + " Remove it and save again.";
     if (it.status === "done") return "Saved • " + fmtB(it.total || it.bytes) + (it.sub ? " • subtitles" : "") + (it.kind === "hls" ? " • HLS" : "");
-    if (it.status === "active") return "Downloading " + (pct ? pct + "% • " : "") + fmtB(it.cur || it.bytes) + (it.total && it.kind !== "hls" ? " of " + fmtB(it.total) : "");
-    if (it.status === "queued") return "Queued";
+    if (it.status === "active") return "Downloading " + (pct >= 0 ? pct + "% • " : "") + fmtB(it.cur || it.bytes) + (pct >= 0 && it.total >= (it.cur || it.bytes) && it.kind !== "hls" && !it.est ? " of " + fmtB(it.total) : (pct >= 0 ? "" : " downloaded"));
+    if (it.status === "queued") return it.nat ? "Waiting in line • starts when a slot is free" : "Queued";
     if (it.status === "pick") return "Choose the audio language to save";
     if (it.status === "paused") return "Paused • " + fmtB(it.bytes) + (it.err ? " • " + it.err : "");
     return "Failed" + (it.err ? ": " + it.err : "");
@@ -9372,7 +9383,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       if (it.sub) sub.push("subtitles");
       var left = dlLeft(it); if (left) sub.push(left);
       bx.appendChild(h("div", "dlis", sub.join(" \u2022 ")));
-      bx.appendChild(h("p", "dlio", it.ov || "No synopsis saved for this title yet. It fills in the next time you are online."));
+      bx.appendChild(h("p", "dlio", dlOv(it) || "No synopsis saved for this title yet. It fills in the next time you are online."));
       var row = h("div", "dlia");
       var ready = dlReady(it);
       if (ready) {
@@ -9387,7 +9398,34 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
   }
   // the card header is the movie / series title; a language label ("English") saved by an older version never shows there
   var DL_LANGT = /^(english|yoruba|french|spanish|hindi|portuguese|german|italian|russian|arabic|turkish|japanese|korean|chinese|en|eng|yo|yor|fr|fre|fra|es|spa|hi|hin|und|original|dub|dubbed)$/i;
+  // latest catalog metadata (title / overview) merged over what was frozen at download time; cached on the phone for offline
+  var DLMETA = (function () { try { return JSON.parse(localStorage.getItem("boa_dlmeta") || "{}") || {}; } catch (e) { return {}; } })();
+  function dlMeta(it) { return (it && it.tid && DLMETA[(it.mt || "movie") + "_" + it.tid]) || null; }
+  function dlOv(it) { var m = dlMeta(it); return it.mt === "movie" && m && m.o ? m.o : it.ov; }
+  var DLMETA_RUN = 0;
+  function dlMetaRefresh() {
+    if (DLMETA_RUN || !dlOn() || navigator.onLine === false) return;
+    var keys = {}, todo = [];
+    dlMine().forEach(function (x) { if (x.tid) { var k = (x.mt || "movie") + "_" + x.tid; if (!keys[k]) { keys[k] = 1; var m = DLMETA[k]; if (!m || Date.now() - (m.ts || 0) > 6 * 3600000) todo.push({ k: k, mt: x.mt || "movie", id: x.tid }); } } });
+    if (!todo.length) return;
+    DLMETA_RUN = 1;
+    var n = 0, ch = 0;
+    (function next() {
+      var j = todo.shift();
+      if (!j || navigator.onLine === false || n++ > 40) {
+        DLMETA_RUN = 0;
+        try { localStorage.setItem("boa_dlmeta", JSON.stringify(DLMETA)); } catch (e) {}
+        if (ch) dlPaint();
+        return;
+      }
+      fetch("/api/title?id=" + encodeURIComponent(j.id) + "&type=" + (j.mt === "tv" ? "tv" : "movie")).then(function (r) { return r.ok ? r.json() : null; }).then(function (d) {
+        if (d && d.t) { var o = DLMETA[j.k] || {}, ov = String(d.o || "").slice(0, 420); if (o.t !== d.t || o.o !== ov) ch = 1; DLMETA[j.k] = { t: d.t, o: ov, ts: Date.now() }; }
+      }).catch(function () {}).then(function () { setTimeout(next, 200); });
+    })();
+  }
   function dlTitle(it) {
+    var cm = dlMeta(it);
+    if (cm && cm.t && !DL_LANGT.test(cm.t)) return cm.t;
     var t = String(it.title || "").trim(), b = String(it.base || "").replace(/ \(S\d+E\d+\)$/, "").trim();
     return DL_LANGT.test(t) && b && !DL_LANGT.test(b) ? b : t;
   }
@@ -9412,7 +9450,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     if (tag === "next") tg.appendChild(h("span", "dltag next", "Up Next"));
     if (!ready) tg.appendChild(dlBadge(it));
     if (tg.childNodes.length) inn.appendChild(tg);
-    if (it.ov) inn.appendChild(h("p", "dlov", it.ov));
+    if (dlOv(it)) inn.appendChild(h("p", "dlov", dlOv(it)));
     var mt = ready ? fmtB(it.total || it.bytes) + (it.sub ? " • subtitles" : "") : dlStatusLine(it);
     if (it.prov && !ep) mt += " \u2022 From " + String(it.prov).slice(0, 30) + (it.q && ready ? " " + it.q + "p" : "");
     else if (ready && it.prov && DL.open) mt += " \u2022 " + String(it.prov).slice(0, 30) + (it.q ? " " + it.q + "p" : "");
@@ -9422,8 +9460,8 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       inn.appendChild(h("div", "dlleft", dlLeft(it)));
     }
     if (it.status === "active" || it.status === "paused") {
-      var pct = it.kind === "hls" && it.nseg ? 100 * (it.n + (it.na || 0)) / (it.nseg + (it.nsa || 0)) : it.total ? 100 * (it.cur || it.bytes) / it.total : 0;
-      var bar = h("div", "dlbar"), fi = h("i"); fi.style.width = Math.min(100, pct) + "%"; bar.appendChild(fi); inn.appendChild(bar);
+      var pct = dlPctOf(it);
+      var bar = h("div", "dlbar" + (pct < 0 && it.status === "active" ? " ind" : "")), fi = h("i"); fi.style.width = Math.max(0, Math.min(100, pct)) + "%"; bar.appendChild(fi); inn.appendChild(bar);
     }
     if (it.status === "pick" && it.aopts) {
       var pk = h("div", "dlpick");
@@ -9492,7 +9530,47 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       if (ch || true) return dlSave(it).then(function () { return ch; });
     }).catch(function () { return false; });
   }
+  // Older downloads that never recorded which movie/show they are get matched to the catalog once, so EVERY newer
+  // feature (subtitle search + download, audio tabs, next episode, fresh title) works on them without re-downloading.
+  var DLHEAL_RUN = 0;
+  function dlHealKey(t) { return String(t || "").toLowerCase().replace(/[^a-z0-9]+/g, ""); }
+  function dlHeal() {
+    if (DLHEAL_RUN || !dlOn() || navigator.onLine === false) return;
+    var tried = {}; try { tried = JSON.parse(localStorage.getItem("boa_dlheal") || "{}") || {}; } catch (e) {}
+    var todo = dlMine().filter(function (x) { return !x.tid && x.status === "done" && !(tried[x.id] && Date.now() - tried[x.id] < 86400000); });
+    if (!todo.length) return;
+    DLHEAL_RUN = 1;
+    var n = 0, hit = 0;
+    (function next() {
+      var it = todo.shift();
+      if (!it || navigator.onLine === false || n++ > 25) {
+        DLHEAL_RUN = 0;
+        try { localStorage.setItem("boa_dlheal", JSON.stringify(tried)); } catch (e) {}
+        if (hit) { try { dlMetaRefresh(); } catch (e) {} dlPaint(); }
+        return;
+      }
+      tried[it.id] = Date.now();
+      var raw = String(it.base || it.title || ""), ym = /\((19|20)\d{2}\)/.exec(raw);
+      var clean = raw.replace(/\(S\d+E\d+\)/ig, "").replace(/\(?(19|20)\d{2}\)?/g, "").replace(/\b(2160|1440|1080|720|480|360)p?\b/ig, "").replace(/\[[^\]]*\]/g, "").replace(/\.(mp4|mkv|webm|ts)$/i, "").replace(/[._]+/g, " ").trim();
+      var tvish = /\bS\d+\s*E\d+\b/i.test(raw) || it.mt === "tv";
+      if (clean.length < 2) { setTimeout(next, 100); return; }
+      fetch("/api/search?q=" + encodeURIComponent(clean)).then(function (r) { return r.ok ? r.json() : []; }).then(function (arr) {
+        var want = dlHealKey(clean), best = null;
+        (arr || []).forEach(function (d) {
+          if (!d || dlHealKey(d.t) !== want) return;
+          if (tvish && d.mt !== "tv") return;
+          if (!best || (ym && String(d.y) === ym[0].replace(/[()]/g, "") && String(best.y) !== String(d.y))) best = d;
+        });
+        if (!best) return;
+        it.tid = String(best.id); it.mt = best.mt === "tv" ? "tv" : "movie"; hit++;
+        if (it.nat) { try { window.flutter_inappwebview.callHandler("boaMeta", it.nid, (function () { var o = { mt: it.mt, tid: it.tid, base: best.t }, se = /S(\d+)\s*E(\d+)/i.exec(raw); if (se && it.mt === "tv") { o.s = +se[1]; o.e = +se[2]; } return o; })()); } catch (e) {} }
+        else dlSave(it);
+      }).catch(function () {}).then(function () { setTimeout(next, 250); });
+    })();
+  }
   function dlBackfill() {
+    try { dlHeal(); } catch (e) {}
+    try { dlMetaRefresh(); } catch (e) {}
     if (DLFILL.run || !dlOn() || navigator.onLine === false) return;
     var todo = dlMine().filter(function (x) { return (!x.ov || (!x.bimg && !x.bTry)) && !(x.ovTry && Date.now() - x.ovTry < 6 * 3600000); });
     if (!todo.length) return;
