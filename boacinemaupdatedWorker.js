@@ -1378,7 +1378,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-07.153";
+const APP_VERSION = "2026-12-07.155";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 var OFFHTML='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Boa Cinema</title><style>html,body{margin:0;height:100%;background:#0a0a0a;color:#e4e4e7;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}body{display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}b{display:block;font-size:20px;margin:14px 0 6px}p{margin:0 0 20px;color:#a3a3a8}button{border:0;border-radius:999px;padding:12px 28px;font-weight:800;font-size:15px;background:#e50914;color:#fff}.i{font-size:44px}</style></head><body><div><div class="i">&#128268;</div><b>You are offline</b><p>Boa Cinema needs a connection to open for the first time. Your saved downloads will appear here once the app has opened once.</p><button onclick="location.reload()">Retry</button></div><script>addEventListener("online",function(){location.reload()})</script></body></html>';
@@ -2216,7 +2216,7 @@ async function cmPushTickle(env, uid) {
     const t = Date.now(), last = cmPushLast.get(uid) || 0;
     if (t - last < 15000) return;      // one buzz per 15 seconds per person; the notification text says how many are new
     cmPushLast.set(uid, t); if (cmPushLast.size > 500) cmPushLast.clear();
-    await fcmNotifyUser(env, uid);     // Android app installs
+    try { await fcmNotifyUser(env, uid); } catch (e) { try { console.warn("fcm user push failed", (e && e.message) || e); } catch (e2) {} }     // Android app installs (never blocks the web / iOS push below)
     if (!env.VAPID_PUBLIC_KEY || !env.VAPID_PRIVATE_KEY) return;
     const rows = (await env.DB.prepare("SELECT endpoint FROM push_subs WHERE uid = ? ORDER BY at DESC LIMIT 3").bind(uid).all()).results || [];
     for (const r of rows) {
@@ -2369,7 +2369,7 @@ async function communityApi0(path, body, env, uid, ctx, request) {
       const t0 = Date.now();
       await DB.prepare("UPDATE sup_threads SET last = ?, sun = 1 WHERE id = ?").bind(t0, th.id).run();
       // the sender's ack goes out right after the write; staff alerts / push run afterwards
-      if (t0 - th.nt > 60000) { await DB.prepare("UPDATE sup_threads SET nt = ? WHERE id = ?").bind(t0, th.id).run(); const jb = supNotifyStaff(th.id, th.topic, me.name, mid).catch(() => {}); const cx = globalThis.__cmctx; if (cx && cx.waitUntil) cx.waitUntil(jb); else await jb; }
+      if (t0 - th.nt > 15000) { await DB.prepare("UPDATE sup_threads SET nt = ? WHERE id = ?").bind(t0, th.id).run(); const jb = supNotifyStaff(th.id, th.topic, me.name, mid).catch(() => {}); const cx = globalThis.__cmctx; if (cx && cx.waitUntil) cx.waitUntil(jb); else await jb; }
       return J({ ok: true, id: mid, cid: String(body.cid || ""), at: t0 });
     }
     // ---- v.150: edit / delete a message (both sides; ownership and roles are checked here, never in the browser) ----
@@ -7230,6 +7230,27 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
 .supchat button:focus-visible,.supchat .suptxt:focus-visible{outline:2px solid #fff;outline-offset:2px}
 @media (hover:hover){.supchat .supact .cmbtn:hover,.supchat .supx:hover{background:rgba(255,255,255,.05)}.supchat .supact .cmbtn.pri:hover{background:#F6121D}}
 @media (prefers-reduced-motion:reduce){.supchat *{transition:none!important;animation:none!important}}
+/* v.154: iOS chat keyboard fit, off-white transport icons, denser glass, gauge placement */
+.supchat .supin .suptxt{font-size:16px}
+.supchat .supin{margin-top:8px;padding-bottom:6px}
+#cmsh .cmpn.supchat.kbup .cmpb{padding-bottom:10px}
+#cmsh .cmpn.supchat.kbup{padding-bottom:0}
+.supchat .supal{flex:none;display:flex;align-items:center;justify-content:space-between;gap:10px;margin:0 0 8px;padding:8px 10px 8px 14px;border-radius:12px;background:#161112;border:1px solid rgba(255,255,255,.08);color:#A1A1A6;font-size:12.5px;line-height:1.35}
+.supchat .supal button{flex:none;min-height:36px;padding:0 16px;border-radius:999px;border:0;background:#E50914;color:#fff;font:inherit;font-weight:600}
+#player .pctr .pcb{color:#E6E6E6}
+#player .pctr .pcb.cpl svg{fill:#E6E6E6}
+#player .pctr .pcb.cpl svg *{fill:#E6E6E6}
+#player .pctr .pcb.cbk svg,#player .pctr .pcb.cfw svg{stroke:#E6E6E6}
+#player .pctr .pcb em{color:#E6E6E6}
+#player .ptop .pbtn,#player .ptop button,#player .pbot .pbtn,#player .pcirc,#player .ptxt,#player .pcc,#player .pmore{background:rgba(18,18,22,.58);border:1px solid rgba(255,255,255,.2);color:#F2F2F2}
+#player .ptop .pcolb{background:rgba(18,18,22,.58)}
+#player .pbot .pccb.on{background:rgba(229,9,20,.26);border:1px solid #E50914}
+#player .pbtn.pcdup,#player .pcb{border-color:transparent}
+#player .pctr .pcb{background:transparent;border:0}
+#player .poffb{background:rgba(18,40,28,.7);border:1px solid rgba(70,211,105,.5);color:#5BE37C}
+#player .pgauge{background:rgba(18,18,22,.62)!important;border:1px solid rgba(255,255,255,.2)!important;top:calc(var(--sat) + 96px);bottom:calc(var(--sab) + 124px)}
+#player.rot .pgauge{top:calc(var(--sat) + 96px)}
+#player .pmorepop{background:#1A1517;border:1px solid rgba(255,255,255,.14)}
 </style>
 <div id="bsplash" aria-hidden="true"><div class="bs-bg"></div><div class="bs-word"><span class="bs-B">B</span><span class="bs-oa"><i>oa</i></span></div></div>
 <script>
@@ -15426,7 +15447,18 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     ta.addEventListener("keydown", function (ev) { if (ev.key === "Enter" && !ev.shiftKey && !coarse) { ev.preventDefault(); send(); } });
     // keyboard: keep the composer above it (visual viewport), never covered
     var vv = window.visualViewport, ov0 = host.parentNode;
-    function fit() { try { if (vv && ov0 && ov0.id === "cmsh") { ov0.style.top = vv.offsetTop + "px"; ov0.style.height = vv.height + "px"; ov0.style.bottom = "auto"; if (near()) toEnd(); } } catch (e) {} }
+    function fit() {
+      try {
+        if (vv && ov0 && ov0.id === "cmsh") {
+          var kb = window.innerHeight - vv.height - vv.offsetTop > 80 || vv.height < window.innerHeight - 120;   // keyboard (and its quick-type strip) is up
+          ov0.style.top = vv.offsetTop + "px"; ov0.style.height = vv.height + "px"; ov0.style.bottom = "auto";
+          if (pn) { if (kb) pn.classList.add("kbup"); else pn.classList.remove("kbup"); }
+          if (near()) toEnd();
+        }
+      } catch (e) {}
+    }
+    ta.addEventListener("focus", function () { setTimeout(function () { try { window.scrollTo(0, 0); } catch (e) {} fit(); toEnd(); }, 250); });
+    ta.addEventListener("blur", function () { setTimeout(function () { try { window.scrollTo(0, 0); } catch (e) {} fit(); }, 150); });
     try { if (vv) { vv.addEventListener("resize", fit); vv.addEventListener("scroll", fit); fit(); } } catch (e) {}
     function showTyping(v) {
       if (v && !tyEl) {
@@ -15456,6 +15488,24 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     timer = setInterval(tick, 2500);
     setTimeout(function () { if (M.some(function (m) { return m.st === "sending"; })) { showBanner(); pump(); } }, 600);
     return { add: add, tick: tick, input: ta, meta: meta };
+  }
+  // small bar inside the chat: lets a web / iPhone-PWA user switch reply alerts on without leaving the chat (iOS needs a tap for the permission)
+  function chatAlertsBar(bx) {
+    try {
+      if (IN_APP) return;
+      var w = h("div", "supal"); w.style.display = "none"; bx.appendChild(w);
+      if (!pushOK()) {
+        if (isIOS() && !isStandalone()) { w.appendChild(h("span", null, "To get alerts on iPhone: Share, Add to Home Screen, then open Boa Cinema from your Home Screen.")); w.style.display = ""; }
+        return;
+      }
+      pushState(function (on) {
+        if (on) { w.style.display = "none"; return; }
+        w.textContent = ""; w.appendChild(h("span", null, "Get a notification when someone replies."));
+        var b = h("button", null, "Turn on"); b.type = "button";
+        b.onclick = function () { pushToggle(function () { pushState(function (on2) { if (on2) { w.style.display = "none"; } }); }); };
+        w.appendChild(b); w.style.display = "";
+      });
+    } catch (e) {}
   }
   function supPresText(p) {
     if (!p) return ["Away · replies when available", false];
@@ -15493,6 +15543,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
           var hd = supHeader(bx, "Boa Cinema Support", "support", [cl]);
           var pp = supPresText(j.pres); hd.status(pp[0], pp[1]);
           var tl = h("div", "suptag", j.th.label); bx.appendChild(tl);
+          chatAlertsBar(bx);
           if (j.th.topic === "donate") {
             var pc = h("div", "suppay sm");
             pc.appendChild(h("p", null, "Payment is made directly to the owner. Wait here: the owner will send the account details in this chat. After you pay, send your name and the owner will reply with your supporter code."));
@@ -15545,6 +15596,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
         function upSt(d) { if (d.ended) { hd.status("Chat ended", false); return; } if (d.up == null) return; hd.status(d.up < 20000 ? "Online" : "Last seen " + cmAgo(Date.now() - d.up) + (d.up < 60000 ? "" : " ago"), d.up < 20000); }
         upSt(j); hd.typing(!!j.typ);
         var tg = h("div", "suptag", j.th.label + (j.th.supporter ? " · already a Supporter ★" : "")); bx.appendChild(tg);
+        chatAlertsBar(bx);
         var act = h("div", "supact");
         if (j.pay) {
           var pb = h("button", "cmbtn", "Send payment details"); pb.type = "button";
@@ -19531,6 +19583,7 @@ $("smclose").onclick = function () {
   var APP_VERSION = "@@VER@@";
   var upDismissed = "";
   function showUpdateBar(latest) {
+    if (IN_APP) { try { var ob = $("upbar"); if (ob) ob.className = ""; } catch (e) {} return; }   // the Boa Cinema app updates through its own releases, never through this web refresh banner
     try { if (sessionStorage.getItem("boa_rl") === (latest || "x")) return; } catch (e) {}   // already reloaded for this release: never loop
     if (upDismissed === (latest || "x")) return;
     if ($("bsplash") || GATE_ON) { setTimeout(function () { showUpdateBar(latest); }, 2500); return; }
@@ -19557,6 +19610,7 @@ $("smclose").onclick = function () {
     } catch (e) { done(); }
   }
   function checkVersion() {
+    if (IN_APP) return;
     fetch("/api/version?t=" + Date.now(), { cache: "no-store" }).then(function (r) { return r.json(); }).then(function (j) {
       if (j && j.v && j.v !== APP_VERSION) showUpdateBar(j.v);
     }).catch(function () {});
