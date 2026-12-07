@@ -1378,7 +1378,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-07.149";
+const APP_VERSION = "2026-12-07.151";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 var OFFHTML='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Boa Cinema</title><style>html,body{margin:0;height:100%;background:#0a0a0a;color:#e4e4e7;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}body{display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}b{display:block;font-size:20px;margin:14px 0 6px}p{margin:0 0 20px;color:#a3a3a8}button{border:0;border-radius:999px;padding:12px 28px;font-weight:800;font-size:15px;background:#e50914;color:#fff}.i{font-size:44px}</style></head><body><div><div class="i">&#128268;</div><b>You are offline</b><p>Boa Cinema needs a connection to open for the first time. Your saved downloads will appear here once the app has opened once.</p><button onclick="location.reload()">Retry</button></div><script>addEventListener("online",function(){location.reload()})</script></body></html>';
@@ -2096,6 +2096,9 @@ async function authSetup(env) {
     const sc = await cols("sup_threads");
     if (sc.length && sc.indexOf("ul") < 0) add.push("ALTER TABLE sup_threads ADD COLUMN ul INTEGER NOT NULL DEFAULT 0");
     if (sc.length && sc.indexOf("ut") < 0) { add.push("ALTER TABLE sup_threads ADD COLUMN ut INTEGER NOT NULL DEFAULT 0"); add.push("ALTER TABLE sup_threads ADD COLUMN st INTEGER NOT NULL DEFAULT 0"); add.push("ALTER TABLE sup_threads ADD COLUMN sn TEXT NOT NULL DEFAULT ''"); }
+    const sm = await cols("sup_msgs");
+    if (sm.length && sm.indexOf("cid") < 0) { add.push("ALTER TABLE sup_msgs ADD COLUMN cid TEXT NOT NULL DEFAULT ''"); add.push("ALTER TABLE sup_msgs ADD COLUMN rt TEXT NOT NULL DEFAULT ''"); add.push("ALTER TABLE sup_msgs ADD COLUMN ed INTEGER NOT NULL DEFAULT 0"); add.push("ALTER TABLE sup_msgs ADD COLUMN dl INTEGER NOT NULL DEFAULT 0"); add.push("ALTER TABLE sup_msgs ADD COLUMN df TEXT NOT NULL DEFAULT ''"); add.push("ALTER TABLE sup_msgs ADD COLUMN ev INTEGER NOT NULL DEFAULT 0"); add.push("ALTER TABLE sup_msgs ADD COLUMN suid TEXT NOT NULL DEFAULT ''"); }
+    if (sc.length && sc.indexOf("sr") < 0) { add.push("ALTER TABLE sup_threads ADD COLUMN sr INTEGER NOT NULL DEFAULT 0"); add.push("ALTER TABLE sup_threads ADD COLUMN ur INTEGER NOT NULL DEFAULT 0"); }
     const ps = await cols("push_subs");
     if (ps.indexOf("cm") < 0) add.push("ALTER TABLE push_subs ADD COLUMN cm INTEGER NOT NULL DEFAULT 0");
     for (const q of add) await env.DB.prepare(q).run();
@@ -2180,10 +2183,11 @@ async function fcmSendOne(env, token, title, body, u, tag) {
   if (!a || !at) return "fail";
   const r = await fetch("https://fcm.googleapis.com/v1/projects/" + encodeURIComponent(a.project_id) + "/messages:send", {
     method: "POST", headers: { authorization: "Bearer " + at, "content-type": "application/json" },
-    body: JSON.stringify({ message: { token, notification: { title: String(title).slice(0, 80), body: String(body).slice(0, 180) }, data: { u: String(u || "/") }, android: { priority: "HIGH", notification: { tag: tag || "boa", sound: "default" } } } }),
+    body: JSON.stringify({ message: { token, notification: { title: String(title).slice(0, 80), body: String(body).slice(0, 180) }, data: { u: String(u || "/"), route: /[?&]sup=1/.test(String(u || "")) ? "support" : "community" }, android: { priority: "HIGH", notification: Object.assign({ tag: tag || "boa", sound: "default" }, tag === "boa-sup" ? { channel_id: "support" } : {}) }, apns: { headers: { "apns-priority": "10" }, payload: { aps: { sound: "default" } } } } }),
   });
   if (r.ok) return "ok";
   const t = await r.text().catch(() => "");
+  try { console.warn("fcm send failed", r.status, String(t).slice(0, 200)); } catch (e) {}
   return r.status === 404 || /UNREGISTERED|INVALID_ARGUMENT/i.test(t) ? "gone" : "fail";
 }
 // Tells every app install of this person about their newest unseen notification (same wording as the web push).
@@ -2286,12 +2290,22 @@ async function communityApi0(path, body, env, uid, ctx, request) {
     const TOPICS = { donate: "Support / donate", problem: "Report a problem", account: "Account help", other: "Something else" };
     const isAdmin = roleFor(env, me.email) === "admin";
     const rl = (v) => String(v || "").toLowerCase().split(/[\s,;]+/).filter(Boolean);
-    const supMsg = async (th, who, sname, role, text) => {
-      await DB.prepare("INSERT INTO sup_msgs (th,who,sname,role,body,at) VALUES (?,?,?,?,?,?)").bind(th, who, sname, role, text, Date.now()).run();
+    // v.150: x = { cid, rt, suid } (all optional). A repeated cid in the same thread returns the stored message, so a retry never duplicates.
+    const supMsg = async (th, who, sname, role, text, x) => {
+      x = x || {};
+      const cid = String(x.cid || "").replace(/[^a-zA-Z0-9-]/g, "").slice(0, 40);
+      if (cid) { const ex = await DB.prepare("SELECT id FROM sup_msgs WHERE th = ? AND cid = ?").bind(th, cid).first(); if (ex) return ex.id; }
+      const t0 = Date.now();
+      let rt = ""; try { if (x.rt && typeof x.rt === "object") rt = JSON.stringify({ id: parseInt(x.rt.id, 10) || 0, n: String(x.rt.n || "").slice(0, 40), t: String(x.rt.t || "").slice(0, 120) }); } catch (e) {}
+      await DB.prepare("INSERT INTO sup_msgs (th,who,sname,role,body,at,cid,rt,suid,ev) VALUES (?,?,?,?,?,?,?,?,?,?)").bind(th, who, sname, role, text, t0, cid, rt, String(x.suid || ""), t0).run();
       const r = await DB.prepare("SELECT MAX(id) AS id FROM sup_msgs WHERE th = ?").bind(th).first();
       return (r && r.id) || 0;
     };
-    const supOut = (m) => ({ id: m.id, who: m.who, n: m.sname || "", r: m.role || "", t: m.body, at: m.at });
+    // viewer = this account's id: "deleted for me" rows are hidden from that account only; a message deleted for everyone shows as a tombstone with its text wiped
+    const dfHas = (m, v) => { try { return !!m.df && JSON.parse(m.df).indexOf(v) >= 0; } catch (e) { return false; } };
+    const supOut = (m) => ({ id: m.id, who: m.who, n: m.sname || "", r: m.role || "", t: m.dl ? "" : m.body, at: m.at, cid: m.cid || "", rt: (() => { try { return m.rt ? JSON.parse(m.rt) : null; } catch (e) { return null; } })(), ed: m.ed || 0, dl: m.dl || 0, su: m.suid || "" });
+    const supList = (rows) => (rows || []).filter((m) => !dfHas(m, uid)).map(supOut);
+    const supSince = (b) => (b && b.since != null ? Math.max(0, parseInt(b.since, 10) || 0) : Number.MAX_SAFE_INTEGER);
     // staff to tell: for a donate chat the owner first (admins if no owner is set); other topics also reach moderators
     const supNotifyStaff = async (th, topic, name, ref) => {
       let em = [];
@@ -2327,8 +2341,9 @@ async function communityApi0(path, body, env, uid, ctx, request) {
       }
       await DB.prepare("UPDATE sup_threads SET uun = 0 WHERE id = ?").bind(th.id).run(); await seenU(th);
       await DB.prepare("UPDATE cnotif SET seen = 1 WHERE uid = ? AND kind = 'support' AND seen = 0").bind(uid).run();   // opened the chat: no stale alerts
-      const ms = ((await DB.prepare("SELECT * FROM sup_msgs WHERE th = ? ORDER BY id ASC LIMIT 300").bind(th.id).all()).results || []).map(supOut);
-      return J({ th: { id: th.id, topic: th.topic, label: TOPICS[th.topic] || "Support" }, msgs: ms, link: th.topic === "donate" ? link : "", pres: await presOf() });
+      const ms = supList((await DB.prepare("SELECT * FROM sup_msgs WHERE th = ? ORDER BY id ASC LIMIT 300").bind(th.id).all()).results);
+      if (ms.length) await DB.prepare("UPDATE sup_threads SET ur = ? WHERE id = ?").bind(ms[ms.length - 1].id, th.id).run();
+      return J({ th: { id: th.id, topic: th.topic, label: TOPICS[th.topic] || "Support" }, msgs: ms, link: th.topic === "donate" ? link : "", pres: await presOf(), me: uid, ts: Date.now(), rd: th.sr || 0 });
     }
     if (sub === "sup/typing" && !body.id) {
       const th = await thOf(); if (th) await DB.prepare("UPDATE sup_threads SET ut = ? WHERE id = ?").bind(Date.now(), th.id).run();
@@ -2337,10 +2352,12 @@ async function communityApi0(path, body, env, uid, ctx, request) {
     if (sub === "sup/msgs") {
       const th = await thOf(); if (!th) return J({ gone: true });
       const after = parseInt(body.after, 10) || 0;
-      const ms = ((await DB.prepare("SELECT * FROM sup_msgs WHERE th = ? AND id > ? ORDER BY id ASC LIMIT 100").bind(th.id, after).all()).results || []).map(supOut);
+      const ms = supList((await DB.prepare("SELECT * FROM sup_msgs WHERE th = ? AND (id > ? OR ev > ?) ORDER BY id ASC LIMIT 200").bind(th.id, after, supSince(body)).all()).results);
+      if (ms.length) { await DB.prepare("UPDATE sup_threads SET ur = MAX(ur, ?) WHERE id = ?").bind(ms[ms.length - 1].id, th.id).run(); }
       if (ms.length) { await DB.prepare("UPDATE sup_threads SET uun = 0 WHERE id = ?").bind(th.id).run(); await DB.prepare("UPDATE cnotif SET seen = 1 WHERE uid = ? AND kind = 'support' AND seen = 0").bind(uid).run(); }
       await seenU(th);
-      return J({ msgs: ms, typ: Date.now() - th.st < 6000 ? { n: th.sn || "Support" } : null, pres: await presOf() });
+      const pr0 = await presOf();
+      return J({ msgs: ms, typ: Date.now() - th.st < 6000 ? { n: th.sn || "Support" } : null, pres: pr0, ts: Date.now(), rd: th.sr || 0, dv: !!(pr0 && pr0.age < 60000) });
     }
     if (sub === "sup/send") {
       const th = await thOf(); if (!th) return J({ error: "This chat has ended. Open Support chat to start a new one." }, 404);
@@ -2348,11 +2365,42 @@ async function communityApi0(path, body, env, uid, ctx, request) {
       if (rlHit("sups:" + uid, 20, 10 * 60000)) return J({ error: "You are sending a lot of messages. Please wait a few minutes." }, 429);
       const cnt = await DB.prepare("SELECT COUNT(*) AS n FROM sup_msgs WHERE th = ?").bind(th.id).first();
       if (cnt && cnt.n >= 300) return J({ error: "This chat is full. Please close it and start a new one." }, 400);
-      const mid = await supMsg(th.id, "u", me.name, "", t);
+      const mid = await supMsg(th.id, "u", me.name, "", t, { cid: body.cid, rt: body.rt, suid: uid });
       const t0 = Date.now();
       await DB.prepare("UPDATE sup_threads SET last = ?, sun = 1 WHERE id = ?").bind(t0, th.id).run();
-      if (t0 - th.nt > 60000) { await DB.prepare("UPDATE sup_threads SET nt = ? WHERE id = ?").bind(t0, th.id).run(); await supNotifyStaff(th.id, th.topic, me.name, mid); }
-      return J({ ok: true, id: mid });
+      // the sender's ack goes out right after the write; staff alerts / push run afterwards
+      if (t0 - th.nt > 60000) { await DB.prepare("UPDATE sup_threads SET nt = ? WHERE id = ?").bind(t0, th.id).run(); const jb = supNotifyStaff(th.id, th.topic, me.name, mid).catch(() => {}); const cx = globalThis.__cmctx; if (cx && cx.waitUntil) cx.waitUntil(jb); else await jb; }
+      return J({ ok: true, id: mid, cid: String(body.cid || ""), at: t0 });
+    }
+    // ---- v.150: edit / delete a message (both sides; ownership and roles are checked here, never in the browser) ----
+    if (sub === "sup/edit" || sub === "sup/del") {
+      const thr = staff && body.id ? await DB.prepare("SELECT * FROM sup_threads WHERE id = ?").bind(parseInt(body.id, 10) || 0).first() : await thOf();
+      if (!thr) return J({ error: "This chat has ended." }, 404);
+      const m = await DB.prepare("SELECT * FROM sup_msgs WHERE id = ? AND th = ?").bind(parseInt(body.mid, 10) || 0, thr.id).first();
+      if (!m) return J({ error: "Message not found." }, 404);
+      const own = m.who === "u" ? (!staff || thr.uid === uid) && thr.uid === uid : (m.who === "s" && m.suid === uid);
+      const t0 = Date.now();
+      if (sub === "sup/edit") {
+        if (!own || m.dl) return J({ error: "You can only edit your own messages." }, 403);
+        const t = cleanT(body.text); if (!t) return J({ error: "Write a message first." }, 400);
+        if (t !== m.body) await DB.prepare("UPDATE sup_msgs SET body = ?, ed = ?, ev = ? WHERE id = ?").bind(t, t0, t0, m.id).run();
+        return J({ ok: true, id: m.id, ed: t0 });
+      }
+      if (m.who === "sys") return J({ error: "That message can't be deleted." }, 403);
+      if (String(body.mode) === "unme") {
+        let a = []; try { a = m.df ? JSON.parse(m.df) : []; } catch (e) {}
+        await DB.prepare("UPDATE sup_msgs SET df = ? WHERE id = ?").bind(JSON.stringify(a.filter((x) => x !== uid)), m.id).run();
+        return J({ ok: true, id: m.id });
+      }
+      if (String(body.mode) === "me") {
+        let a = []; try { a = m.df ? JSON.parse(m.df) : []; } catch (e) {}
+        if (a.indexOf(uid) < 0) a.push(uid);
+        await DB.prepare("UPDATE sup_msgs SET df = ? WHERE id = ?").bind(JSON.stringify(a.slice(0, 10)), m.id).run();
+        return J({ ok: true, id: m.id });
+      }
+      if (!own && !staff) return J({ error: "You can only delete your own messages." }, 403);
+      if (!m.dl) await DB.prepare("UPDATE sup_msgs SET body = '', dl = ?, ev = ?, rt = '' WHERE id = ?").bind(t0, t0, m.id).run();
+      return J({ ok: true, id: m.id, dl: m.dl || t0 });
     }
     if (sub === "sup/close") {
       if (body.id) { if (!staff) return J({ error: "Staff only." }, 403); await delThread(parseInt(body.id, 10) || 0); }
@@ -2376,10 +2424,11 @@ async function communityApi0(path, body, env, uid, ctx, request) {
       const id = parseInt(body.id, 10) || 0, th = await DB.prepare("SELECT * FROM sup_threads WHERE id = ?").bind(id).first();
       if (!th) return J({ gone: true });
       const after = parseInt(body.after, 10) || 0;
-      const ms = ((await DB.prepare("SELECT * FROM sup_msgs WHERE th = ? AND id > ? ORDER BY id ASC LIMIT 300").bind(id, after).all()).results || []).map(supOut);
-      await DB.prepare("UPDATE sup_threads SET sun = 0 WHERE id = ?").bind(id).run();
+      const msr = (await DB.prepare("SELECT * FROM sup_msgs WHERE th = ? AND (id > ? OR ev > ?) ORDER BY id ASC LIMIT 300").bind(id, after, supSince(body)).all()).results || [];
+      const ms = supList(msr);
+      await DB.prepare("UPDATE sup_threads SET sun = 0, sr = MAX(sr, ?) WHERE id = ?").bind(msr.length ? msr[msr.length - 1].id : 0, id).run();
       const pr = await DB.prepare("SELECT supporter FROM cprofile WHERE uid = ?").bind(th.uid).first();
-      return J({ th: { id: th.id, uid: th.uid, name: th.name, topic: th.topic, label: TOPICS[th.topic] || "Support", supporter: !!(pr && pr.supporter) }, msgs: ms, admin: isAdmin, pay: isAdmin && !!String(env.PAY_INFO || "").trim(), up: th.ul ? Date.now() - th.ul : null, typ: Date.now() - th.ut < 6000 ? { n: th.name } : null });
+      return J({ th: { id: th.id, uid: th.uid, name: th.name, topic: th.topic, label: TOPICS[th.topic] || "Support", supporter: !!(pr && pr.supporter) }, msgs: ms, admin: isAdmin, pay: isAdmin && !!String(env.PAY_INFO || "").trim(), up: th.ul ? Date.now() - th.ul : null, typ: Date.now() - th.ut < 6000 ? { n: th.name } : null, me: uid, ts: Date.now(), rd: th.ur || 0, dv: !!th.ul && Date.now() - th.ul < 60000 });
     }
     if (sub === "sup/pay") {
       if (!isAdmin) return J({ error: "Only the owner or an admin can send payment details." }, 403);
@@ -2405,10 +2454,11 @@ async function communityApi0(path, body, env, uid, ctx, request) {
       } else {
         text = cleanT(body.text); if (!text) return J({ error: "Write a message first." }, 400);
       }
-      const mid = await supMsg(th.id, "s", me.name, cmRoleTag(env, me.email) || "staff", text);
-      await DB.prepare("UPDATE sup_threads SET last = ?, sun = 0, uun = 1 WHERE id = ?").bind(Date.now(), th.id).run();
-      if (!supWatching(th)) await cmNotify(env, th.uid, "support", uid, me.name, mid, sub === "sup/code" ? "sent you your supporter code" : "replied in Support chat");
-      return J({ ok: true, id: mid });
+      const mid = await supMsg(th.id, "s", me.name, cmRoleTag(env, me.email) || "staff", text, { cid: body.cid, rt: body.rt, suid: uid });
+      const t1 = Date.now();
+      await DB.prepare("UPDATE sup_threads SET last = ?, sun = 0, uun = 1 WHERE id = ?").bind(t1, th.id).run();
+      if (!supWatching(th)) { const jb = cmNotify(env, th.uid, "support", uid, me.name, mid, sub === "sup/code" ? "sent you your supporter code" : "replied in Support chat").catch(() => {}); const cx = globalThis.__cmctx; if (cx && cx.waitUntil) cx.waitUntil(jb); else await jb; }
+      return J({ ok: true, id: mid, cid: String(body.cid || ""), at: t1 });
     }
     return J({ error: "Not found" }, 404);
   }
@@ -6991,6 +7041,191 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
 .cmnote:not(.sm){padding:44px 24px;line-height:1.5;font-size:14.5px}
 .cmnote:not(.sm)::before{content:"\1F4AC";display:block;font-size:34px;margin-bottom:10px}
 .cmtab.sel,.cmtabs .sel{color:#fff}
+/* v.150: player controls redesign (layout + flat styling only; no handler changes) */
+#player,#player *{-webkit-tap-highlight-color:transparent;-webkit-user-select:none;user-select:none}
+#player button,#player .pscrub{touch-action:manipulation}
+#player .pscrub{touch-action:none}
+#player *{-webkit-backdrop-filter:none!important;backdrop-filter:none!important}
+#player .ptop,#player .pbot{font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+#player .ptop button,#player .pbot button,#player .pmorepop button{font-weight:600;box-shadow:none!important;filter:none!important;text-shadow:none}
+#player .ptop .ptxt,#player .pbot .ptxt,#player .pbot .pccb,#player .pmorepop .ptxt,#player .pmore{background:rgba(255,255,255,.12);border:1px solid rgba(255,255,255,.18)}
+#player .pbot .pccb.on{background:rgba(229,9,20,.18);border:1px solid #E50914}
+#player .psbar{background:none!important;border:0!important;padding:0 4px!important;height:auto!important;border-radius:0!important;gap:12px}
+#player .pscrub{height:16px}
+#player .pscrub::before{height:4px;background:rgba(255,255,255,.22);transition:height .12s}
+#player .pscrub i{height:4px;transition:height .12s}
+#player .pscrub:active::before,#player .pscrub:active i{height:8px}
+#player .sfill{background:#22c997}
+#player .sthumb{width:14px;height:14px;margin-left:-7px;background:#22c997;box-shadow:none;transition:transform .12s}
+#player .pscrub:active .sthumb{transform:scale(1.43)}
+#player .pbot .prow{flex-wrap:nowrap;gap:8px}
+#player .pbot .prow>*,#player .ptop .pright>*{flex-shrink:0;white-space:nowrap}
+#player .pbot .prow .pspace{flex:1 1 0;min-width:0;height:auto;flex-basis:0}
+#player .ptop .ptitle{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1 1 auto}
+#player .pright{gap:8px}
+#player .pcdup{display:none!important}
+#player .pctr{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);display:flex;align-items:center;justify-content:center;gap:clamp(40px,12vw,96px);z-index:4;pointer-events:none;transition:opacity .2s}
+#player .pctr .pcb{pointer-events:auto;display:flex;align-items:center;justify-content:center;width:72px;height:72px;padding:0;border:0;border-radius:50%;background:transparent;color:#fff;position:relative;transition:transform .12s,background .12s}
+#player .pcb{position:relative}
+#player .pcb em{position:absolute;left:0;right:0;top:50%;transform:translateY(-46%);text-align:center;font-style:normal;font-size:15px;font-weight:700;color:#fff;pointer-events:none}
+#player.ph-s .pcb em{font-size:12px}
+#player .pctr .pcb svg{width:60px;height:60px;display:block;fill:currentColor}
+#player .pctr .pcb.cpl svg{width:76px;height:76px}
+#player .pctr .pcb.cpl{width:88px;height:88px}
+#player .pctr .pcb:active{transform:scale(.92);background:rgba(255,255,255,.12)}
+#player .pctr .pcb:focus-visible,#player .pmore:focus-visible,#player .pbot button:focus-visible,#player .ptop button:focus-visible{outline:2px solid #fff;outline-offset:2px}
+#player.hide .pctr,#player.plocked .pctr{opacity:0;pointer-events:none}
+#player.hide .pctr .pcb,#player.plocked .pctr .pcb{pointer-events:none}
+#player.islive .pctr .cbk,#player.islive .pctr .cfw{display:none}
+#player .pspin.on~.pctr .cpl{opacity:.0}
+#player.ph-s .pctr{gap:clamp(28px,8vw,64px)}
+#player.ph-s .pctr .pcb{width:56px;height:56px}
+#player.ph-s .pctr .pcb svg{width:44px;height:44px}
+#player.ph-s .pctr .pcb.cpl{width:64px;height:64px}
+#player.ph-s .pctr .pcb.cpl svg{width:52px;height:52px}
+#player.ph-x .pctr .pcb{width:48px;height:48px}
+#player.ph-x .pctr .pcb svg{width:38px;height:38px}
+#player.ph-x .pctr .pcb.cpl{width:56px;height:56px}
+#player.ph-x .pctr .pcb.cpl svg{width:44px;height:44px}
+#player .pmore{min-width:44px;min-height:44px;border-radius:999px;color:#fff;padding:0 14px;font-size:18px;line-height:1}
+#player .pmorepop{position:absolute;right:max(12px,env(safe-area-inset-right));bottom:calc(var(--sub-lift,96px) + 4px);display:none;flex-direction:column;gap:6px;min-width:190px;max-width:calc(100% - 24px);max-height:calc(100% - var(--ptop-h,56px) - var(--sub-lift,96px) - 16px);overflow:auto;padding:8px;background:#1E1718;border:1px solid rgba(255,255,255,.08);border-radius:16px;z-index:8}
+#player .pmorepop.on{display:flex}
+#player.hide .pmorepop{display:none}
+#player .pmorepop>*{width:100%;justify-content:flex-start;text-align:left;min-height:44px;border-radius:12px}
+#player.pw-m .pbot .ptxt,#player.pw-m .ptop .ptxt{padding:7px 10px;font-size:11.5px}
+#player.pw-s .pbot .ptxt,#player.pw-s .ptop .ptxt{padding:7px 9px;font-size:11px}
+#player.pw-s .ptop .poffb{font-size:0;width:10px;height:10px;padding:0;border-radius:50%;background:#22c997;border:0;position:relative;overflow:visible}
+#player.pw-s .ptop .poffb::after{content:"Offline";position:absolute;left:16px;top:50%;transform:translateY(-50%);font-size:11px;font-weight:600;color:#22c997}
+#player .pcap.pcap{transition:bottom .2s ease-out}
+#player:not(.hide) .pcap.pcap{bottom:max(calc(var(--sab) + 24px),calc(var(--sub-lift,96px) + 12px))}
+#player.hide .pcap.pcap{bottom:max(calc(var(--sab) + 24px),8%)}
+@media (hover:hover){#player .ptop .ptxt:hover,#player .pbot .ptxt:hover,#player .pmore:hover{background:rgba(255,255,255,.2)}#player .pctr .pcb:hover{background:rgba(255,255,255,.08)}}
+@media (prefers-reduced-motion:reduce){#player *{transition:none!important;animation-duration:.01ms!important}}
+/* v.150: Server Room restyle (presentation only: same markup, IDs, classes, handlers, dot states and colours) */
+#streammodal{background:#0D0809!important;-webkit-backdrop-filter:none!important;backdrop-filter:none!important;font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#F5F5F7}
+#streammodal *{-webkit-backdrop-filter:none!important;backdrop-filter:none!important}
+#streammodal .shead h2{font-size:28px;font-weight:600;letter-spacing:-.02em;color:#F5F5F7}
+#streammodal .shead .ib,#streammodal .shead .rfbtn{background:#1E1718;border:1px solid rgba(255,255,255,.08);color:#F5F5F7;font-weight:500;box-shadow:none}
+#streammodal .tierbar{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:0 0 16px}
+#streammodal .tierbar .fetchnote{color:#6E6E73;font-size:12px;padding:0 2px 4px}
+#streammodal .gdrop{background:#161112;border:1px solid rgba(255,255,255,.08);border-radius:16px;box-shadow:none;margin:0}
+#streammodal .tierbar .gdrop:not(.gtor) .gdhead{min-height:56px;padding:10px 36px 10px 14px}
+#streammodal .gdt{font-size:11px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:#6E6E73}
+#streammodal .gdv{font-size:14px;font-weight:500;color:#F5F5F7}
+#streammodal .gdlist{background:#1E1718}
+#streammodal .gdo{color:#A1A1AA;font-weight:500}
+#streammodal .gdo.on{color:#F5F5F7}
+#streammodal .srv{background:#161112;border:1px solid rgba(255,255,255,.08);border-radius:16px;box-shadow:none;padding:16px;margin-bottom:16px}
+#streammodal .srvdot{width:11px;height:11px;border-radius:50%;box-shadow:none!important;flex:0 0 11px;align-self:flex-start;margin-top:5px}
+#streammodal .srvtx b{font-size:15px;font-weight:600;letter-spacing:-.005em;color:#F5F5F7}
+#streammodal .srvtx span{font-size:12.5px;font-weight:500;color:#A1A1AA}
+#streammodal .lchip{background:transparent;border:1px solid rgba(255,255,255,.14);color:#A1A1AA;font-weight:500;padding:2px 8px}
+#streammodal .lchip.lhide{display:none}
+#streammodal .lchip.lcp.g{background:transparent;border:0;padding:0 0 0 14px;color:#4CC38A;position:relative}
+#streammodal .lchip.lcp.g::before{content:"";position:absolute;left:0;top:50%;width:8px;height:8px;margin-top:-4px;border-radius:50%;background:#4CC38A}
+#streammodal .lchip.lcp.y{background:transparent;border:1px solid #E0A84A;color:#E0A84A}
+#streammodal .lchip.lcp.r{background:transparent;border:1px solid #E0A84A;color:#E0A84A}
+#streammodal .vrfok{color:#4CC38A;font-weight:500}
+#streammodal .srvact{display:flex;align-items:center;gap:8px;flex:1 1 100%;margin-top:12px}
+#streammodal .srv .splaybtn{box-shadow:none;background:#E50914;color:#fff;font-weight:600;font-size:15px;height:48px;padding:0 20px;border:0;border-radius:999px;transition:background .12s,transform .12s}
+#streammodal .srvact .splaybtn:first-child{flex:1 1 auto;min-width:0}
+#streammodal .srv .splaybtn:active{background:#B20710;transform:scale(.98)}
+#streammodal .srv .splaybtn.vlc,#streammodal .srv .splaybtn.vlcon,#streammodal .srv .splaybtn.dlb{background:transparent;border:1px solid rgba(255,255,255,.14);color:#F5F5F7;box-shadow:none}
+#streammodal .srv .splaybtn.vlcon{border-color:#E0A84A;color:#E0A84A}
+#streammodal .srvact:not(.tor) .splaybtn.vlc,#streammodal .srvact:not(.tor) .splaybtn.vlcon,#streammodal .srvact:not(.tor) .splaybtn.dlb{flex:0 0 48px;width:48px;min-width:48px;height:48px;padding:0;border-radius:50%;font-size:12px;font-weight:600;display:inline-flex;align-items:center;justify-content:center}
+#streammodal .srvact:not(.tor) .splaybtn.dlb{font-size:0}
+#streammodal .srvact:not(.tor) .splaybtn.dlb::before{content:"\2193";font-size:22px;line-height:1;font-weight:500}
+#streammodal .srv .splaybtn.vlc:active,#streammodal .srv .splaybtn.dlb:active{background:rgba(255,255,255,.08)}
+#streammodal .srv .splaybtn.dlb.off{opacity:.4}
+#streammodal .srvact.tor{flex-wrap:wrap}
+#streammodal .srvact.tor .splaybtn{flex:1 1 auto;height:44px}
+#streammodal .srvdlrow .splaybtn.dlb{width:100%;height:48px;border-radius:999px}
+#streammodal .srvmore{background:transparent;border:1px solid rgba(255,255,255,.08);color:#A1A1AA;font-weight:500;font-size:13px;border-radius:999px;padding:8px 14px;margin-top:12px}
+#streammodal .srvalts{border-top:1px solid rgba(255,255,255,.08);margin-top:12px}
+#streammodal .srvalt{background:#1E1718;border:1px solid rgba(255,255,255,.08);border-radius:12px;padding:10px 12px;margin-top:8px;gap:8px}
+#streammodal .srvalt span{font-size:12.5px;font-weight:500;color:#A1A1AA}
+#streammodal .srvalt .splaybtn{height:36px;font-size:13px;padding:0 16px}
+#streammodal .srvalt .splaybtn.dlb{padding:0 14px}
+#streammodal .srv .srvhint{background:transparent;border:1px solid #E0A84A;color:#E0A84A;border-radius:12px;font-weight:500}
+#streammodal .srvdisc{color:#6E6E73;font-weight:500}
+#streammodal .note{color:#A1A1AA}
+@media (hover:hover){#streammodal .srv .splaybtn:hover{background:#F6121D}#streammodal .srv .splaybtn.vlc:hover,#streammodal .srv .splaybtn.dlb:hover,#streammodal .srv .splaybtn.vlcon:hover{background:rgba(255,255,255,.06)}}
+#streammodal button:focus-visible{outline:2px solid #fff;outline-offset:2px}
+/* v.150: Support chat redesign (flat tokens: page #0D0809, card #161112, elevated #1E1A1C; red only on sent bubbles, primary and send) */
+#cmsh .cmpn.supchat{--c-page:#0D0809;--c-card:#161112;--c-el:#1E1A1C;--c-bd:rgba(255,255,255,.08);--c-t1:#F5F5F7;--c-t2:#A1A1A6;--c-t3:#6E6E73;background:var(--c-page);border:1px solid var(--c-bd);height:calc(100% - 12px);max-height:none;font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:var(--c-t1);padding-bottom:0;overflow:hidden}
+.supchat .cmph{padding:14px 16px 10px}
+.supchat .cmph b{font-size:20px;font-weight:500;color:var(--c-t1)}
+.supchat .cmph button{width:36px;height:36px;min-width:36px;border-radius:50%;background:transparent;border:1px solid var(--c-bd);color:var(--c-t1);font-size:20px;line-height:1;padding:0}
+.supchat .cmpb{display:flex;flex-direction:column;flex:1 1 auto;min-height:0;overflow:hidden;padding:0 12px calc(env(safe-area-inset-bottom,0px) + 10px)}
+.supchat .suphd{background:var(--c-card);border:1px solid var(--c-bd);border-radius:16px;padding:10px 12px;flex:none}
+.supchat .supav{width:44px;height:44px;font-size:18px}
+.supchat .supdot{background:#6E6E73;border-color:var(--c-card)}.supchat .supdot.on{background:#4CC38A}
+.supchat .supmid b{font-weight:500;color:var(--c-t1)}
+.supchat .supst{color:var(--c-t2)}.supchat .supst.on{color:#4CC38A}.supchat .supst.ty{color:var(--c-t1);font-weight:500}
+.supchat .supx{background:transparent;border:1px solid var(--c-bd);color:var(--c-t1);font-weight:500;min-height:36px;padding:0 14px}
+.supchat .suptag{background:transparent;border:1px solid var(--c-bd);color:var(--c-t2);font-weight:500;flex:none;align-self:flex-start;margin:8px 0}
+.supchat .supact{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 8px;flex:none}
+.supchat .supact .cmbtn,.supchat .supact a{flex:1 1 0;min-width:130px;min-height:44px;background:transparent;border:1px solid var(--c-bd);color:var(--c-t1);font-weight:500;font-size:14px;padding:0 14px;box-shadow:none;border-radius:999px}
+.supchat .supact .cmbtn.pri{background:#E50914;border-color:#E50914;color:#fff;font-weight:600}
+.supchat .supact .cmbtn.supdel{flex:1 1 100%;color:var(--c-t2);border-color:var(--c-bd)}
+.supchat .supact .cmbtn.supdel::before{content:"\1F5D1";margin-right:8px;font-size:14px}
+.supchat .suppay{background:var(--c-card);border:1px solid var(--c-bd);box-shadow:none;flex:none}
+.supwrap{position:relative;flex:1 1 auto;min-height:0;display:flex;flex-direction:column}
+.supchat .supm{flex:1 1 auto;min-height:0;max-height:none;overflow-y:auto;overflow-x:hidden;display:flex;flex-direction:column;padding:10px 4px 16px;background:transparent;border-radius:0;gap:0;-webkit-overflow-scrolling:touch;overscroll-behavior:contain}
+.supchat .supr{position:relative;display:flex;width:100%;margin-top:12px;flex:none;contain:layout}
+.supchat .supr.g{margin-top:4px}
+.supchat .supr.me{justify-content:flex-end}.supchat .supr.them{justify-content:flex-start}.supchat .supr.sys{justify-content:center}
+.supchat .supb{position:relative;max-width:78%;padding:8px 12px 6px;border-radius:18px;font-size:15px;line-height:1.4;color:var(--c-t1);overflow:visible;margin:0}
+.supchat .supr.me .supb{background:#E50914;color:#fff;margin-right:0}
+.supchat .supr.them .supb{background:var(--c-el);border:1px solid var(--c-bd)}
+.supchat .supr.me.tl .supb{border-bottom-right-radius:6px}.supchat .supr.them.tl .supb{border-bottom-left-radius:6px}
+.supchat .supb.sys{background:transparent;border:0;color:var(--c-t2);font-size:13px;max-width:92%;text-align:center}
+.supchat .supb.dl{background:transparent!important;border:1px solid var(--c-bd);color:var(--c-t3)}
+.supchat .supb.dl .tx{font-style:italic;color:var(--c-t3)}
+.supchat .supb b{display:block;font-size:12px;font-weight:600;color:var(--c-t2);margin-bottom:2px}.supchat .supb b em{font-style:normal;color:var(--c-t2);font-weight:500}
+.supchat .supb .tx{white-space:pre-wrap;overflow-wrap:anywhere;word-wrap:break-word}
+.supchat .supmt{display:flex;justify-content:flex-end;align-items:center;gap:6px;margin-top:2px;font-size:11px;color:rgba(255,255,255,.7);line-height:1.2}
+.supchat .supr.them .supmt{color:var(--c-t3)}
+.supchat .supmt em{font-style:normal}
+.supchat .supmt time{font-variant-numeric:tabular-nums}
+.supchat .supk{font-size:11px;letter-spacing:-2px;margin-right:2px}
+.supchat .supk.read{color:#9DE3FF;letter-spacing:-2px}
+.supchat .supk.failed{color:#fff;background:#B20710;border-radius:50%;width:15px;height:15px;display:inline-flex;align-items:center;justify-content:center;font-weight:700;letter-spacing:0;margin:0}
+.supchat .supfl{display:block;margin-top:2px;font-size:11px;font-weight:600;color:#fff;text-decoration:underline}
+.supchat .supri{position:absolute;left:6px;top:50%;width:32px;height:32px;margin-top:-16px;border-radius:50%;background:var(--c-el);border:1px solid var(--c-bd);color:var(--c-t1);display:flex;align-items:center;justify-content:center;font-size:16px;opacity:0;transform:scale(.5);pointer-events:none}
+.supchat .supr.flash .supb{outline:2px solid rgba(255,255,255,.55);outline-offset:2px}
+.supchat .supq{display:flex;gap:6px;margin:0 0 6px;padding:6px 8px;border-radius:10px;background:rgba(0,0,0,.22);border-left:3px solid rgba(255,255,255,.7);cursor:pointer;min-width:0}
+.supchat .supr.them .supq{background:rgba(255,255,255,.05);border-left-color:#E50914}
+.supchat .supqi{font-size:13px;opacity:.8;flex:none}
+.supchat .supqc{min-width:0}.supchat .supqc b{margin:0;font-size:12px}
+.supchat .supqc span{display:block;font-size:13px;opacity:.85;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.supchat .supqc span.dl{font-style:italic;opacity:.7}
+.supchat .supday{display:flex;justify-content:center;margin:16px 0 4px;flex:none}
+.supchat .supday span{font-size:11px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:var(--c-t3);background:var(--c-card);border:1px solid var(--c-bd);border-radius:999px;padding:4px 12px}
+.supchat .supb.typb{padding:12px 14px;background:var(--c-el)}
+.supchat .supjump{position:absolute;right:10px;bottom:10px;width:44px;height:44px;border-radius:50%;background:var(--c-el);border:1px solid var(--c-bd);color:var(--c-t1);font-size:20px;line-height:1;padding:0;z-index:3}
+.supchat .supjc{position:absolute;top:-6px;right:-4px;min-width:20px;height:20px;border-radius:10px;background:#E50914;color:#fff;font:600 11px/20px Inter,system-ui,sans-serif;text-align:center;padding:0 5px;font-style:normal;box-sizing:border-box}
+.supchat .supbn{flex:none;margin:4px 0;padding:8px 12px;border-radius:12px;background:var(--c-card);border:1px solid var(--c-bd);color:var(--c-t2);font-size:12.5px;text-align:center}
+.supchat .supbar{flex:none;display:flex;align-items:center;gap:10px;margin-top:6px;padding:8px 8px 8px 10px;border-radius:14px;background:var(--c-card);border:1px solid var(--c-bd)}
+.supchat .supbi{flex:none;width:3px;align-self:stretch;border-radius:2px;background:#E50914}
+.supchat .supbc{flex:1;min-width:0}.supchat .supbc b{display:block;font-size:12.5px;font-weight:600;color:var(--c-t1)}
+.supchat .supbc span{display:block;font-size:13px;color:var(--c-t2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.supchat .supbx{flex:none;width:44px;height:44px;border:0;background:transparent;color:var(--c-t2);font-size:22px;line-height:1;border-radius:50%;padding:0}
+.supchat .supin{flex:none;display:flex;align-items:flex-end;gap:8px;margin-top:8px}
+.supchat .supin .suptxt{flex:1;min-width:0;margin:0;resize:none;border-radius:22px;background:var(--c-card);border:1px solid var(--c-bd);color:var(--c-t1);font:inherit;font-size:15px;line-height:21px;padding:11px 16px;min-height:44px;max-height:125px;box-sizing:border-box;display:block}
+.supchat .supsend{flex:none;width:44px;height:44px;border-radius:50%!important;background:#E50914!important;color:#fff!important;border:0;padding:0!important;font-size:22px!important;font-weight:600;line-height:1;box-shadow:none}
+.supchat .supov{position:absolute;inset:0;z-index:20;display:flex;flex-direction:column;justify-content:flex-end}
+.supchat .supbd{position:absolute;inset:0;background:rgba(0,0,0,.6)}
+.supchat .supsh{position:relative;background:var(--c-el);border-top:1px solid var(--c-bd);border-radius:20px 20px 0 0;padding:8px 12px calc(env(safe-area-inset-bottom,0px) + 12px);display:flex;flex-direction:column;gap:4px}
+.supchat .supsht{margin:6px 6px 8px;font-size:14px;color:var(--c-t2);text-align:center}
+.supchat .supsb{min-height:48px;border:0;background:transparent;color:var(--c-t1);font:inherit;font-size:16px;font-weight:500;text-align:left;padding:0 14px;border-radius:12px}
+.supchat .supsb.dng{color:#FF6B6B}
+.supchat .supsb:active{background:rgba(255,255,255,.06)}
+.supchat .supsn{position:absolute;left:12px;right:12px;bottom:calc(env(safe-area-inset-bottom,0px) + 72px);z-index:25;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px;border-radius:12px;background:var(--c-el);border:1px solid var(--c-bd);color:var(--c-t1);font-size:14px}
+.supchat .supsn button{border:0;background:transparent;color:#fff;font:inherit;font-weight:600;text-decoration:underline;min-height:36px;padding:0 6px}
+.supchat button:focus-visible,.supchat .suptxt:focus-visible{outline:2px solid #fff;outline-offset:2px}
+@media (hover:hover){.supchat .supact .cmbtn:hover,.supchat .supx:hover{background:rgba(255,255,255,.05)}.supchat .supact .cmbtn.pri:hover{background:#F6121D}}
+@media (prefers-reduced-motion:reduce){.supchat *{transition:none!important;animation:none!important}}
 </style>
 <div id="bsplash" aria-hidden="true"><div class="bs-bg"></div><div class="bs-word"><span class="bs-B">B</span><span class="bs-oa"><i>oa</i></span></div></div>
 <script>
@@ -11379,7 +11614,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
   }
   function lnkChips(x, o) {
     var i = lnkInfo(x, o), d = h("div", "lchips");
-    d.appendChild(h("span", "lchip lsz", i.size));
+    d.appendChild(h("span", "lchip lsz" + (i.size === "Size unknown" ? " lhide" : ""), i.size));
     d.appendChild(h("span", "lchip lau", i.aud));
     d.appendChild(h("span", "lchip lcp " + i.cls, i.compat));
     return d;
@@ -11709,6 +11944,86 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       };
       tr.insertBefore(bCol, tr.firstChild);
       bAmb.style.display = "none"; bTg.style.display = "none";
+      // ---- v.150 responsive dock: container classes, "more" menu, overlap safety net, subtitle lift (same nodes, same handlers: nothing is rebuilt) ----
+      var partyB = null;
+      try { Array.prototype.forEach.call(tr.querySelectorAll("button"), function (b) { if (!partyB && /party/i.test((b.textContent || "") + " " + (b.getAttribute("aria-label") || ""))) partyB = b; }); } catch (e) {}
+      var STOPS = ["click", "touchstart", "touchend", "pointerdown", "pointerup", "mousedown", "mouseup"];
+      function stopAll(el) { STOPS.forEach(function (t) { el.addEventListener(t, function (ev) { ev.stopPropagation(); }); }); }
+      var moreB = h("button", "ptxt pmore", "⋯"); moreB.type = "button"; moreB.setAttribute("aria-label", "More controls"); moreB.title = "More"; moreB.style.display = "none";
+      var morePop = h("div", "pmorepop"); root.appendChild(morePop);
+      stopAll(morePop); stopAll(moreB);
+      morePop.addEventListener("click", function () { morePop.classList.remove("on"); });
+      moreB.onclick = function () { morePop.classList.toggle("on"); };
+      row.appendChild(moreB);
+      // priority order (first folds first): the first 8 are the dock / party controls that leave the screen in narrow mode
+      var FOLD = [bSw, bSrv, bSet, bAud, partyB, (typeof bOnl !== "undefined" ? bOnl : null), bEps, (typeof bNext !== "undefined" ? bNext : null), bVlc, bOdy, (canPip ? bPip : null)];
+      var NARROW = 8;
+      var items = FOLD.map(function (n, i) { if (!n || !n.parentNode || n.style.display === "none") return null; var ph = document.createComment("f"); n.parentNode.insertBefore(ph, n); return { n: n, ph: ph, out: false, i: i }; }).filter(Boolean);
+      function foldUpTo(k) {
+        var out = 0;
+        items.forEach(function (it) {
+          var want = it.i < k;
+          if (want) out++;
+          if (want === it.out) return;
+          if (want) morePop.appendChild(it.n); else if (it.ph.parentNode) it.ph.parentNode.insertBefore(it.n, it.ph);
+          it.out = want;
+        });
+        moreB.style.display = items.some(function (it) { return it.out; }) ? "" : "none";
+        if (moreB.style.display === "none") morePop.classList.remove("on");
+      }
+      function clash() {
+        if (row.scrollWidth > row.clientWidth + 1 || tr.scrollWidth > tr.clientWidth + 1) return true;
+        var els = [];
+        [row, tr].forEach(function (host) { Array.prototype.forEach.call(host.querySelectorAll("button,select"), function (e) { if (e.offsetParent !== null && !morePop.contains(e) && e.getBoundingClientRect().width > 0) els.push(e.getBoundingClientRect()); }); });
+        for (var a = 0; a < els.length; a++) for (var b = a + 1; b < els.length; b++) {
+          var p = els[a], q = els[b];
+          if (p.left < q.right - 1 && q.left < p.right - 1 && p.top < q.bottom - 1 && q.top < p.bottom - 1) return true;
+        }
+        return false;
+      }
+      var lastK = -1, rafId = 0;
+      function measure() {
+        rafId = 0;
+        if (!root.isConnected) { teardown(); return; }
+        var w = root.clientWidth || window.innerWidth, hh = root.clientHeight || window.innerHeight;
+        root.classList.toggle("pw-s", w < 600); root.classList.toggle("pw-m", w >= 600 && w < 760);
+        root.classList.toggle("ph-s", hh <= 340); root.classList.toggle("ph-x", hh <= 300);
+        var k = w < 600 ? NARROW : 0;
+        foldUpTo(k);
+        var guard = 0;
+        while (w >= 600 && guard++ < 14 && k < FOLD.length && clash()) { k++; foldUpTo(k); }
+        if (w < 600) { while (guard++ < 14 && k < FOLD.length && clash()) { k++; foldUpTo(k); } }
+        if (clash()) { try { if (localStorage.getItem("boa_dev") === "1") console.warn("[player] controls still overlap at " + w + "x" + hh); } catch (e) {} }
+        try { root.style.setProperty("--sub-lift", (bot.offsetHeight + 12) + "px"); root.style.setProperty("--ptop-h", top.offsetHeight + "px"); } catch (e) {}
+      }
+      function sched() { if (!rafId) rafId = requestAnimationFrame(measure); }
+      var ro = null, mo = null;
+      function teardown() {
+        try { if (ro) ro.disconnect(); if (mo) mo.disconnect(); } catch (e) {}
+        window.removeEventListener("resize", sched); window.removeEventListener("orientationchange", sched);
+        document.removeEventListener("fullscreenchange", sched); document.removeEventListener("webkitfullscreenchange", sched);
+        try { if (window.visualViewport) window.visualViewport.removeEventListener("resize", sched); } catch (e) {}
+      }
+      try { ro = new ResizeObserver(sched); ro.observe(root); ro.observe(bot); ro.observe(top); } catch (e) {}
+      try { mo = new MutationObserver(sched); mo.observe(row, { childList: true, characterData: true, subtree: true }); mo.observe(tr, { childList: true, characterData: true, subtree: true }); } catch (e) {}
+      window.addEventListener("resize", sched); window.addEventListener("orientationchange", sched);
+      document.addEventListener("fullscreenchange", sched); document.addEventListener("webkitfullscreenchange", sched);
+      try { if (window.visualViewport) window.visualViewport.addEventListener("resize", sched); } catch (e) {}
+      try { if (document.fonts && document.fonts.ready) document.fonts.ready.then(sched); } catch (e) {}
+      sched(); setTimeout(sched, 400); setTimeout(sched, 1500);
+      // ---- centre transport: Back 10 / Play-Pause / Forward 10 (proxies: they press the very same buttons, which keep their handlers) ----
+      var ctr = h("div", "pctr");
+      function cb(cls, html, label, target) {
+        var b = h("button", "pcb " + cls); b.type = "button"; b.innerHTML = html; b.setAttribute("aria-label", label);
+        stopAll(b);
+        b.addEventListener("click", function () { try { target.click(); } catch (e) {} });
+        return b;
+      }
+      var cBack = cb("cbk", PI.back, "Back 10 seconds", bBack), cPlay = cb("cpl", bPlay.innerHTML, "Play", bPlay), cFwd = cb("cfw", PI.fwd, "Forward 10 seconds", bFwd);
+      ctr.appendChild(cBack); ctr.appendChild(cPlay); ctr.appendChild(cFwd);
+      root.appendChild(ctr);
+      try { new MutationObserver(function () { cPlay.innerHTML = bPlay.innerHTML; cPlay.setAttribute("aria-label", bPlay.getAttribute("aria-label") || "Play"); }).observe(bPlay, { childList: true, subtree: true, attributes: true }); } catch (e) {}
+      bPlay.classList.add("pcdup"); bBack.classList.add("pcdup"); bFwd.classList.add("pcdup");
     })();
     if (ctx && (ctx.mt === "movie" || ctx.mt === "tv") && ctx.id && !ctx.live && !ctx.offline) { var gpx = root.querySelector(".pgear"); if (gpx) gpx.appendChild(reactMini({ mt: ctx.mt, id: ctx.id })); }   // like / love live in the options gear, not floating over the picture
     var fileIn = document.createElement("input");
@@ -14843,50 +15158,296 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       typing: function (v) { typ = !!v; paint(); }
     };
   }
-  // one chat view for both sides: o.staff = inbox side; o.fetch(after, cb); o.send(text, cb); o.typing(); o.onData(j) lets the caller update the header
+  // one chat view for both sides (v.150): instant (optimistic) sending, offline queue, swipe-to-reply, quoted replies, edit / delete.
+  // o.staff = inbox side; o.qk = storage key; o.fetch(after, cb, since); o.send(text, cb, {cid, rt}); o.edit(mid, text, cb); o.del(mid, mode, cb); o.typing(); o.onData(j)
   function cmChatUI(bx, o) {
-    var list = h("div", "supm"), last = 0, seen = {}, timer = 0, tyEl = null;
-    var inw = h("div", "supin"), ta = document.createElement("input"); ta.type = "text"; ta.className = "cminp"; ta.placeholder = "Write a message..."; ta.maxLength = 500; ta.autocomplete = "off";
+    var qk = "boa_supq_" + (o.qk || "u"), M = [], byId = {}, byCid = {}, last = 0, since = 0, me = "", rd = 0, dv = false;
+    var timer = 0, tyEl = null, replyTo = null, editing = null, unread = 0, busy = false, wait = 1000, retryT = 0, rafId = 0, firstPaint = true, menuAt = 0, snT = 0, gone = false;
+    var reduce = false; try { reduce = !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches); } catch (e) {}
+    var coarse = false; try { coarse = !!(window.matchMedia && window.matchMedia("(pointer: coarse)").matches); } catch (e) {}
+    var pn = null; try { pn = bx.closest ? bx.closest(".cmpn") : null; if (pn) pn.classList.add("supchat"); } catch (e) {}
+    var host = pn || bx;
+    var wrap = h("div", "supwrap"), list = h("div", "supm"), jump = h("button", "supjump", "↓"); jump.type = "button"; jump.setAttribute("aria-label", "Scroll to latest message"); jump.style.display = "none";
+    var jc = h("i", "supjc", ""); jump.appendChild(jc);
+    var banner = h("div", "supbn", ""); banner.style.display = "none"; banner.setAttribute("role", "status");
+    var bar = h("div", "supbar"); bar.style.display = "none";
+    var inw = h("div", "supin"), ta = document.createElement("textarea"); ta.rows = 1; ta.className = "cminp suptxt"; ta.placeholder = "Write a message..."; ta.maxLength = 500; ta.setAttribute("aria-label", "Message");
     var sb = h("button", "cmsendbtn supsend", "↑"); sb.type = "button"; sb.setAttribute("aria-label", "Send");
     inw.appendChild(ta); inw.appendChild(sb);
-    bx.appendChild(list); bx.appendChild(inw);
+    wrap.appendChild(list); wrap.appendChild(jump);
+    bx.appendChild(wrap); bx.appendChild(banner); bx.appendChild(bar); bx.appendChild(inw);
     var lastTy = 0;
-    ta.addEventListener("input", function () { var t0 = Date.now(); if (ta.value && t0 - lastTy > 2500 && o.typing) { lastTy = t0; o.typing(); } });
-    function toEnd() { list.scrollTop = list.scrollHeight; }
+    function vib(n) { try { if (navigator.vibrate) navigator.vibrate(n || 10); } catch (e) {} }
+    function uid4() { try { if (window.crypto && crypto.randomUUID) return crypto.randomUUID(); } catch (e) {} return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, function (c) { var r = Math.random() * 16 | 0; return (c === "x" ? r : (r & 3 | 8)).toString(16); }); }
+    function mineOf(m) { return o.staff ? m.who === "s" : m.who === "u"; }
+    function own(m) { return o.staff ? (m.who === "s" && !!m.su && m.su === me) : m.who === "u"; }
+    function snip(t, n) { t = String(t || "").replace(/\s+/g, " ").trim(); return t.length > n ? t.slice(0, n - 1) + "…" : t; }
+    function tm(t) { try { return new Date(t).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }); } catch (e) { return ""; } }
+    function dayKey(t) { var d = new Date(t); return d.getFullYear() + "-" + d.getMonth() + "-" + d.getDate(); }
+    function dayLabel(t) { var n = Date.now(); if (dayKey(t) === dayKey(n)) return "Today"; if (dayKey(t) === dayKey(n - 86400000)) return "Yesterday"; try { return new Date(t).toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" }); } catch (e) { return ""; } }
+    function near() { return list.scrollHeight - list.scrollTop - list.clientHeight < 120; }
+    function toEnd() { list.scrollTop = list.scrollHeight; unread = 0; paintJump(); }
+    function paintJump() { var show = !near(); jump.style.display = show ? "" : "none"; jc.textContent = unread > 0 ? String(unread > 99 ? "99+" : unread) : ""; jc.style.display = unread > 0 ? "" : "none"; }
+    list.addEventListener("scroll", function () { if (near()) unread = 0; paintJump(); }, { passive: true });
+    jump.onclick = function () { toEnd(); };
+    // ---- queue (survives closing the app; flushes on reconnect with 1s, 2s, 4s ... 30s backoff) ----
+    function qSave() {
+      try {
+        var q = M.filter(function (m) { return m.st === "sending" || m.st === "failed"; }).map(function (m) { return { cid: m.cid, t: m.t, at: m.at, rt: m.rt, st: m.st }; });
+        if (q.length) localStorage.setItem(qk, JSON.stringify(q)); else localStorage.removeItem(qk);
+      } catch (e) {}
+    }
+    function showBanner() {
+      var n = M.filter(function (m) { return m.st === "sending"; }).length;
+      if (!n) { banner.style.display = "none"; return; }
+      banner.textContent = "Waiting for network · " + n + (n === 1 ? " message" : " messages") + " queued"; banner.style.display = "";
+    }
+    function pump() {
+      if (busy || gone) return;
+      var m = null; for (var i = 0; i < M.length; i++) if (M[i].st === "sending") { m = M[i]; break; }
+      if (!m) { banner.style.display = "none"; return; }
+      if (navigator.onLine === false) { showBanner(); clearTimeout(retryT); retryT = setTimeout(pump, wait = Math.min(30000, wait * 2)); return; }
+      busy = true;
+      o.send(m.t, function (e, j) {
+        busy = false;
+        if (e) {
+          if (e.s === 0 || e.s >= 500 || e.s === 429) { showBanner(); clearTimeout(retryT); retryT = setTimeout(pump, wait); wait = Math.min(30000, wait * 2); return; }
+          m.st = "failed"; qSave(); showBanner(); sched(); toast(e.m); pump(); return;
+        }
+        wait = 1000; m.id = j.id; byId[j.id] = m; if (j.id > last && j.id < 9e8) last = j.id; m.st = ""; if (j.at) m.at = j.at;
+        qSave(); showBanner(); sched(); pump();
+      }, { cid: m.cid, rt: m.rt });
+    }
+    function onNet() { wait = 1000; clearTimeout(retryT); pump(); }
+    window.addEventListener("online", onNet);
+    // ---- messages ----
+    function pendIdx() { for (var i = 0; i < M.length; i++) if (M[i].st) return i; return M.length; }
+    function add(m) {
+      if (!m) return;
+      var ex = (m.cid && byCid[m.cid]) || byId[m.id];
+      if (m.id > last && m.id < 9e8) last = m.id;
+      if (ex) {
+        ex.id = m.id; byId[m.id] = ex; ex.t = m.t; ex.ed = m.ed || 0; ex.dl = m.dl || 0; ex.su = m.su || ex.su; ex.n = m.n || ex.n; ex.r = m.r || ex.r;
+        if (m.rt) ex.rt = m.rt; if (ex.st) { ex.st = ""; ex.at = m.at; qSave(); showBanner(); } sched(); return;
+      }
+      var x = { id: m.id, cid: m.cid || "", who: m.who, n: m.n, r: m.r, t: m.t, at: m.at, rt: m.rt || null, ed: m.ed || 0, dl: m.dl || 0, su: m.su || "", st: "" };
+      byId[x.id] = x; if (x.cid) byCid[x.cid] = x;
+      M.splice(pendIdx(), 0, x);
+      if (!mineOf(x) && x.who !== "sys" && !near()) unread++;
+      sched();
+    }
+    function addLocal(m) { M.push(m); byCid[m.cid] = m; }
+    function sched() { if (!rafId) rafId = requestAnimationFrame(render); }
+    function status(m) { if (m.st === "sending") return "sending"; if (m.st === "failed") return "failed"; if (m.id && m.id <= rd) return "read"; return dv ? "delivered" : "sent"; }
+    function sameSnd(a, b) { return a && b && a.who === b.who && (a.who !== "s" || (a.su || a.n) === (b.su || b.n)); }
+    function quoteEl(m) {
+      var q = m.rt, orig = q.id ? byId[q.id] : null, gone2 = !!(orig && orig.dl);
+      var d = h("div", "supq"); d.appendChild(h("span", "supqi", "↩"));
+      var c = h("div", "supqc"); c.appendChild(h("b", null, q.n || "Support"));
+      c.appendChild(h("span", gone2 ? "dl" : null, gone2 ? "Original message deleted" : snip(q.t, 120)));
+      d.appendChild(c);
+      d.onclick = function (ev) { ev.stopPropagation(); var t0 = orig && orig.el; if (!t0) return; try { t0.scrollIntoView({ block: "center", behavior: reduce ? "auto" : "smooth" }); } catch (e) {} t0.classList.add("flash"); setTimeout(function () { t0.classList.remove("flash"); }, 1000); };
+      return d;
+    }
+    function buildMsg(m, g, tail, sig) {
+      var mine = mineOf(m), kind = m.who === "sys" ? "sys" : mine ? "me" : "them";
+      var row = h("div", "supr " + kind + (g ? " g" : "") + (tail ? " tl" : ""));
+      row._sig = sig;
+      if (kind === "sys") { var sy = h("div", "supb sys"); sy.appendChild(h("span", "tx", m.t)); row.appendChild(sy); return row; }
+      var ic = h("span", "supri", "↩"); ic.setAttribute("aria-hidden", "true"); row.appendChild(ic);
+      var b = h("div", "supb" + (m.dl ? " dl" : "")); row.appendChild(b);
+      if (m.who === "s" && !mine) { var nm = h("b", null, m.n || "Boa Cinema"); nm.appendChild(h("em", null, " · " + supRole(m.r))); b.appendChild(nm); }
+      if (m.rt && !m.dl) b.appendChild(quoteEl(m));
+      b.appendChild(h("span", "tx", m.dl ? "This message was deleted" : m.t));
+      var mt = h("span", "supmt");
+      if (m.ed && !m.dl) mt.appendChild(h("em", null, "edited"));
+      mt.appendChild(h("time", null, tm(m.at)));
+      if (mine && !m.dl) {
+        var s = status(m), tk = h("span", "supk " + s, s === "sending" ? "◷" : s === "sent" ? "✓" : s === "failed" ? "!" : "✓✓");
+        tk.setAttribute("aria-label", s); mt.appendChild(tk);
+      }
+      b.appendChild(mt);
+      if (m.st === "failed") b.appendChild(h("span", "supfl", "Tap to retry / Delete"));
+      gestures(row, m, b, ic);
+      return row;
+    }
+    function render() {
+      rafId = 0;
+      if (!document.body.contains(bx)) return;
+      var stick = near() || firstPaint, prev = null, pd = "", rows = [];
+      M.forEach(function (m) {
+        if (m.hide) return;
+        var dk = dayKey(m.at), sep = null;
+        if (dk !== pd) { pd = dk; sep = h("div", "supday"); sep.appendChild(h("span", null, dayLabel(m.at))); prev = null; }
+        rows.push({ m: m, sep: sep, g: !!(prev && m.who !== "sys" && sameSnd(prev, m) && m.at - prev.at < 300000) });
+        prev = m;
+      });
+      var fr = document.createDocumentFragment();
+      rows.forEach(function (r, i) {
+        var nx = rows[i + 1], tail = !(nx && !nx.sep && nx.g);
+        var m = r.m, orig = m.rt && m.rt.id ? byId[m.rt.id] : null;
+        var sig = [m.id, m.t, m.ed, m.dl, status(m), r.g, tail, m.rt ? (orig && orig.dl ? "x" : "q") : "", m.who === "s" ? m.n : ""].join("|");
+        if (!m.el || m.el._sig !== sig) m.el = buildMsg(m, r.g, tail, sig);
+        if (r.sep) fr.appendChild(r.sep);
+        fr.appendChild(m.el);
+      });
+      list.textContent = ""; list.appendChild(fr);
+      if (tyEl) list.appendChild(tyEl);
+      if (stick) { toEnd(); firstPaint = false; } else paintJump();
+    }
+    // ---- gestures: swipe right = reply (never blocks vertical scroll), long-press / right-click = menu ----
+    function canReply(m) { return !!m.id && !m.dl && !m.st && m.who !== "sys"; }
+    function gestures(row, m, b, ic) {
+      var x0 = 0, y0 = 0, mode = 0, dx = 0, lp = 0, rtl = false;
+      function cl() { clearTimeout(lp); lp = 0; }
+      row.addEventListener("touchstart", function (ev) {
+        if (ev.touches.length !== 1) return;
+        x0 = ev.touches[0].clientX; y0 = ev.touches[0].clientY; mode = 0; dx = 0; cl();
+        try { rtl = getComputedStyle(list).direction === "rtl"; } catch (e) { rtl = false; }
+        lp = setTimeout(function () { lp = 0; mode = 3; menu(m); }, 450);
+      }, { passive: true });
+      row.addEventListener("touchmove", function (ev) {
+        var t = ev.touches[0], mx = t.clientX - x0, my = t.clientY - y0;
+        if (mode === 0) {
+          if (Math.abs(my) > 10) { mode = 2; cl(); return; }
+          if (Math.abs(mx) > 10 && Math.abs(mx) > Math.abs(my) * 1.5) { if ((rtl ? mx < 0 : mx > 0) && canReply(m)) { mode = 1; cl(); } else { mode = 2; cl(); return; } } else return;
+        }
+        if (mode !== 1) return;
+        ev.preventDefault();
+        var d = Math.abs(mx); dx = d <= 56 ? d : Math.min(72, 56 + (d - 56) * 0.3);
+        b.style.transition = "none"; b.style.transform = "translateX(" + (rtl ? -dx : dx) + "px)";
+        ic.style.opacity = String(Math.min(1, dx / 40)); ic.style.transform = "scale(" + (0.5 + Math.min(1, dx / 56) * 0.5) + ")";
+      }, { passive: false });
+      function end() {
+        cl();
+        if (mode === 1) { b.style.transition = reduce ? "none" : "transform .2s ease-out"; b.style.transform = ""; ic.style.opacity = "0"; ic.style.transform = "scale(.5)"; if (dx >= 56) { vib(12); startReply(m); } }
+        mode = 0; dx = 0;
+      }
+      row.addEventListener("touchend", end); row.addEventListener("touchcancel", end);
+      row.addEventListener("contextmenu", function (ev) { ev.preventDefault(); menu(m); });
+      row.addEventListener("click", function () { if (Date.now() - menuAt < 600) return; if (m.st === "failed") menu(m); });
+    }
+    // ---- sheet / confirm / snackbar (inside the chat panel, so they work in the app's webview too) ----
+    function closeSheet() { var o2 = host.querySelector(".supov"); if (o2) o2.remove(); }
+    function sheet(title, items) {
+      closeSheet(); menuAt = Date.now();
+      var ov = h("div", "supov"), bd = h("div", "supbd"), sh = h("div", "supsh");
+      sh.setAttribute("role", "dialog"); if (title) sh.appendChild(h("p", "supsht", title));
+      items.forEach(function (it) {
+        var b = h("button", "supsb" + (it[2] ? " dng" : "") + (it[3] ? " pri" : ""), it[0]); b.type = "button";
+        b.onclick = function () { closeSheet(); if (it[1]) it[1](); };
+        sh.appendChild(b);
+      });
+      bd.onclick = closeSheet; ov.appendChild(bd); ov.appendChild(sh); host.appendChild(ov); vib(8);
+    }
+    function ask(msg, okLabel, fn) { sheet(msg, [[okLabel, fn, true], ["Cancel", null]]); }
+    function snack(text, act, fn) {
+      var old = host.querySelector(".supsn"); if (old) old.remove(); clearTimeout(snT);
+      var s = h("div", "supsn"); s.setAttribute("role", "status"); s.appendChild(h("span", null, text));
+      if (act) { var a = h("button", null, act); a.type = "button"; a.onclick = function () { s.remove(); clearTimeout(snT); fn(); }; s.appendChild(a); }
+      host.appendChild(s); snT = setTimeout(function () { try { s.remove(); } catch (e) {} }, act ? 5000 : 3500);
+    }
+    function copyText(t) {
+      try { if (navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(t).then(function () { toast("Copied"); }, function () { toast("Couldn't copy"); }); return; } } catch (e) {}
+      try { var c = document.createElement("textarea"); c.value = t; c.style.cssText = "position:fixed;opacity:0"; document.body.appendChild(c); c.select(); document.execCommand("copy"); c.remove(); toast("Copied"); } catch (e) { toast("Couldn't copy"); }
+    }
+    function menu(m) {
+      if (m.who === "sys") return;
+      var it = [];
+      if (m.st === "failed") it = [["Retry", function () { m.st = "sending"; qSave(); sched(); showBanner(); wait = 1000; pump(); }], ["Delete", function () { dropLocal(m); }, true]];
+      else if (m.st === "sending") it = [["Cancel send", function () { dropLocal(m); }, true]];
+      else if (m.dl) it = [["Delete for me", function () { delMe(m); }, true]];
+      else {
+        if (canReply(m)) it.push(["Reply", function () { startReply(m); }]);
+        it.push(["Copy", function () { copyText(m.t); }]);
+        if (own(m) && m.id) it.push(["Edit", function () { startEdit(m); }]);
+        it.push(["Delete for me", function () { delMe(m); }, true]);
+        if (m.id && ((o.staff && m.who !== "sys") || own(m))) it.push(["Delete for everyone", function () { ask("Delete this message for everyone? This can't be undone.", "Delete for everyone", function () { delAll(m); }); }, true]);
+      }
+      sheet("", it);
+    }
+    function dropLocal(m) { var i = M.indexOf(m); if (i > -1) M.splice(i, 1); delete byCid[m.cid]; qSave(); showBanner(); sched(); }
+    function delMe(m) {
+      if (!m.id) { dropLocal(m); return; }
+      m.hide = true; sched();
+      o.del(m.id, "me", function (e) { if (e) { m.hide = false; sched(); toast(e.m); } });
+      snack("Message deleted", "Undo", function () { m.hide = false; sched(); o.del(m.id, "unme", function () {}); });
+    }
+    function delAll(m) {
+      var p = { t: m.t, dl: m.dl, rt: m.rt }; m.dl = Date.now(); m.t = ""; m.rt = null; sched();
+      o.del(m.id, "all", function (e) { if (e) { m.t = p.t; m.dl = p.dl; m.rt = p.rt; sched(); snack(e.m || "Couldn't delete the message."); } });
+    }
+    // ---- reply / edit bar and composer ----
+    function paintBar() {
+      bar.textContent = "";
+      if (!replyTo && !editing) { bar.style.display = "none"; sb.textContent = "↑"; sb.setAttribute("aria-label", "Send"); return; }
+      bar.style.display = "";
+      var ac = h("i", "supbi"); bar.appendChild(ac);
+      var c = h("div", "supbc");
+      if (editing) { c.appendChild(h("b", null, "Editing message")); c.appendChild(h("span", null, snip(editing.t, 80))); }
+      else { c.appendChild(h("b", null, "↩ Replying to " + (replyTo.n || "Support"))); c.appendChild(h("span", null, snip(replyTo.t, 80))); }
+      bar.appendChild(c);
+      var x = h("button", "supbx", "×"); x.type = "button"; x.setAttribute("aria-label", editing ? "Cancel editing" : "Cancel reply");
+      x.onclick = function () { if (editing) { ta.value = ""; autosize(); } editing = null; replyTo = null; paintBar(); };
+      bar.appendChild(x);
+      sb.textContent = editing ? "✓" : "↑"; sb.setAttribute("aria-label", editing ? "Save changes" : "Send");
+    }
+    function startReply(m) { editing = null; replyTo = { id: m.id, n: m.who === "u" && !o.staff ? "You" : (m.n || "Support"), t: snip(m.t, 120) }; replyTo.n = m.n || (m.who === "u" ? "You" : "Support"); paintBar(); ta.focus(); }
+    function startEdit(m) { replyTo = null; editing = m; ta.value = m.t; autosize(); paintBar(); ta.focus(); }
+    function autosize() { ta.style.height = "auto"; var mx = 5 * 21 + 20; ta.style.height = Math.min(ta.scrollHeight, mx) + "px"; ta.style.overflowY = ta.scrollHeight > mx ? "auto" : "hidden"; }
+    function send() {
+      var v = ta.value.trim(); if (v.length < 1) return;
+      if (editing) {
+        var em = editing, pt = em.t, pe = em.ed; editing = null; paintBar();
+        ta.value = ""; autosize();
+        if (v !== pt) {
+          em.t = v; em.ed = Date.now(); sched();
+          o.edit(em.id, v, function (e, j) { if (e) { em.t = pt; em.ed = pe; sched(); snack(e.m || "Couldn't save the edit."); } else if (j && j.ed) { em.ed = j.ed; } });
+        }
+        ta.focus(); return;
+      }
+      var m = { id: 0, cid: uid4(), who: o.staff ? "s" : "u", n: "", r: "", t: v, at: Date.now(), rt: replyTo ? { id: replyTo.id, n: replyTo.n, t: replyTo.t } : null, ed: 0, dl: 0, su: o.staff ? me : "", st: "sending" };
+      ta.value = ""; autosize(); replyTo = null; paintBar();       // same frame: cleared, queued, shown
+      addLocal(m); render(); toEnd(); vib(8); qSave(); showBanner();
+      ta.focus();
+      pump();
+    }
+    sb.addEventListener("pointerdown", function (ev) { ev.preventDefault(); });
+    sb.onclick = send;
+    ta.addEventListener("input", function () { autosize(); var t0 = Date.now(); if (ta.value && t0 - lastTy > 2500 && o.typing) { lastTy = t0; o.typing(); } });
+    ta.addEventListener("keydown", function (ev) { if (ev.key === "Enter" && !ev.shiftKey && !coarse) { ev.preventDefault(); send(); } });
+    // keyboard: keep the composer above it (visual viewport), never covered
+    var vv = window.visualViewport, ov0 = host.parentNode;
+    function fit() { try { if (vv && ov0 && ov0.id === "cmsh") { ov0.style.top = vv.offsetTop + "px"; ov0.style.height = vv.height + "px"; ov0.style.bottom = "auto"; if (near()) toEnd(); } } catch (e) {} }
+    try { if (vv) { vv.addEventListener("resize", fit); vv.addEventListener("scroll", fit); fit(); } } catch (e) {}
     function showTyping(v) {
       if (v && !tyEl) {
-        tyEl = h("div", "supb them typb"); var d = h("span", "supdots"); d.appendChild(h("i")); d.appendChild(h("i")); d.appendChild(h("i")); tyEl.appendChild(d); list.appendChild(tyEl); toEnd();
+        tyEl = h("div", "supr them typr"); var b = h("div", "supb typb"), d = h("span", "supdots"); d.appendChild(h("i")); d.appendChild(h("i")); d.appendChild(h("i")); b.appendChild(d); tyEl.appendChild(b); var nr = near(); list.appendChild(tyEl); if (nr) toEnd();
       } else if (!v && tyEl) { tyEl.remove(); tyEl = null; }
     }
-    function add(m) {
-      if (seen[m.id]) return; seen[m.id] = 1; if (m.id > last) last = m.id;
-      var mine = o.staff ? m.who === "s" : m.who === "u";
-      var b = h("div", "supb " + (m.who === "sys" ? "sys" : mine ? "me" : "them"));
-      if (m.who === "s" && !mine) { var nm = h("b", null, m.n || "Boa Cinema"); nm.appendChild(h("em", null, " · " + supRole(m.r))); b.appendChild(nm); }
-      b.appendChild(h("span", "tx", m.t)); b.appendChild(h("i", null, cmAgo(m.at)));
-      var near = list.scrollHeight - list.scrollTop - list.clientHeight < 110;
-      if (tyEl) list.insertBefore(b, tyEl); else list.appendChild(b);
-      if (near || mine) toEnd();
+    function teardown() {
+      gone = true; clearInterval(timer); clearTimeout(retryT); window.removeEventListener("online", onNet);
+      try { if (vv) { vv.removeEventListener("resize", fit); vv.removeEventListener("scroll", fit); } } catch (e) {}
     }
     function tick() {
-      if (!document.body.contains(bx)) { clearInterval(timer); return; }
+      if (!document.body.contains(bx)) { teardown(); return; }
       if (document.hidden) return;
       o.fetch(last, function (e, j) {
-        if (e) { if (j && j.gone) clearInterval(timer); return; }
-        if (j && j.gone) { clearInterval(timer); showTyping(false); add({ id: 9e9, who: "sys", t: "This chat has ended.", at: Date.now() }); inw.style.display = "none"; if (o.onData) o.onData({ ended: true }); return; }
+        if (e) { if (j && j.gone) teardown(); return; }
+        if (j && j.gone) { teardown(); showTyping(false); add({ id: 9e9, who: "sys", t: "This chat has ended.", at: Date.now() }); inw.style.display = "none"; if (o.onData) o.onData({ ended: true }); return; }
+        meta(j);
         (j.msgs || []).forEach(add);
         showTyping(!!(j && j.typ));
         if (o.onData) o.onData(j);
-      });
+      }, since);
     }
-    function send() {
-      var v = ta.value.trim(); if (v.length < 1) return;
-      sb.disabled = true;
-      o.send(v, function (e) { sb.disabled = false; if (e) { toast(e.m); return; } ta.value = ""; tick(); });
-    }
-    sb.onclick = send; ta.onkeydown = function (ev) { if (ev.key === "Enter") { ev.preventDefault(); send(); } };
+    function meta(j) { if (!j) return; if (j.me) me = j.me; if (j.rd != null && j.rd !== rd) { rd = j.rd; sched(); } if (j.dv != null) dv = !!j.dv; if (j.ts && j.ts > since) since = j.ts; }
+    // unsent messages from an earlier visit come back and go out when the network allows
+    try { (JSON.parse(localStorage.getItem(qk) || "[]") || []).forEach(function (q) { if (q && q.cid && q.t && !byCid[q.cid]) addLocal({ id: 0, cid: q.cid, who: o.staff ? "s" : "u", n: "", r: "", t: q.t, at: q.at || Date.now(), rt: q.rt || null, ed: 0, dl: 0, su: "", st: q.st === "failed" ? "failed" : "sending" }); }); } catch (e) {}
+    sched();
     timer = setInterval(tick, 2500);
-    return { add: add, tick: tick, input: ta };
+    setTimeout(function () { if (M.some(function (m) { return m.st === "sending"; })) { showBanner(); pump(); } }, 600);
+    return { add: add, tick: tick, input: ta, meta: meta };
   }
   function supPresText(p) {
     if (!p) return ["Away · replies when available", false];
@@ -14933,13 +15494,15 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
             pc.appendChild(act); bx.appendChild(pc);
           }
           var ui = cmChatUI(bx, {
-            staff: false,
-            fetch: function (after, cb) { cmApi("/api/community/sup/msgs", { after: after }, cb); },
-            send: function (t, cb) { cmApi("/api/community/sup/send", { text: t }, cb); },
+            staff: false, qk: "u",
+            fetch: function (after, cb, since) { cmApi("/api/community/sup/msgs", { after: after, since: since }, cb); },
+            send: function (t, cb, x) { cmApi("/api/community/sup/send", { text: t, cid: x && x.cid, rt: x && x.rt }, cb); },
+            edit: function (mid, t, cb) { cmApi("/api/community/sup/edit", { mid: mid, text: t }, cb); },
+            del: function (mid, mode, cb) { cmApi("/api/community/sup/del", { mid: mid, mode: mode }, cb); },
             typing: function () { cmApi("/api/community/sup/typing", {}, function () {}); },
             onData: function (d) { if (d.ended) { hd.status("Chat ended", false); hd.typing(false); return; } var pr = supPresText(d.pres); hd.status(pr[0], pr[1]); hd.typing(!!d.typ); }
           });
-          j.msgs.forEach(ui.add);
+          ui.meta(j); j.msgs.forEach(ui.add);
         });
       }
       start("");
@@ -14985,17 +15548,19 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
           cb.onclick = function () { if (!a1) { a1 = 1; cb.textContent = "Tap again to send a code"; setTimeout(function () { a1 = 0; cb.textContent = "Send supporter code"; }, 3000); return; } cmApi("/api/community/sup/code", { id: id }, function (e2) { if (e2) { toast(e2.m); return; } toast("Code sent in the chat"); ui.tick(); }); };
           act.appendChild(cb);
         }
-        var dl = h("button", "cmbtn", "Close and delete"); dl.type = "button"; var a2 = 0;
+        var dl = h("button", "cmbtn supdel", "Close and delete"); dl.type = "button"; var a2 = 0;
         dl.onclick = function () { if (!a2) { a2 = 1; dl.textContent = "Tap again to delete"; setTimeout(function () { a2 = 0; dl.textContent = "Close and delete"; }, 3000); return; } cmApi("/api/community/sup/close", { id: id }, function (e2) { if (e2) { toast(e2.m); return; } close(); toast("Chat deleted"); }); };
         act.appendChild(dl); bx.appendChild(act);
         var ui = cmChatUI(bx, {
-          staff: true,
-          fetch: function (after, cb) { cmApi("/api/community/sup/thread", { id: id, after: after }, cb); },
-          send: function (t, cb) { cmApi("/api/community/sup/reply", { id: id, text: t }, cb); },
+          staff: true, qk: "t" + id,
+          fetch: function (after, cb, since) { cmApi("/api/community/sup/thread", { id: id, after: after, since: since }, cb); },
+          send: function (t, cb, x) { cmApi("/api/community/sup/reply", { id: id, text: t, cid: x && x.cid, rt: x && x.rt }, cb); },
+          edit: function (mid, t, cb) { cmApi("/api/community/sup/edit", { id: id, mid: mid, text: t }, cb); },
+          del: function (mid, mode, cb) { cmApi("/api/community/sup/del", { id: id, mid: mid, mode: mode }, cb); },
           typing: function () { cmApi("/api/community/sup/typing", { id: id }, function () {}); },
           onData: function (d) { upSt(d); hd.typing(!!d.typ); }
         });
-        j.msgs.forEach(ui.add);
+        ui.meta(j); j.msgs.forEach(ui.add);
       });
     });
   }
@@ -16700,6 +17265,7 @@ $("smclose").onclick = function () {
           var card = h("div", "srv");
           var top = h("div", "srvtop");
           var dot = h("i", "srvdot"); dot.style.background = COL[sv.tier]; dot.style.boxShadow = "0 0 10px " + COL[sv.tier];
+          try { var tl = { g: "Plays in app", y: "May not load", r: "Best in VLC" }[sv.tier] || ""; dot.setAttribute("aria-label", tl); dot.title = tl; dot.setAttribute("role", "img"); } catch (e0) {}
           CUR.servers[si].dot = dot;                     // the player recolours it red while this server is failing
           var tx = h("div", "srvtx");
           tx.appendChild(h("b", null, "SERVER " + sv.n + " · " + sv.label + (sv.last ? " · Last used" : "")));
@@ -16711,7 +17277,7 @@ $("smclose").onclick = function () {
           var note = h("div", "note", "");
           tx.appendChild(note);
           top.appendChild(dot); top.appendChild(tx);
-          var acts = h("div", "srvact"), dlRow0 = null;
+          var acts = h("div", "srvact" + (sd.tor ? " tor" : "")), dlRow0 = null;
           var pb = h("button", "splaybtn", sd.tor ? "Play" : sv.tier === "r" ? "Try" : "Play");
           pb.onclick = function () { if (sd.tor) openMagnet(st); else playStream(st, note); };
           var vb = h("button", sv.tier === "r" ? "splaybtn vlcon" : "splaybtn vlc", "VLC");
@@ -16730,7 +17296,7 @@ $("smclose").onclick = function () {
           if (dlOn()) {
             var del0 = dlEligible(st), dbt = h("button", "splaybtn dlb" + (del0.ok ? "" : " off"), del0.ok ? "Download" : "No download");
             dbt.onclick = function () { if (!del0.ok) { toast(del0.reason); return; } dlAdd(st, sd, CUR); };
-            dlRow0 = h("div", "srvdlrow"); dlRow0.appendChild(dbt);
+            dbt.setAttribute("aria-label", dbt.textContent); dbt.title = dbt.textContent; if (sd.tor) { dlRow0 = h("div", "srvdlrow"); dlRow0.appendChild(dbt); } else acts.appendChild(dbt);
             if (!del0.ok) note.textContent = del0.reason;
           }
           top.appendChild(acts);
