@@ -1378,7 +1378,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-07.151";
+const APP_VERSION = "2026-12-07.153";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 var OFFHTML='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Boa Cinema</title><style>html,body{margin:0;height:100%;background:#0a0a0a;color:#e4e4e7;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}body{display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}b{display:block;font-size:20px;margin:14px 0 6px}p{margin:0 0 20px;color:#a3a3a8}button{border:0;border-radius:999px;padding:12px 28px;font-weight:800;font-size:15px;background:#e50914;color:#fff}.i{font-size:44px}</style></head><body><div><div class="i">&#128268;</div><b>You are offline</b><p>Boa Cinema needs a connection to open for the first time. Your saved downloads will appear here once the app has opened once.</p><button onclick="location.reload()">Retry</button></div><script>addEventListener("online",function(){location.reload()})</script></body></html>';
@@ -7067,9 +7067,12 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
 #player .pctr{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);display:flex;align-items:center;justify-content:center;gap:clamp(40px,12vw,96px);z-index:4;pointer-events:none;transition:opacity .2s}
 #player .pctr .pcb{pointer-events:auto;display:flex;align-items:center;justify-content:center;width:72px;height:72px;padding:0;border:0;border-radius:50%;background:transparent;color:#fff;position:relative;transition:transform .12s,background .12s}
 #player .pcb{position:relative}
-#player .pcb em{position:absolute;left:0;right:0;top:50%;transform:translateY(-46%);text-align:center;font-style:normal;font-size:15px;font-weight:700;color:#fff;pointer-events:none}
+#player .pcb em{position:absolute;left:0;right:0;top:50%;transform:translateY(-44%);text-align:center;font-style:normal;font-size:16px;font-weight:700;color:#fff;pointer-events:none;line-height:1}
 #player.ph-s .pcb em{font-size:12px}
-#player .pctr .pcb svg{width:60px;height:60px;display:block;fill:currentColor}
+#player .pctr .pcb svg{width:60px;height:60px;display:block}
+#player .pctr .pcb.cpl svg{fill:#fff}
+#player .pctr .pcb.cbk svg,#player .pctr .pcb.cfw svg{fill:none!important;stroke:#fff;stroke-width:1.7}
+#player .pctr .pcb.cbk svg *,#player .pctr .pcb.cfw svg *{fill:none}
 #player .pctr .pcb.cpl svg{width:76px;height:76px}
 #player .pctr .pcb.cpl{width:88px;height:88px}
 #player .pctr .pcb:active{transform:scale(.92);background:rgba(255,255,255,.12)}
@@ -7174,6 +7177,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
 .supchat .supm{flex:1 1 auto;min-height:0;max-height:none;overflow-y:auto;overflow-x:hidden;display:flex;flex-direction:column;padding:10px 4px 16px;background:transparent;border-radius:0;gap:0;-webkit-overflow-scrolling:touch;overscroll-behavior:contain}
 .supchat .supr{position:relative;display:flex;width:100%;margin-top:12px;flex:none;contain:layout}
 .supchat .supr.g{margin-top:4px}
+.supchat .supr.me,.supchat .supr.them,.supchat .supr.sys{flex-direction:row;align-items:flex-start;padding:0;text-align:left}
 .supchat .supr.me{justify-content:flex-end}.supchat .supr.them{justify-content:flex-start}.supchat .supr.sys{justify-content:center}
 .supchat .supb{position:relative;max-width:78%;padding:8px 12px 6px;border-radius:18px;font-size:15px;line-height:1.4;color:var(--c-t1);overflow:visible;margin:0}
 .supchat .supr.me .supb{background:#E50914;color:#fff;margin-right:0}
@@ -11981,10 +11985,13 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
         }
         return false;
       }
-      var lastK = -1, rafId = 0;
+      var lastK = -1, rafId = 0, mCount = 0, mT0 = 0;
       function measure() {
         rafId = 0;
         if (!root.isConnected) { teardown(); return; }
+        var nowT = Date.now();
+        if (nowT - mT0 > 1000) { mT0 = nowT; mCount = 0; }
+        if (++mCount > 12) { return; }          // safety: never more than a few layout passes per second
         var w = root.clientWidth || window.innerWidth, hh = root.clientHeight || window.innerHeight;
         root.classList.toggle("pw-s", w < 600); root.classList.toggle("pw-m", w >= 600 && w < 760);
         root.classList.toggle("ph-s", hh <= 340); root.classList.toggle("ph-x", hh <= 300);
@@ -11995,6 +12002,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
         if (w < 600) { while (guard++ < 14 && k < FOLD.length && clash()) { k++; foldUpTo(k); } }
         if (clash()) { try { if (localStorage.getItem("boa_dev") === "1") console.warn("[player] controls still overlap at " + w + "x" + hh); } catch (e) {} }
         try { root.style.setProperty("--sub-lift", (bot.offsetHeight + 12) + "px"); root.style.setProperty("--ptop-h", top.offsetHeight + "px"); } catch (e) {}
+        try { if (mo) mo.takeRecords(); } catch (e) {}     // our own button moves are not changes to react to (this loop froze the phone)
       }
       function sched() { if (!rafId) rafId = requestAnimationFrame(measure); }
       var ro = null, mo = null;
@@ -12005,7 +12013,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
         try { if (window.visualViewport) window.visualViewport.removeEventListener("resize", sched); } catch (e) {}
       }
       try { ro = new ResizeObserver(sched); ro.observe(root); ro.observe(bot); ro.observe(top); } catch (e) {}
-      try { mo = new MutationObserver(sched); mo.observe(row, { childList: true, characterData: true, subtree: true }); mo.observe(tr, { childList: true, characterData: true, subtree: true }); } catch (e) {}
+      try { mo = new MutationObserver(sched); mo.observe(row, { childList: true }); mo.observe(tr, { childList: true }); } catch (e) {}
       window.addEventListener("resize", sched); window.addEventListener("orientationchange", sched);
       document.addEventListener("fullscreenchange", sched); document.addEventListener("webkitfullscreenchange", sched);
       try { if (window.visualViewport) window.visualViewport.addEventListener("resize", sched); } catch (e) {}
