@@ -1378,7 +1378,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-06.147";
+const APP_VERSION = "2026-12-06.148";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 var OFFHTML='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Boa Cinema</title><style>html,body{margin:0;height:100%;background:#0a0a0a;color:#e4e4e7;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}body{display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}b{display:block;font-size:20px;margin:14px 0 6px}p{margin:0 0 20px;color:#a3a3a8}button{border:0;border-radius:999px;padding:12px 28px;font-weight:800;font-size:15px;background:#e50914;color:#fff}.i{font-size:44px}</style></head><body><div><div class="i">&#128268;</div><b>You are offline</b><p>Boa Cinema needs a connection to open for the first time. Your saved downloads will appear here once the app has opened once.</p><button onclick="location.reload()">Retry</button></div><script>addEventListener("online",function(){location.reload()})</script></body></html>';
@@ -3512,7 +3512,7 @@ ${old && okUrl ? `<div class="alt"><a href="${esc(old)}" rel="noopener">Older ph
 <li>Every release is signed with one private key, so a new version can only update the real app.</li>
 <li>Your downloads are kept in the app's own private storage on your phone.</li>
 <li>You can read exactly what we collect in our <a href="/privacy">Privacy Policy</a> and <a href="/terms">Terms</a>.</li>
-${sha ? `<li>Check your file: its SHA-256 should be <code>${sha}</code></li>` : ""}</ul></div>
+</ul></div>
 <div class="card"><h2>Questions</h2>
 <details><summary>Android shows a warning. Is that normal?</summary><p>Yes. Android warns about any app that does not come from the Play Store. Choose <b>Install anyway</b> (or <b>More details &rarr; Install anyway</b> if Play Protect appears). We plan to publish on the Play Store later.</p></details>
 <details><summary>How do I update?</summary><p>Come back to this page, download the newest file and install it over the old one. Your downloads and settings stay.</p></details>
@@ -6596,7 +6596,7 @@ html.xmas #profiles h1{margin-bottom:34px}
 #player .plockhint{background:rgba(255,255,255,.12);border:1px solid rgba(255,255,255,.22);-webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px)}
 #player .phud{background:linear-gradient(135deg,rgba(255,255,255,.17),rgba(255,255,255,.08));border:1px solid rgba(255,255,255,.22);border-radius:26px;padding:11px 18px;box-shadow:none;-webkit-backdrop-filter:blur(20px);backdrop-filter:blur(20px)}
 #player .phud svg{color:#fff}
-#player .pgauge{position:absolute;top:50%;transform:translateY(-50%);z-index:4;width:46px;height:min(40vh,200px);min-height:140px;box-sizing:border-box;padding:12px 0;border-radius:26px;display:flex;flex-direction:column;align-items:center;background:linear-gradient(135deg,rgba(255,255,255,.17),rgba(255,255,255,.08));border:1px solid rgba(255,255,255,.22);-webkit-backdrop-filter:blur(20px);backdrop-filter:blur(20px);opacity:0;pointer-events:none;transition:opacity .16s ease}
+#player .pgauge{position:absolute;top:calc(var(--sat) + 64px);bottom:176px;margin:auto 0;z-index:4;width:46px;height:200px;max-height:calc(100% - var(--sat) - 240px);min-height:110px;box-sizing:border-box;padding:12px 0;border-radius:26px;display:flex;flex-direction:column;align-items:center;background:linear-gradient(135deg,rgba(255,255,255,.17),rgba(255,255,255,.08));border:1px solid rgba(255,255,255,.22);-webkit-backdrop-filter:blur(20px);backdrop-filter:blur(20px);opacity:0;pointer-events:none;transition:opacity .16s ease}
 #player .pgauge.gl{left:max(14px,env(safe-area-inset-left,0px))}
 #player .pgauge.gr{right:max(14px,env(safe-area-inset-right,0px))}
 #player.rot .pgauge.gl{left:max(14px,var(--sat))}
