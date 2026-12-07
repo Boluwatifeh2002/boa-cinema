@@ -1132,8 +1132,193 @@ function nativeClient(url, request) {
     return /Odyssey|BoaNative|VLC\/|ExoPlayer|libmpv|media_kit|Dart\//i.test(ua);
   } catch (e) { return false; }
 }
+// ---- Stream health (Prompt C): self-steering Server 1 / Server 2 ----
+// Torrent / Torrentio streams stay hidden everywhere while this is false. Flip to true to bring them back.
+const TORRENT_STREAM_AVAILABLE = false;
+const isTorrentStream = (x) => {
+  if (!x || typeof x !== "object") return false;
+  const u = String(x.url || ""), p = String(x.provider || x.name || "");
+  return /^magnet:/i.test(u) || !!x.infoHash || !!x.tor || /torrentio/i.test(p) || /torrentio/i.test(u) || /torrent bridge/i.test(p);
+};
+const SH_TTL = 900000, SH_FLAP = 600000, SH_RANK = { fast: 0, ok: 1, slow: 2, bad: 3 };
+const SH = new Map(), SH_DEAD = new Map();
+let shLoadedAt = 0, shDirty = false, shPutAt = 0;
+const shKey = (v) => String(v || "").toLowerCase().replace(/[^a-z0-9 ._-]/g, "").trim().slice(0, 40);
+function shPrune(now) {
+  for (const [k, r] of SH) if (now - r.last > SH_TTL) SH.delete(k);
+  for (const [k, t] of SH_DEAD) if (now - t > 6 * 3600000) SH_DEAD.delete(k);
+  while (SH_DEAD.size > 300) SH_DEAD.delete(SH_DEAD.keys().next().value);
+}
+function shCompute(r, now) {
+  r.f = r.f.filter((t) => now - t < SH_TTL);
+  let st = "ok";
+  if (r.f.length >= 2 || (r.f.length >= 1 && !r.ok)) st = "bad";
+  else if (r.ttff > 7000) st = "slow";
+  else if (r.ttff > 0 && r.ttff < 2500 && r.ok >= 2) st = "fast";
+  return st;
+}
+// returns true when the visible state changed
+function shNote(prov, outcome, ttff, now) {
+  const k = shKey(prov);
+  if (!k) return false;
+  now = now || Date.now();
+  let r = SH.get(k);
+  if (!r) { r = { ok: 0, f: [], ttff: 0, st: "ok", stAt: 0, last: now }; SH.set(k, r); }
+  r.last = now;
+  if (outcome === "success") {
+    r.ok++;
+    const t = Math.max(0, Math.min(60000, Number(ttff) || 0));
+    if (t) r.ttff = r.ttff ? Math.round(r.ttff * 0.6 + t * 0.4) : t;
+  } else {
+    r.f.push(now);
+    if (r.f.length > 8) r.f.shift();
+  }
+  const ns = shCompute(r, now);
+  if (ns === r.st) return false;
+  // anti-flap: a better state only replaces a worse one after the 10-minute cooldown
+  if (SH_RANK[ns] < SH_RANK[r.st] && now - r.stAt < SH_FLAP) return false;
+  r.st = ns; r.stAt = now;
+  return true;
+}
+async function shWarm(env) {
+  const now = Date.now();
+  if (now - shLoadedAt < 20000) return;
+  shLoadedAt = now;
+  shPrune(now);
+  try {
+    const raw = env && env.BOT_USERS && (await env.BOT_USERS.get("sh:v1"));
+    if (!raw) return;
+    const j = JSON.parse(raw);
+    for (const k in (j.p || {})) {
+      const o = j.p[k], mine = SH.get(k);
+      if (o && now - o.last < SH_TTL && (!mine || o.last > mine.last)) SH.set(k, { ok: o.ok | 0, f: (o.f || []).slice(-8), ttff: o.ttff | 0, st: o.st in SH_RANK ? o.st : "ok", stAt: o.stAt | 0, last: o.last | 0 });
+    }
+    for (const u of (j.d || [])) if (typeof u === "string") SH_DEAD.set(u, now);
+  } catch (e) { /* health is best effort */ }
+}
+async function shFlush(env, force) {
+  const now = Date.now();
+  if (!shDirty || (!force && now - shPutAt < 5000)) return;     // at most one KV write per 5 s, whatever the traffic
+  shDirty = false; shPutAt = now;
+  const p = {};
+  for (const [k, r] of SH) if (now - r.last < SH_TTL && (r.f.length || r.st !== "ok")) p[k] = r;
+  try { await env.BOT_USERS.put("sh:v1", JSON.stringify({ p, d: [...SH_DEAD.keys()].slice(-200) }), { expirationTtl: 900 }); } catch (e) { /* ignore */ }
+}
+const shHits = new Map();
+function shLimited(ip) {
+  const now = Date.now(), h = shHits.get(ip);
+  if (!h || now - h[1] > 60000) { shHits.set(ip, [1, now]); if (shHits.size > 2000) shHits.delete(shHits.keys().next().value); return false; }
+  return ++h[0] > 40;
+}
+function shView() {
+  const now = Date.now(), p = {};
+  for (const [k, r] of SH) if (now - r.last < SH_TTL) p[k] = { st: r.st, ttff: r.ttff, ok: r.ok, f: r.f.length };
+  return { p };
+}
+// "fast" | "ok" | "slow" | "bad" for a stream (a probed-dead exact link counts as bad)
+function shStateOf(x) {
+  if (!x || typeof x !== "object") return "ok";
+  if (x.url && SH_DEAD.has(String(x.url))) return "bad";
+  const r = SH.get(shKey(x.provider || ""));
+  return r && Date.now() - r.last < SH_TTL ? r.st : "ok";
+}
+async function streamHealthHandle(request, url, env, ctx) {
+  const J = (o, s) => new Response(JSON.stringify(o), { status: s || 200, headers: { "content-type": "application/json", "cache-control": "no-store", "access-control-allow-origin": "*" } });
+  const ip = request.headers.get("cf-connecting-ip") || (request.headers.get("x-forwarded-for") || "").split(",")[0].trim() || "?";
+  await shWarm(env);
+  shLazyCron(env, ctx);
+  if (request.method === "GET") {
+    if (url.searchParams.get("run") === "1") {
+      const key = String(env.CRON_KEY || env.ADMIN_KEY || "");
+      if (!key || request.headers.get("x-admin-key") !== key) return J({ error: "forbidden" }, 403);
+      return J(await shCron(env, ctx, true));
+    }
+    return J(Object.assign(shView(), { last: SHC.at, probed: SHC.n, dead: SH_DEAD.size }));
+  }
+  if (request.method !== "POST") return J({ error: "method" }, 405);
+  if (shLimited(ip)) return J({ ok: true, skipped: "rate" }, 200);
+  let b;
+  try { b = await request.json(); } catch (e) { return J({ error: "bad json" }, 400); }
+  const outcome = String((b && b.outcome) || "");
+  const sid = shKey(b && b.serverId);
+  if (!sid || (outcome !== "success" && outcome !== "timeout" && outcome !== "error")) return J({ error: "bad input" }, 400);
+  const changed = shNote(sid, outcome, Number(b.ttffMs) || 0);
+  // KV is only written on a failure or when a server's state changed (and never more than once per 5 s)
+  if (outcome !== "success" || changed) { shDirty = true; const w = shFlush(env, false); if (ctx && ctx.waitUntil) ctx.waitUntil(w); }
+  const r = SH.get(sid);
+  return J({ ok: true, st: r ? r.st : "ok" });
+}
+// ---- scheduled probe of the top trending titles ----
+const SHC = { at: 0, running: false, n: 0, alerted: new Map() };
+async function shProbe(u, headers) {
+  const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), 8000);
+  try {
+    const h = Object.assign({}, headers || {}, { Range: "bytes=0-1024" });
+    const r = await fetch(u, { headers: h, signal: ctl.signal, redirect: "follow" });
+    try { r.body && r.body.cancel(); } catch (e) { /* ignore */ }
+    return { ok: r.status === 200 || r.status === 206, code: r.status };
+  } catch (e) {
+    return { ok: false, code: 0 };
+  } finally { clearTimeout(t); }
+}
+async function shCron(env, ctx, force) {
+  const now = Date.now();
+  if (SHC.running || (!force && now - SHC.at < 25 * 60000)) return { skipped: true };
+  SHC.running = true; SHC.at = now; SHC.n = 0;
+  const report = { checked: 0, dead: 0, alerts: 0 };
+  try {
+    await shWarm(env);
+    const items = [];
+    for (const mt of ["movie", "tv"]) {
+      try {
+        const d = await tmdb(env, "/trending/" + mt + "/week");
+        for (const x of (d.results || []).slice(0, 10)) items.push({ mt, id: x.id, title: x.title || x.name || String(x.id) });
+      } catch (e) { /* TMDB hiccup: probe what we have */ }
+    }
+    const started = Date.now();
+    let idx = 0;
+    const worker = async () => {
+      while (idx < items.length && Date.now() - started < 40000) {
+        const it = items[idx++];
+        try {
+          const job = await streamsFor(env, ctx, it.id, it.mt, 1, 1, false);
+          if (!job.fin) { let tm; await Promise.race([job.done, new Promise((r) => { tm = setTimeout(r, 12000); })]); clearTimeout(tm); }
+          const ol = await originalLang(env, it.mt, it.id).catch(() => "en");
+          const list = rankStreams((job.bag || []).slice(), ol, false).filter((x) => x && /^https?:\/\//i.test(String(x.url || "")));
+          if (!list.length) continue;
+          report.checked++; SHC.n++;
+          const prim = list[0], res = await shProbe(prim.url, prim.headers);
+          if (res.ok) { shNote(prim.provider, "success", 0, Date.now()); continue; }
+          report.dead++;
+          SH_DEAD.set(String(prim.url), Date.now());
+          shNote(prim.provider, "error", 0, Date.now()); shDirty = true;
+          const ak = it.mt + ":" + it.id, last = SHC.alerted.get(ak) || 0;
+          if (Date.now() - last > 6 * 3600000) {            // admin is told once per title per 6 h, and only when the PRIMARY source fails
+            SHC.alerted.set(ak, Date.now());
+            if (SHC.alerted.size > 200) SHC.alerted.delete(SHC.alerted.keys().next().value);
+            const chat = ownerIds(env)[0];
+            if (chat && env.BOT_TOKEN) {
+              report.alerts++;
+              await tg(env, "sendMessage", { chat_id: chat, text: "⚠️ Boa Cinema: primary stream is down\n\n" + it.title + " (" + it.mt + ")\nServer: " + (prim.provider || "unknown") + "\nStatus: " + (res.code || "no response") + "\n\nBackups are still available; Server 1 will be switched automatically." }).catch(() => {});
+            }
+          }
+        } catch (e) { /* one title never stops the run */ }
+      }
+    };
+    await Promise.all([worker(), worker()]);
+    await shFlush(env, true);
+  } finally { SHC.running = false; }
+  return report;
+}
+function shLazyCron(env, ctx) {                                   // hosts without cron triggers (Render) still get the probe, at most every 30 min
+  if (SHC.running || Date.now() - SHC.at < 30 * 60000 || !ctx || !ctx.waitUntil || !(env.TMDB_KEY || env.BOT_USERS)) return;
+  ctx.waitUntil(shCron(env, ctx, true).catch(() => {}));
+}
+// ---- end stream health ----
+
 function rankStreams(list, ol, native) {
   if (!Array.isArray(list)) return list;
+  if (!TORRENT_STREAM_AVAILABLE) list = list.filter((x) => !isTorrentStream(x));
   const o = String(ol || "en").toLowerCase();
   const rows = list.map((x, i) => {
     if (!x || typeof x !== "object") return { x, i, k: [9, 9, i] };
@@ -1148,9 +1333,12 @@ function rankStreams(list, ol, native) {
     if (cf.flags.length) y.cf = cf.flags; else delete y.cf;
     // browser-playable first (H.264 / AAC / .m3u8 / .mp4 ahead of unknown, both ahead of HEVC / AC3 / DTS / MKV / MPD), then the language rank, then arrival order
     const tier = native ? 0 : cf.flags.length ? 2 + Math.min(cf.flags.length, 3) / 10 : cf.safe ? 0 : 1;
-    return { x: y, i, k: [tier, lr, i] };
+    // live health: a provider that is failing sinks below working ones, a quick one rises (same language rank, same playability tier)
+    const hs = shStateOf(x);
+    if (hs !== "ok") y.hs = hs; else delete y.hs;
+    return { x: y, i, k: [tier + (hs === "bad" ? 0.5 : 0), lr, SH_RANK[hs], i] };
   });
-  rows.sort((a, b) => a.k[0] - b.k[0] || a.k[1] - b.k[1] || a.k[2] - b.k[2]);
+  rows.sort((a, b) => a.k[0] - b.k[0] || a.k[1] - b.k[1] || a.k[2] - b.k[2] || a.k[3] - b.k[3]);
   return rows.map((r) => r.x);
 }
 
@@ -1190,14 +1378,15 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-06.141";
+const APP_VERSION = "2026-12-06.146";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
-self.addEventListener("install",function(e){self.skipWaiting();});
+var OFFHTML='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Boa Cinema</title><style>html,body{margin:0;height:100%;background:#0a0a0a;color:#e4e4e7;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}body{display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}b{display:block;font-size:20px;margin:14px 0 6px}p{margin:0 0 20px;color:#a3a3a8}button{border:0;border-radius:999px;padding:12px 28px;font-weight:800;font-size:15px;background:#e50914;color:#fff}.i{font-size:44px}</style></head><body><div><div class="i">&#128268;</div><b>You are offline</b><p>Boa Cinema needs a connection to open for the first time. Your saved downloads will appear here once the app has opened once.</p><button onclick="location.reload()">Retry</button></div><script>addEventListener("online",function(){location.reload()})</script></body></html>';
+self.addEventListener("install",function(e){self.skipWaiting();e.waitUntil(caches.open(V).then(function(ca){return fetch("/app",{cache:"reload"}).then(function(r){if(r&&r.ok)return ca.put("/app",r);}).catch(function(){});}).catch(function(){}));});
 self.addEventListener("push",function(e){
   var gen=function(){return fetch("/api/auth/updates",{cache:"no-store"}).then(function(r){return r.json();}).then(function(j){var u=(j&&j.list&&j.list[0])||{};return {t:u.t||"New on Boa Cinema",b:u.b||"Tap to see what is new.",u:u.mt&&u.i?"/?id="+u.i+"&type="+u.mt:"/",g:"boa-upd"};}).catch(function(){return {t:"New on Boa Cinema",b:"Tap to see what is new.",u:"/",g:"boa-upd"};});};
-  var peek=function(){return self.registration.pushManager.getSubscription().then(function(sb){if(!sb)return null;return fetch("/api/auth/push/peek",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({ep:sb.endpoint}),cache:"no-store"}).then(function(r){return r.json();}).then(function(j){return j&&j.t?{t:j.t,b:j.b,u:j.u||"/?cm=1",g:"boa-cm"}:null;});}).catch(function(){return null;});};
-  e.waitUntil(peek().then(function(m){return m||gen();}).then(function(m){return self.registration.showNotification(m.t,{body:m.b,icon:"/icon-192.png",badge:"/icon-192.png",tag:m.g,renotify:m.g==="boa-cm",data:{u:m.u}});}));
+  var peek=function(){return self.registration.pushManager.getSubscription().then(function(sb){if(!sb)return null;return fetch("/api/auth/push/peek",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({ep:sb.endpoint}),cache:"no-store"}).then(function(r){return r.json();}).then(function(j){return j&&j.t?{t:j.t,b:j.b,u:j.u||"/?cm=1",g:/sup=1/.test(j.u||"")?"boa-sup":"boa-cm"}:null;});}).catch(function(){return null;});};
+  e.waitUntil(peek().then(function(m){return m||gen();}).then(function(m){return self.registration.showNotification(m.t,{body:m.b,icon:"/icon-192.png",badge:"/icon-192.png",tag:m.g,renotify:m.g==="boa-cm"||m.g==="boa-sup",data:{u:m.u}});}));
 });
 self.addEventListener("notificationclick",function(e){
   e.notification.close();
@@ -1305,7 +1494,7 @@ self.addEventListener("fetch",function(e){
     e.respondWith(fetch(r).then(function(res){
       if(u.pathname==="/"||u.pathname==="/app"){var c=res.clone();caches.open(V).then(function(ca){ca.put("/app",c);});}
       return res;
-    }).catch(function(){return caches.match("/app").then(function(m){return m||new Response("You are offline. Open Boa Cinema again when you have a connection.",{status:503,headers:{"content-type":"text/plain"}});});}));
+    }).catch(function(){return caches.match("/app").then(function(m){return m||caches.match("/").then(function(m2){return m2||new Response(OFFHTML,{status:200,headers:{"content-type":"text/html; charset=utf-8"}});});});}));
     return;
   }
   if(u.hostname==="image.tmdb.org"){
@@ -1671,7 +1860,9 @@ async function bridgeResolve(env, magnet) {
 // VAST ADS: tag is kept in KV (cfg:ads); the Worker fetches + parses VAST (wrappers included) so the browser never needs CORS access
 // ============================================================================
 // HilltopAds VAST: lock = seconds a pre-roll cannot be skipped (the video starts after it), skip = seconds before a mid-roll skip button unlocks
-const ADS_DEFAULT = { on: false, tag: "", midTag: "", pre: true, mid: true, lock: 15, skip: 15, view: 5, movie: [30, 45], tv: [30, 45] };
+// backupTag = second VAST tag tried when the first has no fill / times out; gap = minimum seconds between two ads for one viewer (20 min);
+// midEvery = -1 keeps the 30-45 min windows, 0 = no mid-roll, >0 = one mid-roll after that many seconds of watch time; blocked = advertiser domains never shown; webview = also allow in-app / Telegram webviews
+const ADS_DEFAULT = { on: false, tag: "", midTag: "", backupTag: "", pre: true, mid: true, lock: 10, skip: 10, view: 5, gap: 1200, midEvery: -1, blocked: [], webview: false, movie: [30, 45], tv: [30, 45] };
 async function getAds(env) {
   let c = {};
   try { if (env.BOT_USERS) c = JSON.parse((await env.BOT_USERS.get("cfg:ads")) || "{}") || {}; } catch (e) {}
@@ -1681,10 +1872,13 @@ async function getAds(env) {
 function adNum(v, lo, hi, d) { const n = Number(v); return isFinite(n) ? Math.max(lo, Math.min(hi, n)) : d; }
 function cleanAds(b) {
   const tag = String(b.tag || "").trim(), midTag = String(b.midTag || "").trim();
+  const backupTag = String(b.backupTag || "").trim();
   const ok = (u) => !u || /^https:\/\/[^\s"'<>]{8,2000}$/i.test(u);
-  if (!ok(tag) || !ok(midTag)) return null;
+  if (!ok(tag) || !ok(midTag) || !ok(backupTag)) return null;
+  const blocked = (Array.isArray(b.blocked) ? b.blocked : String(b.blocked || "").split(/[\s,]+/)).map((d) => String(d || "").toLowerCase().replace(/^https?:\/\//, "").replace(/\/.*$/, "").replace(/^\.+/, "")).filter((d) => /^[a-z0-9][a-z0-9.-]{2,80}$/.test(d)).slice(0, 60);
+  const me = b.midEvery === "" || b.midEvery == null ? -1 : adNum(b.midEvery, 0, 14400, -1);
   const rng = (a, d) => { const x = adNum(a && a[0], 30, 45, d[0]), y = adNum(a && a[1], 30, 45, d[1]); return [Math.min(x, y), Math.max(x, y)]; };   // mid-roll window: 30-45 minutes of active watch time
-  return { on: !!b.on, tag, midTag, pre: b.pre !== false, mid: b.mid !== false, lock: adNum(b.lock, 0, 60, 15), skip: adNum(b.skip, 0, 60, 15), view: adNum(b.view, 0, 30, 5), movie: rng(b.movie, [30, 45]), tv: rng(b.tv, [30, 45]) };
+  return { on: !!b.on, tag, midTag, backupTag, blocked, webview: !!b.webview, gap: adNum(b.gap, 0, 86400, 1200), midEvery: me, pre: b.pre !== false, mid: b.mid !== false, lock: adNum(b.lock, 0, 60, 10), skip: adNum(b.skip, 0, 60, 10), view: adNum(b.view, 0, 30, 5), movie: rng(b.movie, [30, 45]), tv: rng(b.tv, [30, 45]) };
 }
 // Effective VAST tag: the Ads tab tag if set, else the optional HilltopAds template from Integrations with its zone id filled in. No API key is ever added to an ad request.
 function adTagFor(a, ic, kind) {
@@ -1702,12 +1896,18 @@ function adMacros(tag, request) {
     .replace(/\[IP\]|\{\{?IP\}?\}/gi, encodeURIComponent(ip))
     .replace(/\[UA\]|\{\{?UA\}?\}/gi, encodeURIComponent(ua));
 }
+// advertiser-domain block list: a host matches itself and any sub-domain of it
+function adBlockedUrl(u, list) {
+  let h = ""; try { h = new URL(u).hostname.toLowerCase(); } catch (e) { return true; }
+  for (const d of list || []) { const x = String(d || "").toLowerCase().replace(/^\.+/, ""); if (x && (h === x || h.endsWith("." + x))) return true; }
+  return false;
+}
 function xmlText(v) { return String(v || "").replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1").replace(/&amp;/g, "&").trim(); }
 function xmlAttr(attrs, name) { const m = new RegExp(name + '\\s*=\\s*"([^"]*)"', "i").exec(attrs || ""); return m ? m[1] : ""; }
 function vastSecs(t) { const m = /(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(t || ""); return m ? +m[1] * 3600 + +m[2] * 60 + +m[3] : 0; }
 async function fetchVast(tag, request, depth, acc, dl) {
   acc = acc || { imp: [], trk: {}, click: [], clickTrk: [] };
-  dl = dl || Date.now() + 3800;          // one 3.8 s budget for the whole tag, wrappers included: an ad never stalls the movie
+  dl = dl || Date.now() + 3000;          // one strict 3 s budget for the whole tag, wrappers included: an ad never stalls the movie
   const ip = (request && (request.headers.get("cf-connecting-ip") || (request.headers.get("x-forwarded-for") || "").split(",")[0].trim())) || "";
   const headers = { accept: "application/xml,text/xml,*/*", "user-agent": (request && request.headers.get("user-agent")) || "Mozilla/5.0" };
   if (ip) headers["x-forwarded-for"] = ip;
@@ -1715,7 +1915,7 @@ async function fetchVast(tag, request, depth, acc, dl) {
   if (!r.ok) throw new Error("ad server answered " + r.status);
   let xml = await r.text();
   if (xml.length > 600000) throw new Error("VAST too large");
-  if (!/<VAST\b/i.test(xml)) throw new Error("not a VAST response");
+  if (!/<VAST\b/i.test(xml) || !/<\/VAST>/i.test(xml)) throw new Error("not a VAST response");
   const ad1 = /<Ad\b[\s\S]*?<\/Ad>/i.exec(xml);       // only the FIRST ad is used: pixels of ads that never play must never fire
   if (!ad1) throw new Error("NoAds");
   xml = ad1[0];
@@ -1738,6 +1938,7 @@ async function fetchVast(tag, request, depth, acc, dl) {
   const wrap = /<VASTAdTagURI\b[^>]*>([\s\S]*?)<\/VASTAdTagURI>/i.exec(xml);
   if (wrap) {
     if (depth >= 4) throw new Error("too many wrapper redirects");
+    if (adBlockedUrl(xmlText(wrap[1]), acc.bl)) throw new Error("blocked advertiser");
     return fetchVast(xmlText(wrap[1]), request, depth + 1, acc, dl);
   }
   const files = [];
@@ -1747,13 +1948,15 @@ async function fetchVast(tag, request, depth, acc, dl) {
     let u = xmlText(m[2]);
     if (!/^https?:/i.test(u) || !(/^video\/(mp4|webm)/i.test(type) || (!type && /\.(mp4|m4v|webm)(\?|$)/i.test(u)))) continue;
     u = u.replace(/^http:/i, "https:");
+    if (acc.bl && acc.bl.length && adBlockedUrl(u, acc.bl)) continue;
     files.push({ url: u, type: type || "video/mp4", w: Number(xmlAttr(m[1], "width")) || 0 });
   }
-  if (!files.length) throw new Error("no playable video file in the ad (needs MP4 or WebM)");
+  if (!files.length) throw new Error("no playable video file in the ad (needs MP4 or WebM, or the advertiser is blocked)");
   files.sort((a, b) => Math.abs((a.w || 640) - 640) - Math.abs((b.w || 640) - 640) + ((/mp4/i.test(b.type) ? 1 : 0) - (/mp4/i.test(a.type) ? 1 : 0)) * 1000);
   const dur = /<Duration>\s*([\d:.]+)\s*<\/Duration>/i.exec(xml);
   const click = /<ClickThrough\b[^>]*>([\s\S]*?)<\/ClickThrough>/i.exec(xml);
   const so = /<Linear\b[^>]*\bskipoffset\s*=\s*"([^"]*)"/i.exec(xml);
+  if (click && acc.bl && acc.bl.length && adBlockedUrl(xmlText(click[1]), acc.bl)) throw new Error("blocked advertiser");
   return {
     skipoff: so ? so[1].slice(0, 20) : "", prog: (acc.prog || []).slice(0, 12),
     media: files[0].url, type: files[0].type, duration: vastSecs(dur && dur[1]),
@@ -2043,6 +2246,8 @@ async function communityApi0(path, body, env, uid, ctx, request) {
     };
     const thOf = async () => DB.prepare("SELECT * FROM sup_threads WHERE uid = ?").bind(uid).first();
     const presOf = async () => { const p = await DB.prepare("SELECT n, r, at FROM sup_pres ORDER BY at DESC LIMIT 1").first(); return p ? { n: p.n, r: p.r, age: Date.now() - p.at } : null; };
+    // the user polls this thread every few seconds while the chat is open: if they did in the last 20 s they see the reply live, so no push
+    const supWatching = (th) => !!th && Date.now() - (th.ul || 0) < 20000;
     const seenU = async (th) => { if (Date.now() - th.ul > 6000) await DB.prepare("UPDATE sup_threads SET ul = ? WHERE id = ?").bind(Date.now(), th.id).run(); };
     const link = /^https:\/\//i.test(String(env.SUPPORT_LINK || "")) ? String(env.SUPPORT_LINK) : "";
     const cleanT = (t) => String(t || "").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, "").trim().slice(0, 500);
@@ -2064,6 +2269,7 @@ async function communityApi0(path, body, env, uid, ctx, request) {
         await supNotifyStaff(th.id, topic, me.name, mid);
       }
       await DB.prepare("UPDATE sup_threads SET uun = 0 WHERE id = ?").bind(th.id).run(); await seenU(th);
+      await DB.prepare("UPDATE cnotif SET seen = 1 WHERE uid = ? AND kind = 'support' AND seen = 0").bind(uid).run();   // opened the chat: no stale alerts
       const ms = ((await DB.prepare("SELECT * FROM sup_msgs WHERE th = ? ORDER BY id ASC LIMIT 300").bind(th.id).all()).results || []).map(supOut);
       return J({ th: { id: th.id, topic: th.topic, label: TOPICS[th.topic] || "Support" }, msgs: ms, link: th.topic === "donate" ? link : "", pres: await presOf() });
     }
@@ -2075,7 +2281,7 @@ async function communityApi0(path, body, env, uid, ctx, request) {
       const th = await thOf(); if (!th) return J({ gone: true });
       const after = parseInt(body.after, 10) || 0;
       const ms = ((await DB.prepare("SELECT * FROM sup_msgs WHERE th = ? AND id > ? ORDER BY id ASC LIMIT 100").bind(th.id, after).all()).results || []).map(supOut);
-      if (ms.length) await DB.prepare("UPDATE sup_threads SET uun = 0 WHERE id = ?").bind(th.id).run();
+      if (ms.length) { await DB.prepare("UPDATE sup_threads SET uun = 0 WHERE id = ?").bind(th.id).run(); await DB.prepare("UPDATE cnotif SET seen = 1 WHERE uid = ? AND kind = 'support' AND seen = 0").bind(uid).run(); }
       await seenU(th);
       return J({ msgs: ms, typ: Date.now() - th.st < 6000 ? { n: th.sn || "Support" } : null, pres: await presOf() });
     }
@@ -2125,7 +2331,7 @@ async function communityApi0(path, body, env, uid, ctx, request) {
       if (!th) return J({ error: "That chat has ended." }, 404);
       const mid = await supMsg(th.id, "s", me.name, cmRoleTag(env, me.email) || "staff", "To support Boa Cinema directly, please pay: " + pi + " After you pay, send your name here and I will send your supporter code.");
       await DB.prepare("UPDATE sup_threads SET last = ?, sun = 0, uun = 1 WHERE id = ?").bind(Date.now(), th.id).run();
-      await cmNotify(env, th.uid, "support", uid, me.name, mid, "sent you the payment details");
+      if (!supWatching(th)) await cmNotify(env, th.uid, "support", uid, me.name, mid, "sent you the payment details");
       return J({ ok: true, id: mid });
     }
     if (sub === "sup/reply" || sub === "sup/code") {
@@ -2144,7 +2350,7 @@ async function communityApi0(path, body, env, uid, ctx, request) {
       }
       const mid = await supMsg(th.id, "s", me.name, cmRoleTag(env, me.email) || "staff", text);
       await DB.prepare("UPDATE sup_threads SET last = ?, sun = 0, uun = 1 WHERE id = ?").bind(Date.now(), th.id).run();
-      await cmNotify(env, th.uid, "support", uid, me.name, mid, sub === "sup/code" ? "sent you your supporter code" : "replied in Support chat");
+      if (!supWatching(th)) await cmNotify(env, th.uid, "support", uid, me.name, mid, sub === "sup/code" ? "sent you your supporter code" : "replied in Support chat");
       return J({ ok: true, id: mid });
     }
     return J({ error: "Not found" }, 404);
@@ -2694,6 +2900,7 @@ async function authHandle(request, url, env, ctx) {
       const c = await env.DB.prepare("SELECT COUNT(*) AS n FROM cnotif WHERE uid = ? AND seen = 0").bind(sb.uid).first();
       if (!n) return authJson({ none: 1 });
       const more = c.n > 1 ? " (+" + (c.n - 1) + " more)" : "";
+      if (n.kind === "support") return authJson({ t: "Boa Cinema Support", b: n.an + " " + n.txt + more, u: "/?sup=1", n: c.n });
       return authJson({ t: "Boa Cinema Community", b: (n.kind === "request" ? "" : n.an + " ") + n.txt + more, u: "/?cm=1", n: c.n });
     }
     // Like / Love counts are public to read (a signed-in viewer also gets their own pick)
@@ -2852,12 +3059,14 @@ async function authHandle(request, url, env, ctx) {
         const rows = await roster(p.code);
         let live = rows.filter((r) => now - r.seen < ALIVE);
         if (!live.some((r) => r.uid === you)) live = live.concat(rows.filter((r) => r.uid === you));
-        const exp = p.playing ? p.pos + (now - p.t) / 1000 : p.pos;
+        const nowV = Date.now();
+        const exp = p.playing ? p.pos + (nowV - p.t) / 1000 : p.pos;
         return {
+          rev: p.t, now: nowV,
           code: p.code, ended: p.ended === 1, media: JSON.parse(p.media), host: p.host === you,
           count: live.length, max: MAXP,
           members: live.map((r) => ({ name: r.name, host: r.uid === p.host, you: r.uid === you })),
-          state: { pos: Math.max(0, Math.round(exp * 10) / 10), playing: p.playing === 1 },
+          state: { pos: Math.max(0, Math.round(exp * 100) / 100), playing: p.playing === 1, t: p.t },
         };
       };
       const getParty = async (code) => {
@@ -2959,12 +3168,23 @@ async function authHandle(request, url, env, ctx) {
           const media = mediaOf(body.media);
           const exp = cur.playing ? cur.pos + (now - cur.t) / 1000 : cur.pos;
           const mj = media ? JSON.stringify(media) : cur.media;
-          if (Number.isFinite(pos) && pos >= 0 && (playing !== cur.playing || Math.abs(pos - exp) > 2.5 || now - cur.t > 30000 || mj !== cur.media)) {
+          if (Number.isFinite(pos) && pos >= 0 && (playing !== cur.playing || Math.abs(pos - exp) > 1.2 || now - cur.t > 20000 || mj !== cur.media)) {
             writes.push(env.DB.prepare("UPDATE parties SET pos = ?, playing = ?, t = ?, media = ? WHERE code = ?").bind(pos, playing, now, mj, code));
             cur = { ...cur, pos: pos, playing: playing, t: now, media: mj };
           }
         }
         if (writes.length) await env.DB.batch(writes);
+        // Guests hold the request open (up to 8 s) and get the answer the moment the host's state changes: play / pause / seek reach everyone in well under a second.
+        const waitMs = Math.min(8000, Math.max(0, Number(body.wait) || 0));
+        if (cur.host !== uid && waitMs > 0 && body.since != null && Number(body.since) === cur.t) {
+          const t0 = Date.now();
+          while (Date.now() - t0 < waitMs) {
+            await new Promise((r) => setTimeout(r, 400));
+            const q = await env.DB.prepare("SELECT code, host, media, pos, playing, t, created, ended FROM parties WHERE code = ?").bind(code).first();
+            if (!q) break;
+            if (q.ended === 1 || q.t !== cur.t || q.host !== cur.host || q.media !== cur.media) { cur = q; break; }
+          }
+        }
         const out = await view(cur, uid);
         if (!rows.some((r) => r.uid === uid)) out.ended = true;
         return authJson(out);
@@ -4653,10 +4873,12 @@ async function handleApi(url, env, request, ctx) {
           const job = await streamsFor(env, ctx, id, media, s, e, fresh, joinJob);
           await jobWait(job, since, 2500);
           const ol = await originalLang(env, media, id);
+          await shWarm(env);
           return send({ streams: await signStreamSubs(env, rankStreams(job.bag.slice(), ol, nativeClient(url, request))), n: job.bag.length, done: job.fin, ol, src: job.src || "", age: job.age || 0 }, 200, "no-store");
         }
         const streams = await fetchPluginStreams(env, id, media, s, e, fresh, ctx);
         const ol2 = await originalLang(env, media, id);
+        await shWarm(env);
         return send(Array.isArray(streams) ? await signStreamSubs(env, rankStreams(streams, ol2, nativeClient(url, request))) : [], 200, "no-store");
       } catch (err) {
         console.error("Plugin fetch error:", err.message);
@@ -4714,14 +4936,23 @@ async function handleApi(url, env, request, ctx) {
     }
     if (path === "/api/ads/config") {
       const a = await getAds(env), ic = await integGet(env, "ads");
-      return send({ on: !!((a.on || ic) && adTagFor(a, ic, "pre")), tp: (a.on || ic) ? adTagFor(a, ic, "pre") : "", tm: (a.on || ic) ? adTagFor(a, ic, "mid") : "", pre: a.pre, mid: a.mid, lock: a.lock, skip: a.skip, movie: a.movie, tv: a.tv, view: ic && ic.opts && ic.opts.viewgate === false ? 0 : (a.view == null ? 5 : a.view) }, 200, "no-store");
+      const on0 = !!(a.on || ic);
+      return send({ on: !!(on0 && adTagFor(a, ic, "pre")), tp: on0 ? adTagFor(a, ic, "pre") : "", tm: on0 ? adTagFor(a, ic, "mid") : "", tb: on0 ? String(a.backupTag || "") : "", pre: a.pre, mid: a.mid, lock: a.lock, skip: a.skip, gap: a.gap, me: a.midEvery, bl: a.blocked || [], wv: !!a.webview, movie: a.movie, tv: a.tv, view: ic && ic.opts && ic.opts.viewgate === false ? 0 : (a.view == null ? 5 : a.view) }, 200, "no-store");
     }
     if (path === "/api/ads/vast") {
+      // waterfall: primary tag (3 s), then the backup tag (3 s). ?which=0|1 asks for just one of them (the browser tries its own tag first and only falls back here).
       const a = await getAds(env), ic = await integGet(env, "ads");
-      const tag = adTagFor(a, ic, url.searchParams.get("kind") === "mid" ? "mid" : "pre");
-      if (!(a.on || ic) || !tag) return send({ ad: null }, 200, "no-store");
-      try { return send({ ad: await fetchVast(tag, request, 0) }, 200, "no-store"); }
-      catch (e) { return send({ ad: null, why: String((e && e.message) || e).slice(0, 120) }, 200, "no-store"); }
+      const kind = url.searchParams.get("kind") === "mid" ? "mid" : "pre", which = url.searchParams.get("which");
+      if (!(a.on || ic)) return send({ ad: null }, 200, "no-store");
+      const tags = [];
+      if (which !== "1") { const t0 = adTagFor(a, ic, kind); if (t0) tags.push(t0); }
+      if (which !== "0" && a.backupTag && /^https:\/\//i.test(a.backupTag)) tags.push(a.backupTag);
+      let why = "";
+      for (const tag of tags) {
+        try { return send({ ad: await fetchVast(tag, request, 0, { imp: [], trk: {}, click: [], clickTrk: [], bl: a.blocked || [] }), via: tag === a.backupTag && tags.length > 1 ? "backup" : "primary" }, 200, "no-store"); }
+        catch (e) { why = String((e && e.message) || e).slice(0, 120); }
+      }
+      return send({ ad: null, why }, 200, "no-store");
     }
     if (path === "/api/relay-sign") {
       const u = url.searchParams.get("u") || "";
@@ -4744,6 +4975,7 @@ async function handleApi(url, env, request, ctx) {
       return new Response(JSON.stringify(out), { headers: { "content-type": "application/json", "cache-control": "no-store", "access-control-allow-origin": "*" } });
     }
     if (path === "/api/torrent-bridge") {
+      if (!TORRENT_STREAM_AVAILABLE) return send({ error: "unavailable" }, 404, "no-store");
       const out = await bridgeResolve(env, String(url.searchParams.get("m") || ""));
       return send(out, 200, "no-store");
     }
@@ -4812,7 +5044,7 @@ const APP_HTML = String.raw`<!DOCTYPE html>
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&display=swap">
 <style>
-:root{--accent-rgb:229,9,20;--on-accent:#fff;--bg:#0a0a0a;--card:#1b1b1d;--card2:#252528;--text:#fff;--muted:#a3a3a8;--line:#2b2b2e;--gold:#f5c518;--accent:var(--accent);--ok:#46d369;--sat:env(safe-area-inset-top,0px);--sab:env(safe-area-inset-bottom,0px)}
+:root{--accent-rgb:229,9,20;--on-accent:#fff;--bg:#0a0a0a;--card:#1b1b1d;--card2:#252528;--text:#fff;--muted:#a3a3a8;--line:#2b2b2e;--gold:#f5c518;--accent:var(--accent);--ok:#46d369;--sat:max(env(safe-area-inset-top,0px),var(--nsat,0px));--sab:max(env(safe-area-inset-bottom,0px),var(--nsab,0px))}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{margin:0;background:var(--bg);color:var(--text);font-family:Manrope,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;-webkit-font-smoothing:antialiased}
 body{overflow-x:hidden}
@@ -4823,7 +5055,8 @@ svg{display:block}
 @keyframes sh{to{background-position:-200% 0}}
 @media (prefers-reduced-motion:reduce){.sk{animation:none}*{scroll-behavior:auto!important}}
 
-.view{display:none;min-height:100vh;padding-bottom:calc(var(--sab) + 110px)}
+.view{display:none;min-height:100vh;padding-bottom:calc(var(--sab) + 140px)}
+.view::after{content:"";display:block;height:8px}
 .view.on{display:block}
 
 /* ---------- top switch (movies / series) ---------- */
@@ -5207,8 +5440,8 @@ textarea.ainp{min-height:72px;resize:vertical}
 #profiles h1{font-size:26px;margin:0 0 26px;font-weight:800}
 #profiles{justify-content:safe center;-webkit-overflow-scrolling:touch;touch-action:pan-y;overscroll-behavior:contain}
 @media (orientation:landscape) and (max-height:560px){
-  #profiles{justify-content:flex-start;padding:calc(env(safe-area-inset-top,0px) + 10px) calc(env(safe-area-inset-right,0px) + 16px) calc(env(safe-area-inset-bottom,0px) + 14px) calc(env(safe-area-inset-left,0px) + 16px)}
-  #profiles h1{font-size:20px;margin:4px 0 12px}
+  #profiles{justify-content:flex-start;padding:calc(var(--sat) + 10px) calc(env(safe-area-inset-right,0px) + 16px) calc(var(--sab) + 14px) calc(env(safe-area-inset-left,0px) + 16px)}
+  #profiles h1{font-size:20px;margin:-6px 0 28px}
   #profiles .who{width:84px;font-size:12px;gap:4px}
   #profiles .pav{width:64px;height:64px;border-radius:14px;font-size:28px}
   #profiles .pfgrid{gap:10px 12px;max-width:none}
@@ -5269,7 +5502,7 @@ textarea.ainp{min-height:110px;resize:vertical}
 #tplayer{position:fixed;inset:0;z-index:1000000;background:#000;display:none;overflow:hidden;touch-action:manipulation}
 #tplayer.open{display:block}
 #tplayer video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000}
-#tplayer .tbar{position:absolute;top:0;left:0;right:0;z-index:3;display:flex;align-items:center;gap:10px;padding:calc(env(safe-area-inset-top) + 10px) 14px 26px;background:linear-gradient(rgba(0,0,0,.8),rgba(0,0,0,0))}
+#tplayer .tbar{position:absolute;top:0;left:0;right:0;z-index:3;display:flex;align-items:center;gap:10px;padding:calc(var(--sat) + 10px) 14px 26px;background:linear-gradient(rgba(0,0,0,.8),rgba(0,0,0,0))}
 #tplayer .ttl{flex:1;min-width:0;font-weight:800;font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#fff}
 #tplayer .tx{width:40px;height:40px;border-radius:50%;border:0;background:rgba(255,255,255,.14);color:#fff;font-size:24px;line-height:1}
 #tplayer .tpanel{position:absolute;z-index:2;left:50%;top:50%;width:min(340px,88vw);transform:translate(-50%,-50%);background:rgba(18,18,20,.94);border:1px solid #2a2a2e;border-radius:20px;padding:18px;text-align:center;color:#fff}
@@ -5419,8 +5652,8 @@ body.amoled{--bg:#000;--card:#09090a;--card2:#111113;--line:#18181a}
 .lchip.lcp.r{color:#f87171;border-color:rgba(248,113,113,.45);background:rgba(239,68,68,.14)}
 .srvalt .splaybtn.dlb{background:rgba(255,255,255,.12);color:#fff;border:1px solid rgba(255,255,255,.18)}
 #player .srdl{margin-left:6px}
-#player .plcol{position:absolute;left:calc(env(safe-area-inset-left,0px) + 12px);bottom:calc(env(safe-area-inset-bottom,0px) + 140px);display:flex;flex-direction:column;align-items:flex-start;gap:8px;max-width:min(320px,calc(100% - 90px));z-index:6}
-@media (orientation:portrait){#player .plcol{bottom:calc(env(safe-area-inset-bottom,0px) + 196px)}}
+#player .plcol{position:absolute;left:calc(env(safe-area-inset-left,0px) + 12px);bottom:calc(var(--sab) + 140px);display:flex;flex-direction:column;align-items:flex-start;gap:8px;max-width:min(320px,calc(100% - 90px));z-index:6}
+@media (orientation:portrait){#player .plcol{bottom:calc(var(--sab) + 196px)}}
 #player .plcol.off .plrb{display:none}
 #player .plwh{display:flex;flex-direction:column;gap:4px;pointer-events:none}
 #player .plw{background:rgba(18,18,22,.42);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);color:#fff;font-size:13px;line-height:1.25;padding:5px 10px;border-radius:12px;max-width:100%;overflow-wrap:anywhere;animation:plfade 5s ease forwards;text-shadow:0 1px 2px #000}
@@ -5459,8 +5692,8 @@ body.amoled{--bg:#000;--card:#09090a;--card2:#111113;--line:#18181a}
 #player .pldr2{display:flex;gap:6px}
 #player .pldi{flex:1;min-width:0;background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.18);color:#fff;border-radius:999px;padding:7px 12px;font-size:14px}
 #player .pldb{background:#e50914;color:#fff;border:0;border-radius:999px;padding:0 14px;font-weight:800;font-size:13px}
-#player .plfl{position:absolute;left:calc(env(safe-area-inset-left,0px) + 12px);bottom:calc(env(safe-area-inset-bottom,0px) + 190px);width:120px;height:0;pointer-events:none;z-index:7}
-@media (orientation:portrait){#player .plfl{bottom:calc(env(safe-area-inset-bottom,0px) + 250px)}}
+#player .plfl{position:absolute;left:calc(env(safe-area-inset-left,0px) + 12px);bottom:calc(var(--sab) + 190px);width:120px;height:0;pointer-events:none;z-index:7}
+@media (orientation:portrait){#player .plfl{bottom:calc(var(--sab) + 250px)}}
 #player .plfe{position:absolute;bottom:0;font-size:26px;animation:plrise 2.2s ease-out forwards;filter:drop-shadow(0 2px 4px rgba(0,0,0,.6))}
 #player .plbub{position:relative;width:44px;height:44px;border-radius:50%;display:flex;align-items:center;justify-content:center;color:#fff;background:rgba(18,18,22,.5);border:1px solid rgba(255,255,255,.2);-webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px);transition:opacity .2s}
 #player.hide .plbub{opacity:.3;pointer-events:none}
@@ -5639,6 +5872,7 @@ body.amoled{--bg:#000;--card:#09090a;--card2:#111113;--line:#18181a}
 #player .pepm b{font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}
 #player .pepd{font-size:11px;color:#8b8b94}
 #player .srnote{font-size:12px;color:#8b8b94;padding:4px 6px 2px;line-height:1.45}
+.tierbar .fetchnote{grid-column:1/-1;font-size:12px;line-height:1.4;color:#a1a1aa;padding:2px 4px 6px}
 #player .pnext{position:absolute;right:12px;bottom:calc(var(--sab) + 140px);z-index:7;max-width:min(360px,calc(100% - 24px));background:rgba(14,14,16,.95);border:1px solid #33333a;border-radius:14px;padding:10px 10px 10px 14px;display:flex;align-items:center;gap:10px;box-shadow:0 8px 28px rgba(0,0,0,.6)}
 #player .pnt{flex:1;min-width:0}
 #player .pnt span{display:block;font-size:11px;color:#a1a1aa;font-weight:700;letter-spacing:.06em;text-transform:uppercase}
@@ -5913,8 +6147,8 @@ body.cmode{overflow:hidden}
 #cmback{width:36px;padding:0!important;font-size:22px!important;line-height:1}
 #cmbell{width:36px;padding:0!important;font-size:16px!important}
 #cmdot{position:absolute;top:-4px;right:-4px;min-width:17px;height:17px;border-radius:9px;background:var(--accent);color:var(--on-accent);font-size:10px;font-style:normal;font-weight:800;display:none;align-items:center;justify-content:center;padding:0 4px}
-#cmb{flex:1;overflow-y:auto;overflow-x:hidden;-webkit-overflow-scrolling:touch;padding:14px 14px calc(96px + env(safe-area-inset-bottom));width:100%;max-width:680px;margin:0 auto;box-sizing:border-box}
-#cmnav{position:absolute;left:50%;transform:translateX(-50%);bottom:calc(12px + env(safe-area-inset-bottom));display:flex;gap:4px;padding:6px;width:min(92%,420px);border-radius:26px;background:rgba(18,18,20,.78);-webkit-backdrop-filter:blur(26px) saturate(160%);backdrop-filter:blur(26px) saturate(160%);border:1px solid rgba(255,255,255,.1);box-shadow:0 12px 36px rgba(0,0,0,.55)}
+#cmb{flex:1;overflow-y:auto;overflow-x:hidden;-webkit-overflow-scrolling:touch;padding:14px 14px calc(96px + var(--sab));width:100%;max-width:680px;margin:0 auto;box-sizing:border-box}
+#cmnav{position:absolute;left:50%;transform:translateX(-50%);bottom:calc(12px + var(--sab));display:flex;gap:4px;padding:6px;width:min(92%,420px);border-radius:26px;background:rgba(18,18,20,.78);-webkit-backdrop-filter:blur(26px) saturate(160%);backdrop-filter:blur(26px) saturate(160%);border:1px solid rgba(255,255,255,.1);box-shadow:0 12px 36px rgba(0,0,0,.55)}
 .cmni{flex:1;border:0;background:none;color:#a1a1aa;font:inherit;font-size:11px;font-weight:700;display:flex;flex-direction:column;align-items:center;gap:3px;padding:8px 4px;border-radius:20px}
 .cmni svg{width:22px;height:22px}
 .cmni.on{color:#fff;background:rgba(255,255,255,.12)}
@@ -5999,7 +6233,7 @@ body.cmode{overflow:hidden}
 .cmblock{padding:30px 10px;text-align:center}.cmblock b{font-size:20px;color:#fff}.cmblock p{color:#d4d4d8;line-height:1.5}.cmblock .cmbtn{display:block;width:100%;max-width:300px;margin:10px auto 0}
 #cmsh{position:fixed;inset:0;z-index:58;display:flex;align-items:flex-end;justify-content:center}
 .cmbd2{position:absolute;inset:0;background:rgba(0,0,0,.6)}
-.cmpn{position:relative;width:100%;max-width:560px;max-height:84vh;display:flex;flex-direction:column;background:#141416;border:1px solid var(--line);border-radius:24px 24px 0 0;padding-bottom:env(safe-area-inset-bottom)}
+.cmpn{position:relative;width:100%;max-width:560px;max-height:84vh;display:flex;flex-direction:column;background:#141416;border:1px solid var(--line);border-radius:24px 24px 0 0;padding-bottom:var(--sab)}
 .cmph{display:flex;align-items:center;padding:14px 16px 8px}.cmph b{flex:1;font-size:17px;color:#fff}
 .cmph button{border:0;background:rgba(255,255,255,.1);color:#fff;border-radius:50%;width:32px;height:32px;font-size:20px;line-height:1}
 .cmpb{padding:4px 16px 18px;overflow-y:auto}
@@ -6032,7 +6266,7 @@ body.cmode{overflow:hidden}
 #seth{display:flex;align-items:center;gap:10px;padding:calc(var(--sat) + 10px) 14px 10px;background:rgba(14,14,16,.82);-webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px);border-bottom:1px solid var(--line);flex:none}
 #seth b{flex:1;font-size:20px;font-weight:800;color:#fff}
 #seth button{border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.08);color:#fff;font:inherit;font-size:20px;font-weight:800;border-radius:999px;height:36px;width:40px}
-#setb{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:4px 0 calc(40px + env(safe-area-inset-bottom));width:100%;max-width:680px;margin:0 auto;box-sizing:border-box}
+#setb{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:4px 0 calc(40px + var(--sab));width:100%;max-width:680px;margin:0 auto;box-sizing:border-box}
 #setb .megrp .li span{color:var(--muted);font-weight:500;font-size:14px}
 .mesm{margin-top:6px}
 /* v.99: balanced Title Detail buttons + verified tick */
@@ -6201,6 +6435,7 @@ body.cmode{overflow:hidden}
 #player .pspin::before{content:"";display:block;width:68px;height:68px;border-radius:50%;box-sizing:border-box;border:4px solid rgba(255,255,255,.14);border-top-color:#e50914;border-right-color:#e50914;box-shadow:0 0 28px rgba(229,9,20,.35),inset 0 0 18px rgba(229,9,20,.12);animation:pspinr 1.1s cubic-bezier(.5,.1,.5,.9) infinite}
 #player .pspin::after{content:"BUFFERING";display:block;width:auto;overflow:visible;animation:none;font-size:13px;font-weight:800;letter-spacing:4px;color:#fff;text-shadow:0 2px 12px rgba(0,0,0,.95),0 0 3px rgba(0,0,0,.85);padding-left:4px}
 @keyframes pspinr{to{transform:rotate(360deg)}}
+#player.islive .pspin::after{content:"Hang tight, your TV stream is loading...";max-width:78vw;white-space:normal;text-align:center;letter-spacing:.3px;font-size:13.5px;font-weight:700;line-height:1.35}
 /* v.133: lock sits above the buffering ring and dissolves fast; title in the top bar; download covers; Play on active downloads */
 #player .plockov{justify-content:flex-start;padding-top:19%}
 #player .plockbtn{transition:opacity .38s ease,transform .38s ease}
@@ -6230,7 +6465,7 @@ body.cmode{overflow:hidden}
 <body>
 <style>
 html.splashlock,html.splashlock body{overflow:hidden!important;height:100%;overscroll-behavior:none}
-#bsplash{position:fixed;inset:0;z-index:999999;display:flex;align-items:center;justify-content:center;touch-action:none;overflow:hidden;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom);-webkit-user-select:none;user-select:none}
+#bsplash{position:fixed;inset:0;z-index:999999;display:flex;align-items:center;justify-content:center;touch-action:none;overflow:hidden;padding:var(--sat) 0 var(--sab);-webkit-user-select:none;user-select:none}
 #bsplash.free{pointer-events:none}
 #bsplash.out{opacity:0;pointer-events:none;transition:opacity .5s ease}
 #bsplash .bs-bg{position:absolute;inset:0;background:#0a0a0a}
@@ -6242,7 +6477,7 @@ html.splashlock,html.splashlock body{overflow:hidden!important;height:100%;overs
 @keyframes bsIn{from{opacity:0;transform:scale(.9)}to{opacity:1;transform:scale(1)}}
 @media (min-width:600px){#bsplash .bs-word{font-size:132px}}
 @media (prefers-reduced-motion:reduce){#bsplash .bs-word{animation:none;opacity:1;transform:none}#bsplash.out .bs-word{transition:none}}
-#upbar{position:fixed;left:12px;right:12px;bottom:calc(env(safe-area-inset-bottom) + 78px);z-index:1000002;background:#0a0a0a;border:1px solid #2a2a2e;border-radius:16px;padding:10px 10px 10px 16px;display:none;align-items:center;gap:10px;box-shadow:0 8px 30px rgba(0,0,0,.7);max-width:520px;margin:0 auto}
+#upbar{position:fixed;left:12px;right:12px;bottom:calc(var(--sab) + 78px);z-index:1000002;background:#0a0a0a;border:1px solid #2a2a2e;border-radius:16px;padding:10px 10px 10px 16px;display:none;align-items:center;gap:10px;box-shadow:0 8px 30px rgba(0,0,0,.7);max-width:520px;margin:0 auto}
 #upbar.on{display:flex;animation:pfUp .35s ease both}
 #upbar span{flex:1;font-size:14px;font-weight:700;color:#fff}
 #upbar .upgo{background:#E50914;color:#fff;border:0;border-radius:999px;padding:10px 20px;font-weight:800;font-size:14px}
@@ -6334,6 +6569,63 @@ body{background:radial-gradient(110% 36% at 50% -6%,rgba(229,9,20,.13),rgba(0,0,
 .ncard{background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.09);border-radius:16px}
 .sw{background:rgba(255,255,255,.18)}
 .sbanner{border-radius:16px;-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px)}
+.rapush{margin:10px 12px;padding:12px 14px;border-radius:14px;background:#17171a;border:1px solid #2b2b2e;color:#e4e4e7}
+.rapush b{display:block;font-size:14px}.rapush p{margin:6px 0 10px;font-size:12.5px;color:#a3a3a8;line-height:1.45}.rapush .pfbtn{margin:0;padding:9px 18px;font-size:13px}
+.offc{margin:40px auto;max-width:340px;text-align:center;padding:26px 20px;border-radius:18px;background:#141416;border:1px solid #2b2b2e;color:#e4e4e7}
+.offc .offi{font-size:34px}.offc b{display:block;font-size:18px;margin:10px 0 6px}.offc p{margin:0 0 16px;font-size:13.5px;color:#a3a3a8;line-height:1.5}
+.offc .pfbtn{display:block;width:100%;margin:8px 0 0;box-sizing:border-box}
+.offs{display:flex;align-items:center;gap:10px;margin:8px 14px;padding:9px 12px;border-radius:12px;background:#17171a;border:1px solid #2b2b2e;font-size:12.5px;color:#a3a3a8}.offs span{flex:1}.offs button{border:0;border-radius:999px;padding:6px 14px;font-weight:800;background:#e50914;color:#fff}
+/* v.146: frosted-glass HUD (matches the app): standalone top buttons, glass lock / seek / scrubber, vertical brightness + volume gauges, centred lock */
+#player .pright{background:none;border:0;padding:0;border-radius:0;-webkit-backdrop-filter:none;backdrop-filter:none;gap:8px;flex-wrap:nowrap}
+#player .ptop .pbtn,#player .ptop button,#player .pcirc,#player .ptxt,#player .pcc{background:rgba(255,255,255,.12);border:1px solid rgba(255,255,255,.22);-webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px);color:#fff}
+#player .pright .pbtn{width:40px;height:40px;padding:8px;border-radius:50%}
+#player .psbar{background:linear-gradient(135deg,rgba(255,255,255,.17),rgba(255,255,255,.08));border:1px solid rgba(255,255,255,.22);-webkit-backdrop-filter:blur(20px);backdrop-filter:blur(20px)}
+#player .pcirc.pseek{width:auto;height:46px;border-radius:999px;padding:0 14px;gap:5px;font-size:14px;font-weight:700}
+#player .pcirc.pseek svg{width:20px;height:20px}
+#player .plockov{justify-content:center;padding-top:0}
+#player .plockbtn{width:62px;height:62px;background:rgba(255,255,255,.12);border:1px solid rgba(255,255,255,.22);box-shadow:none;-webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px)}
+#player .plockbtn svg{color:#fff;stroke:currentColor}
+#player .plockhint{background:rgba(255,255,255,.12);border:1px solid rgba(255,255,255,.22);-webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px)}
+#player .phud{background:linear-gradient(135deg,rgba(255,255,255,.17),rgba(255,255,255,.08));border:1px solid rgba(255,255,255,.22);border-radius:26px;padding:11px 18px;box-shadow:none;-webkit-backdrop-filter:blur(20px);backdrop-filter:blur(20px)}
+#player .phud svg{color:#fff}
+#player .pgauge{position:absolute;top:50%;transform:translateY(-50%);z-index:4;width:46px;height:min(46vh,230px);min-height:150px;box-sizing:border-box;padding:12px 0;border-radius:26px;display:flex;flex-direction:column;align-items:center;background:linear-gradient(135deg,rgba(255,255,255,.17),rgba(255,255,255,.08));border:1px solid rgba(255,255,255,.22);-webkit-backdrop-filter:blur(20px);backdrop-filter:blur(20px);opacity:0;pointer-events:none;transition:opacity .16s ease}
+#player .pgauge.gl{left:max(14px,env(safe-area-inset-left,0px))}
+#player .pgauge.gr{right:max(14px,env(safe-area-inset-right,0px))}
+#player.rot .pgauge.gl{left:max(14px,var(--sat))}
+#player.rot .pgauge.gr{right:max(14px,var(--sab))}
+#player .pgauge .gi{display:block;line-height:0}
+#player .pgauge .gi svg{width:20px;height:20px;display:block}
+#player .pgauge .gp{font-size:10.5px;font-weight:700;font-style:normal;color:rgba(255,255,255,.8);margin:3px 0 8px}
+#player .pgauge .gt{position:relative;flex:1;width:5px;border-radius:3px;background:rgba(255,255,255,.18)}
+#player .pgauge .gt u{position:absolute;left:0;right:0;bottom:0;height:0;border-radius:3px;background:#d5fff3;box-shadow:0 0 8px rgba(159,245,221,.55);text-decoration:none;transition:height .08s linear}
+#player .pgauge.on{opacity:1}
+@media (orientation:landscape){#player:not(.hide):not(.plocked) .pgauge{opacity:1}}
+#player.rot:not(.hide):not(.plocked) .pgauge{opacity:1}
+#player:has(.plcol) .pgauge:not(.on){opacity:0!important}
+#player .pfx{position:absolute;top:44%;z-index:6;display:none;align-items:center;gap:8px;padding:14px 20px;border-radius:30px;font-size:18px;font-weight:700;color:#fff;background:linear-gradient(135deg,rgba(255,255,255,.17),rgba(255,255,255,.08));border:1px solid rgba(255,255,255,.22);-webkit-backdrop-filter:blur(20px);backdrop-filter:blur(20px);pointer-events:none}
+#player .pfx.on{display:flex}
+#player .pfx.l{left:18%}
+#player .pfx.r{right:18%}
+#player .pfx svg{width:24px;height:24px}
+/* v.144: notches and Dynamic Island: side insets in landscape, CSS-rotated player (iPhone Home Screen) keeps its bars clear, lounge chat + party sheet never clip their close button */
+#player .ptop{padding-left:max(14px,env(safe-area-inset-left,0px));padding-right:max(14px,env(safe-area-inset-right,0px))}
+#player .pbot{padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}
+#player.rot .ptop{padding-top:12px;padding-left:max(14px,var(--sat));padding-right:max(14px,var(--sab))}
+#player.rot .pbot{padding-bottom:14px;padding-left:max(16px,var(--sat));padding-right:max(16px,var(--sab))}
+#player .plcol{pointer-events:none}
+#player .plcol>*{pointer-events:auto}
+#player .plcol>.plwh{pointer-events:none}
+#player .pldx{min-width:44px;min-height:44px;font-size:26px;display:flex;align-items:center;justify-content:center;margin:-8px -8px 0 0;position:relative;z-index:8}
+@media (orientation:landscape){
+  #player .plcol{top:calc(var(--sat) + 52px);bottom:calc(var(--sab) + 92px);left:max(12px,calc(env(safe-area-inset-left,0px) + 8px));max-width:min(340px,calc(100% - 120px));justify-content:flex-end}
+  #player .plbox{max-height:100%;min-height:0;box-sizing:border-box;width:min(330px,calc(100vw - 150px))}
+  #player .plbox .pld{flex:1 1 auto;min-height:56px;overflow-y:auto;-webkit-overflow-scrolling:touch}
+  #player .plbox .pldh{flex:none;position:sticky;top:0;z-index:2}
+}
+.ptysh{padding-left:env(safe-area-inset-left,0px);padding-right:env(safe-area-inset-right,0px);padding-top:var(--sat);box-sizing:border-box}
+.ptyhd{position:sticky;top:-16px;z-index:3;background:#141418;padding:8px 0;margin-top:-8px}
+.ptyx{width:40px;height:40px}
+@media (orientation:landscape) and (max-height:540px){.ptysh{align-items:center}.ptybox{max-height:calc(100dvh - var(--sat) - 12px);border-radius:18px;max-width:430px}}
 /* Live TV page */
 .lvtop .rfbtn{background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.14)}
 .lvsearch{height:46px;padding:0 16px;font-weight:600;transition:border-color .15s,background .15s,box-shadow .15s}
@@ -6394,7 +6686,7 @@ body:has(#authpg.open) #nav{display:none}
 #dlpg{position:fixed;inset:0;z-index:90;display:none;background:radial-gradient(120% 70% at 50% 0%,rgba(var(--accent-rgb),.16),rgba(0,0,0,.97) 55%),#000;overflow-y:auto;-webkit-overflow-scrolling:touch}
 #dlpg.open{display:block}
 body:has(#dlpg.open) #nav{display:none}
-#dlpg .dlbox{max-width:640px;margin:0 auto;padding:max(14px,env(safe-area-inset-top)) 16px calc(40px + env(safe-area-inset-bottom));text-align:left}
+#dlpg .dlbox{max-width:640px;margin:0 auto;padding:max(14px,var(--sat)) 16px calc(40px + var(--sab));text-align:left}
 #dlpg .dltop{display:flex;align-items:center;gap:10px;margin-bottom:14px}
 #dlpg .dlback{border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.08);color:#fff;border-radius:999px;font:inherit;font-size:20px;line-height:1;width:40px;height:40px}
 #dlpg h2{margin:0;flex:1;font-size:21px;font-weight:800;color:#fff}
@@ -6432,7 +6724,7 @@ body:has(#dlpg.open) #nav{display:none}
 .pdot{width:8px;height:8px;border-radius:50%;background:#46d369;display:inline-block;flex:none;box-shadow:0 0 0 0 rgba(70,211,105,.6);animation:ptypulse 2s infinite}
 @keyframes ptypulse{70%{box-shadow:0 0 0 7px rgba(70,211,105,0)}100%{box-shadow:0 0 0 0 rgba(70,211,105,0)}}
 .ptysh{position:fixed;inset:0;z-index:1000000;background:rgba(0,0,0,.6);display:flex;align-items:flex-end;justify-content:center;-webkit-backdrop-filter:blur(4px);backdrop-filter:blur(4px)}
-.ptybox{width:100%;max-width:460px;max-height:92dvh;overflow:auto;background:#141418;border:1px solid rgba(255,255,255,.12);border-radius:22px 22px 0 0;padding:16px 16px calc(18px + env(safe-area-inset-bottom));color:#e4e4e7;touch-action:pan-y}
+.ptybox{width:100%;max-width:460px;max-height:92dvh;overflow:auto;background:#141418;border:1px solid rgba(255,255,255,.12);border-radius:22px 22px 0 0;padding:16px 16px calc(18px + var(--sab));color:#e4e4e7;touch-action:pan-y}
 @media (min-height:0) and (min-width:560px){.ptysh{align-items:center}.ptybox{border-radius:22px}}
 .ptyhd{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}
 .ptyhd b{font-size:18px;color:#fff}
@@ -6455,7 +6747,7 @@ body:has(#dlpg.open) #nav{display:none}
 .ptyin{display:block;width:100%;text-align:center;font:800 24px/1.2 ui-monospace,Menlo,Consolas,monospace;letter-spacing:.25em;text-transform:uppercase;padding:12px;border-radius:14px;border:1px solid rgba(255,255,255,.16);background:rgba(0,0,0,.4);color:#fff;margin:6px 0}
 #suspg,#warnpg,#modpg{position:fixed;inset:0;z-index:95;display:none;overflow:auto;background:radial-gradient(120% 80% at 50% 0%,rgba(var(--accent-rgb),.2),rgba(0,0,0,.96) 60%),#000}
 #suspg.open,#warnpg.open{display:flex;align-items:center;justify-content:center;padding:20px}
-#modpg.open{display:block;padding:max(14px,env(safe-area-inset-top)) 14px 40px}
+#modpg.open{display:block;padding:max(14px,var(--sat)) 14px 40px}
 body:has(#suspg.open) #nav,body:has(#modpg.open) #nav,body:has(#warnpg.open) #nav{display:none}
 #suspg .box,#warnpg .box{width:100%;max-width:400px;margin:auto;padding:26px 22px 22px;border-radius:24px;background:rgba(24,24,27,.8);border:1px solid rgba(255,255,255,.12);box-shadow:0 24px 70px rgba(0,0,0,.6);text-align:left}
 #suspg .brand,#warnpg .brand{font-size:13px;font-weight:800;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);margin-bottom:10px}
@@ -6797,6 +7089,21 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     if (text != null) e.textContent = text;
     return e;
   }
+  // stream-health telemetry: tiny, fire-and-forget; a healthy server is only reported now and then
+  var SHR = {}, SHRG = 0;
+  function shReport(st, outcome, ttff) {
+    try {
+      var sid = String((st && st.provider) || "").trim();
+      if (!sid) { var m = /^https?:\/\/([^\/]+)/i.exec(String((st && st.url) || "")); sid = m ? m[1] : ""; }
+      if (!sid || sid === "Offline" || sid === "This device" || sid === "Live TV") return;
+      var now = Date.now();
+      if (outcome === "success") { if (SHR[sid] && now - SHR[sid] < 300000) return; SHR[sid] = now; }
+      if (now - SHRG < 400) return;
+      SHRG = now;
+      var mid = (typeof CUR !== "undefined" && CUR && CUR.id) ? String(CUR.id) : "";
+      fetch("/api/stream-health", { method: "POST", headers: { "content-type": "application/json" }, keepalive: true, body: JSON.stringify({ mediaId: mid, serverId: sid, outcome: outcome, ttffMs: Math.round(ttff || 0) }) }).catch(function () {});
+    } catch (e) {}
+  }
   function api(path, tries, timeoutMs) {
     tries = tries == null ? 1 : tries;
     var ctl = window.AbortController ? new AbortController() : null;
@@ -7121,6 +7428,27 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
   function pushToggle(done) {
     if (!pushOK()) { pushHint(); return; }
     pushState(function (on) { if (on) pushDisable(done); else pushEnable(done); });
+  }
+  // Reply alerts opt-in (Settings + Support chat). iPhone Safari tabs can't do web push: show the Add to Home Screen hint instead.
+  function replyAlertsCard(parent, compact) {
+    if (IN_APP) return;   // the Android app has its own notifications
+    var wrap = h("div", "rapush");
+    var t = h("b", null, "Get a notification when support replies"), d = h("p", null, ""), b = h("button", "pfbtn", "Turn on reply alerts");
+    b.type = "button";
+    wrap.appendChild(t); wrap.appendChild(d);
+    if (!pushOK()) {
+      if (isIOS() && !isStandalone()) { d.textContent = "On iPhone: tap the Share button in Safari, choose Add to Home Screen, then open Boa Cinema from your Home Screen and turn this on."; }
+      else if (isIOS()) { d.textContent = "Alerts need iOS 16.4 or newer."; }
+      else return;
+      wrap.appendChild(h("small", null, ""));
+      parent.appendChild(wrap); return;
+    }
+    d.textContent = "We only buzz you when someone replies and you are not in the chat.";
+    wrap.appendChild(b); parent.appendChild(wrap);
+    function paint() { pushState(function (on) { b.textContent = on ? "Reply alerts on \u2022 Turn off" : "Turn on reply alerts"; b.classList.toggle("ghost", !!on); }); }
+    paint();
+    b.onclick = function () { pushToggle(function () { paint(); }); };
+    if (compact) wrap.className = "rapush c";
   }
   function drawPushRow(pop) {
     if (!pushOK()) return;
@@ -7633,7 +7961,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       partyChipPaint();
     }
     var me = PTYCTL;
-    var ping = function () { if (PTY && PTY.host && PTYCTL === me) { clearTimeout(me.evT); me.evT = setTimeout(partyTick, 350); } };
+    var ping = function () { if (PTY && PTY.host && PTYCTL === me) { clearTimeout(me.evT); me.evT = setTimeout(partyTick, 120); } };
     v.addEventListener("pause", ping); v.addEventListener("play", ping); v.addEventListener("seeked", ping);
     // only the host drives play / pause / seek: a guest who touches the player is put back on the host's live time
     function guard(kind) {
@@ -7705,6 +8033,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     if (!P) return;
     if (P.busy && Date.now() - P.busyAt < 15000) return;
     var c = PTYCTL, code = P.code, body = { code: code };
+    if (!P.host && P.rev != null) { body.since = P.rev; body.wait = 7000; }       // guests: the server answers the moment the host plays / pauses / seeks
     if (P.host && c) {
       var p = partyPos();
       if (p) { body.pos = p.pos; body.playing = p.playing; }
@@ -7718,7 +8047,9 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       if (e) { PTY.fail++; if (e.s === 403 || PTY.fail > 8) partyEnd("You left the party"); return; }
       PTY.fail = 0;
       if (j.ended) { partyEnd(j.removed ? "You are no longer in this party" : "The party has ended"); return; }
+      PTY.rev = j.rev != null ? j.rev : null;
       partyApply(j);
+      if (!PTY.host) setTimeout(function () { if (PTY && PTY.code === code && !PTY.busy) partyTick(); }, PTY.rev == null ? 3000 : 80);   // straight back on the line
     });
   }
   function partyApply(j) {
@@ -7757,8 +8088,11 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       if (st.playing && v.paused) { var pr = v.play(); if (pr && pr.catch) pr.catch(function () { toast("Tap play to join in"); }); }
       else if (!st.playing && !v.paused) v.pause();
     }
-    var d = Math.abs(v.currentTime - st.pos);
-    if ((st.playing && !v.paused && d > 5) || (!st.playing && d > 1.5) || (chg && d > 3)) { try { v.currentTime = Math.max(0, st.pos + (st.playing ? 0.4 : 0)); } catch (e) {} }
+    // the server already extrapolated the position to the moment it answered; a little extra covers the trip. Big gap: jump. Small gap: ease the speed, never a stutter.
+    var tgt = st.pos + (st.playing ? 0.25 : 0), sd = v.currentTime - tgt, ad = Math.abs(sd);
+    if ((st.playing && !v.paused && ad > 2) || (!st.playing && ad > 0.8) || (chg && ad > 1.5)) { try { v.currentTime = Math.max(0, tgt); } catch (e) {} try { v.playbackRate = 1; } catch (e) {} }
+    else if (st.playing && !v.paused && ad > 0.35) { try { v.playbackRate = sd > 0 ? 0.94 : 1.06; } catch (e) {} }
+    else { try { if (v.playbackRate !== 1) v.playbackRate = 1; } catch (e) {} }
     P.last = { playing: st.playing, pos: st.pos };
   }
   function partyCreate() {
@@ -8383,6 +8717,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
         it.status = x.state === "done" ? "done" : (x.state === "failed" || x.state === "missing") ? "failed" : x.state === "paused" ? "paused" : x.state === "queued" ? "queued" : "active";
         it.frac = typeof x.frac === "number" ? x.frac : -1; it.est = !!x.hls;
         it.miss = x.state === "missing" ? 1 : 0; it.rc = !!x.rc;
+        if (x.state === "done") { it.bad = 0; it.badWhy = ""; }          // the file exists and matches its size: never show a false "Can't play"
         if (x.p && /^https?:/i.test(String(x.p)) && !it.pimg) it.pimg = String(x.p);
         it.bytes = x.bytes || 0; it.cur = it.bytes; it.total = x.total || 0; it.q = parseInt(x.q, 10) || 0; it.prov = x.prov || "";
         it.created = x.created || Date.now(); it.err = x.err || ""; it.open = !!x.open;
@@ -8408,6 +8743,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     if (!window.indexedDB) { DL.init = Promise.resolve(false); return DL.init; }
     DL.init = dlTx("items", "readonly", function (s) { return s.getAll(); }).then(function (all) {
       (all || []).forEach(function (it) {
+        if (it && it.nat) { try { dlTx("items", "readwrite", function (st) { st.delete(it.id); }); } catch (e) {} return; }   // stale copies of app files: the app re-sends the real list
         if (it.status === "active" && it.bg === 1) { it.status = "queued"; dlSave(it); setTimeout(dlPump, 900); }
         else if (it.status === "active") { it.status = "paused"; it.err = "Interrupted. Tap Resume."; dlSave(it); }
         DL.items[it.id] = it;
@@ -8419,7 +8755,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
   }
   // once per app start: a finished download whose parts were removed by the browser (low storage) is flagged, so nobody taps Play on a dead file
   function dlHealth() {
-    var its = Object.keys(DL.items).map(function (k) { return DL.items[k]; }).filter(function (it) { return it.status === "done" && !it.bad; }), i = 0;
+    var its = Object.keys(DL.items).map(function (k) { return DL.items[k]; }).filter(function (it) { return it.status === "done" && !it.bad && !it.nat; }), i = 0;   // app-kept files are checked by the app itself (size on disk), never by browser chunks
     function next() {
       if (i >= its.length) { dlPaint(); return; }
       var it = its[i++], want = it.kind === "hls" ? (it.nseg || 0) + (it.nsa || 0) + (it.hasInit ? 1 : 0) + (it.hasAInit ? 1 : 0) : Math.ceil((it.total || 0) / (it.ch || DLCH));
@@ -8517,7 +8853,25 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
   }
   // ---- v.111: account download list + saved-file import (titles only, no video bytes leave the device) ----
   var DLAC = { list: [], at: 0, busy: 0, ro: false };
-  try { var xm = new Date(), xmo = xm.getMonth(), xdy = xm.getDate(); if (xmo === 11 || (xmo === 0 && xdy <= 6)) document.documentElement.classList.add("xmas"); } catch (e) {}
+  // Seasonal hat: on from Dec 1 to Jan 5 (inclusive) by default. Override: Worker vars XMAS_START / XMAS_END ("MM-DD", or XMAS_END=off), or ?xmas=on|off in the address bar.
+  function xmasApply(xs, xe) {
+    try {
+      var q = /[?&]xmas=(on|off)/.exec(location.search); if (q) localStorage.setItem("boa_xmas", q[1]);
+      var ov = localStorage.getItem("boa_xmas"), on;
+      if (ov === "on" || ov === "off") on = ov === "on";
+      else if (String(xe).toLowerCase() === "off") on = false;
+      else {
+        var d = new Date(), k = (d.getMonth() + 1) * 100 + d.getDate();
+        var pm = function (t, f) { var m = /^(\d{1,2})-(\d{1,2})$/.exec(String(t || "")) || /^(\d{1,2})-(\d{1,2})$/.exec(f); return +m[1] * 100 + +m[2]; };
+        var a = pm(xs, "12-01"), b = pm(xe, "01-05");
+        on = a <= b ? (k >= a && k <= b) : (k >= a || k <= b);
+      }
+      document.documentElement.classList[on ? "add" : "remove"]("xmas");
+    } catch (e) {}
+  }
+  var XC = ["12-01", "01-05"]; try { XC = JSON.parse(localStorage.getItem("boa_xmascfg") || "null") || XC; } catch (e) {}
+  xmasApply(XC[0], XC[1]);
+  try { fetch("/api/version", { cache: "no-store" }).then(function (r) { return r.json(); }).then(function (j) { if (j && j.xe) { localStorage.setItem("boa_xmascfg", JSON.stringify([j.xs || "12-01", j.xe])); xmasApply(j.xs, j.xe); } }).catch(function () {}); } catch (e) {}
   function dlAcctEntry(c, st, nat) {
     return { k: c.mt + "_" + c.id + "_" + c.s + "_" + c.e, t: String(c.title || "").slice(0, 120), mt: c.mt, id: String(c.id), s: c.s, e: c.e, q: 0, p: String((c.meta && c.meta.p) || ""), nat: nat ? 1 : 0, pv: String((st && st.provider) || "").slice(0, 30) };
   }
@@ -9778,6 +10132,61 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     if (ks.length > 30) { ks.sort(function (a, b) { return (m[a].t || 0) - (m[b].t || 0); }); for (var i = 0; i < ks.length - 30; i++) delete m[ks[i]]; }
     try { sessionStorage.setItem("boa_lp", JSON.stringify(m)); } catch (e) {}
   }
+  // ---- VastAdManager: waterfall + caps + safety. No DOM in here, so it can be tested on its own (test/vastadmanager.test.js). ----
+  // env E: now(), store{get,set}, fetchOne(tag, which, kind, ms) -> Promise<ad|null>, clean() -> true in a normal interactive browser, timeout (ms, default 3000)
+  function makeVastAdManager(E) {
+    var TO = E.timeout || 3000;
+    function host(u) { try { return new URL(u).hostname.toLowerCase(); } catch (e) { return ""; } }
+    function blocked(u, list) {
+      var h0 = host(u); if (!h0) return true;
+      for (var i = 0; i < (list || []).length; i++) { var d = String(list[i] || "").toLowerCase().replace(/^\.+/, ""); if (d && (h0 === d || h0.slice(-(d.length + 1)) === "." + d)) return true; }
+      return false;
+    }
+    // a usable ad: an https media file whose advertiser (media host and landing page) is not on the block list
+    function valid(ad, cfg) {
+      if (!ad || !/^https:\/\//i.test(String(ad.media || ""))) return false;
+      var bl = (cfg && cfg.bl) || [];
+      if (blocked(ad.media, bl) && bl.length) return false;
+      if (ad.click && bl.length && blocked(ad.click, bl)) return false;
+      return true;
+    }
+    function gapOk(cfg) {
+      var g = cfg && cfg.gap != null ? +cfg.gap : 1200;
+      if (!(g > 0)) return true;
+      return E.now() - (+E.store.get("boa_lastad") || 0) >= g * 1000;
+    }
+    // "" = an ad may be requested now; otherwise why not. A = this VIDEO's ad state (shared by every server / audio / subtitle choice of it)
+    function allow(cfg, kind, A) {
+      if (!cfg || !cfg.on) return "off";
+      if ((kind === "pre" && !cfg.pre) || (kind === "mid" && !cfg.mid)) return "off";
+      if (E.clean && !E.clean(cfg)) return "env";
+      if (A && (A.n >= 2 || A[kind])) return "video-cap";
+      if (kind === "pre" && !gapOk(cfg)) return "gap";   // cool-down is for pre-rolls; a mid-roll follows its own interval
+      return "";
+    }
+    function withTimeout(p, ms) {
+      return new Promise(function (res) {
+        var d = false, t = setTimeout(function () { if (!d) { d = true; res(null); } }, ms);
+        p.then(function (x) { if (!d) { d = true; clearTimeout(t); res(x || null); } }, function () { if (!d) { d = true; clearTimeout(t); res(null); } });
+      });
+    }
+    // primary tag (up to 3 s), then the backup tag once (up to 3 s). No fill / error / timeout / blocked advertiser -> null, and the video starts at once.
+    function resolve(cfg, kind) {
+      var prim = kind === "mid" ? (cfg.tm || cfg.tp) : cfg.tp, back = cfg.tb || "";
+      function one(tag, which) {
+        if (!tag) return Promise.resolve(null);
+        return withTimeout(Promise.resolve().then(function () { return E.fetchOne(tag, which, kind, TO); }), TO + 150).then(function (ad) { return valid(ad, cfg) ? ad : null; });
+      }
+      return one(prim, 0).then(function (ad) { return ad || (back && back !== prim ? one(back, 1) : null); });
+    }
+    // call when an ad really starts playing: counts toward the video's 2-ad cap and starts the viewer's cool-down
+    function shown(kind, A) {
+      if (A && !A[kind]) { A[kind] = 1; A.n = (A.n || 0) + 1; }
+      E.store.set("boa_lastad", String(E.now()));
+    }
+    return { allow: allow, resolve: resolve, shown: shown, valid: valid, gapOk: gapOk, blocked: blocked };
+  }
+  // ---- end VastAdManager ----
   // Ad state belongs to the VIDEO (movie or episode id), never to a server or stream URL. It resets only when a different video is loaded.
   // Hard cap: 1 pre-roll + 1 mid-roll per video. Memory + sessionStorage only (never KV).
   var ADV = null;
@@ -9792,7 +10201,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
   var ADCFGC = null;
   function adsPreOn(cb) {
     if (ADCFGC && Date.now() - ADCFGC.t < 60000) return cb(ADCFGC.on);
-    api("/api/ads/config", 0, 2500).then(function (c) { ADCFGC = { t: Date.now(), on: !!(c && c.on && c.pre) }; cb(ADCFGC.on); }).catch(function () { cb(false); });
+    api("/api/ads/config", 0, 2500).then(function (c) { ADCFGC = { t: Date.now(), on: !!(c && c.on && c.pre && (!IN_APP || c.wv)) }; cb(ADCFGC.on); }).catch(function () { cb(false); });
   }
   // Provider health: one tiny reachability / response-time check per stream (in memory only, 2.5 min), made by the Worker, never through Render.
   var HLT = {}, HLP = {}, HLN = 0;
@@ -10485,7 +10894,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
   if (PHONE) window.addEventListener("beforeinstallprompt", function (ev) {
     ev.preventDefault();
     DEFER = ev;
-    if (lsGet("boa_inst_x", "0") !== "1" && !isStandalone() && !inTelegram()) $("instbar").className = "on";
+    if (lsGet("boa_inst_x", "0") !== "1" && !isStandalone() && !inTelegram() && !IN_APP) $("instbar").className = "on";
     if (tab === "me") renderMe();
   });
   if (PHONE) window.addEventListener("appinstalled", function () { DEFER = null; $("instbar").className = ""; if (tab === "me") renderMe(); toast("Boa Cinema installed"); });
@@ -10501,6 +10910,14 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     var ib0 = $("instbar"); if (ib0 && ib0.parentNode) ib0.parentNode.removeChild(ib0);
   }
   function installCard() {
+    if (IN_APP) {   // inside the Android app there is nothing to install: show app info + update check instead
+      var ac = h("div", "instcard");
+      ac.appendChild(h("h4", null, "Boa Cinema app"));
+      ac.appendChild(h("p", null, "You are using the Boa Cinema app. Updates are announced here and on the download page."));
+      var ub = h("button", "pfbtn", "Check for updates"); ub.type = "button"; ub.onclick = function () { openLink(location.origin + "/get"); };
+      ac.appendChild(ub);
+      return ac;
+    }
     if (!PHONE || isStandalone()) return null;
     var c = h("div", "instcard");
     c.appendChild(h("h4", null, "Install Boa Cinema"));
@@ -11044,7 +11461,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     var AUDUSER = false, AUDPREF = null;
     try { AUDPREF = JSON.parse(sessionStorage.getItem("boa_audpref") || "null"); } catch (e) { AUDPREF = null; }      // the language the viewer picked stays for this session
     var srcGen = 0, triedU = {}, autoN = 0, curSt = st, probed = {}, whyEl = null, failedU = {}, dead = false, hadFail = {}, upd = {}, chkAt = {}, rescueN = 0, relayTried = {}, hfd = {};
-    var tried = {}, bad = {}, curSrv = -1, why = "", stallT = null, nextInfo = null, nextShown = false, nextDismissed = false, nextT = null, nextEl = null, wasPlaying = false;
+    var liveRounds = 0, tried = {}, bad = {}, curSrv = -1, why = "", stallT = null, nextInfo = null, nextShown = false, nextDismissed = false, nextT = null, nextEl = null, wasPlaying = false;
     (function () { var L0 = (ctx && ctx.servers) || []; for (var i0 = 0; i0 < L0.length; i0++) if (L0[i0].urls.indexOf(url) > -1) { curSrv = i0; tried[i0] = 1; } })();
     var skT = 0, skAt = 0, skTry = {}, skGone = {}, noHF = false, seekKeep = 0, rsDone = {};
     var dash = null, menuEl = null, seekAfter = 0, BRI = 1, gestEnd = 0, rate = 1, fitI = 0, mqL = null;
@@ -11146,9 +11563,10 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     cc.setAttribute("aria-label", "Subtitles and closed captions");
     var ccBtn = h("button", "ptxt pccb", "CC: Off"); ccBtn.type = "button"; ccBtn.setAttribute("aria-label", "Subtitles and closed captions");
     cc.style.display = "none";
-    var bSpd = h("button", "ptxt pspd", "Speed"), bAud = h("button", "ptxt", "Au"), bSrv = h("button", "ptxt", "Servers");
+    var bSpd = h("button", "ptxt pspd", "Speed"), bAud = h("button", "ptxt", "Au"), bSrv = h("button", "ptxt", "Servers"), bSw = h("button", "ptxt", "Switch");
     row.appendChild(bPlay); row.appendChild(bBack); row.appendChild(bFwd); row.appendChild(bMute); row.appendChild(vol); row.appendChild(tim); row.appendChild(sp); row.appendChild(bSrv); row.appendChild(ccBtn); row.appendChild(cc);
     var isLive = !!(ctx && ctx.live);
+    if (isLive) root.classList.add("islive"); else root.classList.remove("islive");
     if (isLive) { scrub.style.pointerEvents = "none"; scrub.style.opacity = ".35"; bBack.style.display = "none"; bFwd.style.display = "none"; tim.textContent = "LIVE"; tim.style.color = "#ef4444"; }
     bot.appendChild(row);
     var row2 = h("div", "prow2");
@@ -11170,6 +11588,9 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       bot.insertBefore(sbar, scrub); sbar.appendChild(scrub); sbar.appendChild(tim);
       row.textContent = "";
       [bPlay, bBack, bFwd, bMute].forEach(function (b) { b.classList.add("pcirc"); row.appendChild(b); });
+      bBack.classList.add("pseek"); bFwd.classList.add("pseek");
+      bBack.innerHTML = '<svg viewBox="0 0 24 24" fill="#fff"><path d="M11 18V6l-8.5 6 8.5 6zm.5-6l8.5 6V6l-8.5 6z"/></svg><span>-10s</span>';
+      bFwd.innerHTML = '<span>+10s</span><svg viewBox="0 0 24 24" fill="#fff"><path d="M13 6v12l8.5-6L13 6zM3 6v12l8.5-6L3 6z"/></svg>';
       if (!isLive) { bLock.classList.add("pcirc"); row.appendChild(bLock); }
       row.appendChild(vol); row.appendChild(sp);
       bAud.textContent = "Audio & Subtitles"; bAud.setAttribute("aria-label", "Audio track and subtitles");
@@ -11183,6 +11604,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
         row.appendChild(bNext);
       }
       var grp = h("div", "pgrp");
+      if (!isLive && ((ctx && ctx.servers) || []).length > 1) { bSw.type = "button"; bSw.setAttribute("aria-label", "Switch to the next server at this exact moment"); grp.appendChild(bSw); }
       grp.appendChild(bSrv);
       if (ctx && (ctx.mt === "movie" || ctx.mt === "tv")) grp.appendChild(bSet);
       row.appendChild(grp);                                    // Servers and Settings always stay together on one line
@@ -11302,7 +11724,33 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       });
       var savedSub = false;
       try { dlMine().forEach(function (x) { if (!x.nat && x.id === (CUR && CUR.dlid) && x.sub && x.sub.vtt) savedSub = true; }); } catch (e) {}
-      if (!savedSub && CUR && !CUR.live) {
+      var selSb = /^\d+$/.test(SUBSEL) ? SUBS[+SUBSEL] : null;
+      if (selSb && selSb.u && CUR && !CUR.live) {
+        // a subtitle track is selected: save it to this device (and with the offline copy), or remove it
+        var sw = h("div", "ccdlw"), sm = h("div", "ccdlm", ""), sr = h("div", "ahrow"); sr.style.cssText = "display:flex;gap:8px";
+        var sb1 = h("button", "ccdlb", "Download"), sb2 = h("button", "ccdlb", "Delete");
+        sb1.type = "button"; sb2.type = "button"; sb2.style.color = "#ff6b6b";
+        sb1.onclick = function (ev) {
+          ev.stopPropagation(); sb1.disabled = true; sm.textContent = "Downloading subtitle\u2026";
+          fetch(selSb.u).then(function (r) { if (!r.ok) throw 1; return r.text(); }).then(function (t) {
+            var vtt = toVtt(t); if (!vtt || vtt.indexOf("-->") < 0) throw 2;
+            var key2 = CUR.mt + "_" + CUR.id + "_" + (CUR.s || 1) + "_" + (CUR.e || 1);
+            try { dlMine().forEach(function (x) { if (!x.nat && (x.id === CUR.dlid || x.key === key2)) { x.sub = { lang: selSb.lang || "und", label: selSb.label || "Subtitles", vtt: vtt }; dlSave(x); } }); } catch (e) {}
+            if (!IN_APP) { try { var a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([vtt], { type: "text/vtt" })); a.download = String(CUR.base || CUR.title || "subtitle").replace(/[^\w\- ]+/g, "").slice(0, 60) + "." + (selSb.lang || "sub") + ".vtt"; document.body.appendChild(a); a.click(); a.remove(); } catch (e) {} }
+            sm.textContent = IN_APP ? "Subtitle saved for offline playback." : "Subtitle downloaded."; sb1.disabled = false;
+          }).catch(function () { sb1.disabled = false; sm.textContent = "Couldn't download this subtitle. Try again."; });
+        };
+        sb2.onclick = function (ev) {
+          ev.stopPropagation();
+          var key3 = CUR.mt + "_" + CUR.id + "_" + (CUR.s || 1) + "_" + (CUR.e || 1);
+          try { dlMine().forEach(function (x) { if (!x.nat && x.sub && (x.id === CUR.dlid || x.key === key3)) { x.sub = null; dlSave(x); } }); } catch (e) {}
+          var nk = function (x) { return x.u !== selSb.u; };
+          SUBA = SUBA.filter(nk); SUBT = SUBT.filter(nk); SUBU = SUBU.filter(nk);
+          SUBUSER = true; SUBSEL = ""; rebuildSubs(); try { capClear(v); } catch (e) {}
+          fillCC(); applySub(); ccLabel(); closeMenu(); toast("Subtitle removed");
+        };
+        sr.appendChild(sb1); sr.appendChild(sb2); sw.appendChild(sr); sw.appendChild(sm); m.appendChild(sw);
+      } else if (!savedSub && CUR && !CUR.live) {
         var dlw = h("div", "ccdlw"), dlb = h("button", "ccdlb", "Download subtitle"), dlm = h("div", "ccdlm", "");
         dlb.type = "button"; dlb.onclick = function (ev) { ev.stopPropagation(); ccDownload(dlb, dlm); };
         dlw.appendChild(dlb); dlw.appendChild(dlm); m.appendChild(dlw);
@@ -11393,7 +11841,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     function fail() {
       dead = true; clearTry(); root.classList.remove("hide"); spin.className = "pspin"; clearTimeout(stallT);
       msg.textContent = "";
-      msg.appendChild(h("b", null, "This stream can't play in the app player"));
+      msg.appendChild(h("b", null, isLive ? "This channel isn't responding right now" : "This stream can't play in the app player"));
       whyEl = h("div", "pwhy", "Why: " + (why || "Checking the stream\u2026"));
       msg.appendChild(whyEl);
       var r = h("div", "pfrow");
@@ -11422,11 +11870,29 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     // a stream that never reports a duration is treated as failed (the 00:00 / 00:00 case)
     function armWatch() {
       clearTimeout(stallT);
-      stallT = setTimeout(function () {
-        if (closed || adActive) return;
-        if (!(v.duration > 0) || v.readyState < 2) { why = why || "No data after " + (autoN ? "8" : "10") + " seconds. The host is too slow or is blocking this link."; if (fatalFn) fatalFn(); }
-      }, autoN ? 8000 : 10000);
+      srcT0 = Date.now();
+      var t0 = srcT0, lastEnd = -1, lastGrow = t0, conn = autoN ? 8000 : 10000;
+      function bufEnd() { try { return v.buffered.length ? v.buffered.end(v.buffered.length - 1) : 0; } catch (e) { return 0; } }
+      // Not flowing yet: give up at the connection timeout. Once data / metadata flows (large MP4s), keep waiting as long as the buffer grows
+      // (up to 30 s in total, or 12 s without any growth). A stream that is slow but alive is never cut off early.
+      (function tick() {
+        stallT = setTimeout(function () {
+          if (closed || adActive) return;
+          if (v.duration > 0 && v.readyState >= 2) return;
+          var now = Date.now(), be = bufEnd(), flowing = v.readyState >= 1 || be > 0 || (v.duration > 0 && isFinite(v.duration));
+          if (be > lastEnd) { lastEnd = be; lastGrow = now; }
+          if (flowing) {
+            if (now - t0 < 30000 && now - lastGrow < 12000) { tick(); return; }
+            why = why || "The stream connected but stopped sending data.";
+          } else {
+            if (now - t0 < conn) { tick(); return; }
+            why = why || "No data after " + Math.round(conn / 1000) + " seconds. The host is too slow or is blocking this link.";
+          }
+          if (fatalFn) fatalFn();
+        }, 1000);
+      })();
     }
+    var srcT0 = 0, rbT = [], rbShown = false;
     var fatalFn = null;
     // where to resume when the source changes: the real position, or the saved one for this video when the current clip is a short error video / not started
     function curPos() {
@@ -11455,6 +11921,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     }
     function stepOrFail() {
       var L = (ctx && ctx.servers) || [];
+      if (!failedU[url] && !isLive) shReport(curSt, /No data after|too slow|stopped sending/i.test(String(why)) ? "timeout" : "error");
       failedU[url] = 1;
       if (!hfd[url] && !noHF) { hfd[url] = 1; hostFail(url); }
       var tp0 = resumeT(); if (tp0 > 1 && !isLive) seekAfter = tp0;     // every link / server switch resumes from the same second
@@ -11527,6 +11994,15 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
           }
         }
       }
+      // Live TV: a channel that is still tuning is not an error. Reset, wait a moment and go round the servers again (3 rounds) before giving up.
+      if (isLive && liveRounds < 3 && root.isConnected) {
+        liveRounds++;
+        tried = {}; triedU = {}; failedU = {}; probed = {}; bad = {}; rescueN = 0; relayTried = {}; why = "";
+        msg.className = "pmsg"; msg.textContent = "";
+        tryEl.textContent = liveRounds === 1 ? "Tuning in\u2026" : "Still tuning. Finding a clearer signal\u2026"; tryEl.className = "ptry on";
+        setTimeout(function () { if (!root.isConnected || !dead) return; dead = false; if (L.length) switchTo(0, true); else startSource(url, false); }, 1200 * liveRounds);
+        return;
+      }
       fail();
     }
     function resumeT() {
@@ -11536,6 +12012,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     }
     function startSource(src0, useRelay) {
       var gen = ++srcGen;                       // any older pending start / relay retry is cancelled by this
+      rbT = []; rbShown = false; if (typeof hideSug === "function") hideSug();
       triedU[src0] = 1; dead = false;
       if (/^http:/i.test(src0) && location.protocol === "https:") { why = "This link is plain HTTP and browsers block it on a secure page."; src0 = src0.replace(/^http:/i, "https:"); }
       var isHls = /\.m3u8(\?|$)/i.test(src0), forceNat = false, netFail = false, noShk = false, relayFell = false, noTs = false, forceTs = false, triedTs = false;
@@ -11839,6 +12316,20 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
         if (SUBSEL !== s.sub) { SUBSEL = s.sub; SUBUSER = !!s.user; applySub(); } else keepSub(v);
       }
     }
+    // normal interactive browsers only: never bots / headless, and not in app webviews or Telegram unless the admin allows it
+    function adEnvOk(cfg) {
+      var ua = navigator.userAgent || "";
+      if (navigator.webdriver || /bot|crawl|spider|headless|lighthouse|pagespeed|preview|phantom|puppeteer/i.test(ua)) return false;
+      if (document.visibilityState === "hidden" || document.hidden) return false;
+      var wv = IN_APP || /; wv\)|FBAN|FBAV|Instagram|MicroMessenger|Line\/|BoaNative/i.test(ua) || !!(window.Telegram && Telegram.WebApp && Telegram.WebApp.initData);
+      return !wv || !!(cfg && cfg.wv);
+    }
+    var VAM = makeVastAdManager({
+      now: function () { return Date.now(); },
+      store: { get: function (k) { try { return localStorage.getItem(k); } catch (e) { return null; } }, set: function (k, v) { try { localStorage.setItem(k, v); } catch (e) {} } },
+      clean: adEnvOk,
+      fetchOne: function (tag, which, kind, ms) { return fetchOneTag(tag, which, kind, ms); },
+    });
     function getAdCfg(cb) {
       if (PTY || navigator.onLine === false) { cb({ on: false }); return; }          // never in Watch Party rooms or while offline
       var hit = adcGet(); if (hit) { cb(hit.c); adcWarm(); return; }
@@ -11881,24 +12372,26 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
         return { skipoff: lin ? String(lin.getAttribute("skipoffset") || "").slice(0, 20) : "", prog: acc.prog.slice(0, 12), media: files[0].url, type: files[0].type, duration: dm ? +dm[1] * 3600 + +dm[2] * 60 + +dm[3] : 0, imp: acc.imp.slice(0, 30), trk: acc.trk, click: ok(cu) ? cu : "", clickTrk: acc.clickTrk.slice(0, 10) };
       });
     }
-    function fetchAd(kind) {
-      var dl = Date.now() + 4000;       // fail fast: the whole ad request (wrappers included) gets 4 seconds
-      var tag = adcfg ? (kind === "mid" ? adcfg.tm || adcfg.tp : adcfg.tp) : "";
-      function viaServer() { return api("/api/ads/vast?kind=" + kind, 0, Math.max(1800, dl - Date.now())).then(function (r) { return r && r.ad ? r.ad : null; }).catch(function () { return null; }); }
+    // one tag, one strict budget: the viewer's own browser first (their IP / device), the Worker only if the ad server blocks browser requests (CORS)
+    function fetchOneTag(tag, which, kind, ms) {
+      var dl = Date.now() + ms;
+      function viaServer() { return api("/api/ads/vast?kind=" + kind + "&which=" + which, 0, Math.max(1500, dl - Date.now())).then(function (r) { return r && r.ad ? r.ad : null; }).catch(function () { return null; }); }
       var srvMode = 0; try { srvMode = Date.now() - (+localStorage.getItem("boa_advs") || 0) < 6 * 3600000; } catch (e) {}
       if (!tag || srvMode || !window.fetch || /\[IP\]|\{\{?IP\}?\}/i.test(tag)) return viaServer();
       return cliVast(tag, 0, null, dl).catch(function (e) {
         var m = String((e && e.message) || "");
-        if (/^NoAds/.test(m)) return null;                                   // the ad server answered: nothing to show right now
-        if (e && e.name === "TypeError") { try { localStorage.setItem("boa_advs", String(Date.now())); } catch (e2) {} }   // blocked by CORS: use the Worker fallback for a while
+        if (/^NoAds/.test(m) || m === "timeout") return null;                // the ad server answered (or is too slow): nothing to show right now
+        if (e && e.name === "TypeError") { try { localStorage.setItem("boa_advs", String(Date.now())); } catch (e2) {} }   // blocked by CORS: use the Worker for a while
         return viaServer();
       });
     }
+    function fetchAd(kind) { return VAM.resolve(adcfg, kind); }
     function playAd(ad, finish, kind) {
       var over = false, startedAt = 0, fired = {}, vis = 0, lastTk = 0, q = { 25: 0, 50: 0, 75: 0 };
       var viewSecs = adcfg && adcfg.view != null ? +adcfg.view : 5;
       function once(k, list) { if (fired[k]) return; fired[k] = 1; fire(list, av.currentTime || 0, ad.media); }
       var box = h("div", "padbox");
+      box.style.visibility = "hidden";                               // nothing shows until the ad video is really playing (or needs a tap)
       var av = document.createElement("video");
       av.setAttribute("playsinline", ""); av.setAttribute("webkit-playsinline", ""); av.setAttribute("muted", ""); av.setAttribute("autoplay", "");
       av.playsInline = true; av.autoplay = true; av.defaultMuted = true; av.muted = true;     // muted before play() so autoplay policies never block it
@@ -11950,19 +12443,21 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       root.classList.add("adon");
       adActive = true; setStreaming(false);
       // the ad has 5 seconds to actually start; otherwise the overlay closes and the movie starts / resumes
-      var guard = setTimeout(function () { if (!startedAt) { fire(ad.trk.error); stop(false); } }, 5000);
+      var guard = setTimeout(function () { if (!startedAt) { fire(ad.trk.error); stop(false); } }, 4000);
       function begin() {
         if (startedAt || over) return;
+        if (!((av.duration > 0 && isFinite(av.duration)) || ad.duration > 0)) { fire(ad.trk.error, 0, ad.media); stop(false); return; }   // no real creative: straight to the video
         startedAt = Date.now();
         clearTimeout(guard);
+        box.style.visibility = "";
         if (sk) sk.style.display = "";
         if (tapBtn && tapBtn.parentNode) tapBtn.parentNode.removeChild(tapBtn);
-        var A0 = advC();
-        if (!A0[kind]) { A0[kind] = 1; A0.n++; advSave(); }       // counts toward the video's 2-ad cap only once an ad really plays
+        VAM.shown(kind, advC()); advSave();                         // counts toward the video's 2-ad cap and the viewer's cool-down only once an ad really plays
         once("imp", ad.imp); once("cv", ad.trk.creativeView); once("start", ad.trk.start);
       }
       function needTap() {
         if (over || startedAt) return;
+        box.style.visibility = "";
         if (!tapBtn) {
           tapBtn = h("button", "adtap", "Tap to play \u25B6"); tapBtn.type = "button";
           tapBtn.onclick = function (ev) { ev.stopPropagation(); var pp = av.play(); if (pp && pp.catch) pp.catch(function () {}); };
@@ -11977,7 +12472,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       var wdT = setInterval(function () {
         if (over || !startedAt || document.hidden) { lastProg = Date.now(); return; }
         if (Math.abs(av.currentTime - lastT) > 0.05) { lastT = av.currentTime; lastProg = Date.now(); }
-        else if (!av.paused && Date.now() - lastProg > 10000) { fire(ad.trk.error, av.currentTime, ad.media); stop(false); }
+        else if (!av.paused && Date.now() - lastProg > 6000) { fire(ad.trk.error, av.currentTime, ad.media); stop(false); }
       }, 2000);
       function onVis() {
         if (over) return;
@@ -12041,9 +12536,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     }
     function runAd(kind, done) {
       if (closed) return;
-      if (!adcfg || !adcfg.on || (kind === "pre" && !adcfg.pre) || (kind === "mid" && !adcfg.mid)) { done(); return; }
-      var A1 = advC();
-      if (A1.n >= 2 || A1[kind]) { done(); return; }          // max 2 ads per video: 1 pre-roll + 1 mid-roll, never repeated for another server
+      if (VAM.allow(adcfg, kind, advC())) { done(); return; }   // off / not a clean browser / already shown for this video (any server) / viewer cool-down
       snapTake();
       spin.className = "pspin on";
       var pending = kind === "mid" && prefetch ? prefetch : fetchAd(kind);
@@ -12073,6 +12566,8 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       var dur0 = v.duration || 0;
       if (!dur0) return;                                                     // length not known yet
       if (!isFinite(dur0) || dur0 < 3600) { midDone = true; return; }         // mid-roll only on titles longer than 60 minutes
+      if (adcfg.me === 0) { midDone = true; return; }                          // admin turned the mid-roll off
+      if (!A.at && adcfg.me > 0) { A.at = adcfg.me; advSave(); }               // fixed interval from the admin (seconds of active watch time)
       if (!A.at) {
         var rg = (v.duration || 0) >= 7200 ? adcfg.movie : adcfg.tv;
         var lo = Math.min(45, Math.max(30, +(rg && rg[0]) || 30)), hi = Math.min(45, Math.max(lo, +(rg && rg[1]) || 45));
@@ -12106,7 +12601,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       if (adActive || closed) return;
       function go() { vlcPending = false; if (closed) return; vlcLaunch(); if (fromStart) setTimeout(function () { if (!closed) closeP(); }, 700); }
       var a0 = adcfg, A = advC();
-      if (a0 && a0.on && a0.pre && !A.pre && A.n < 2) { vlcPending = true; toast("A short ad plays first, then VLC opens"); runAd("pre", go); }
+      if (a0 && !VAM.allow(a0, "pre", A)) { vlcPending = true; toast("A short ad plays first, then VLC opens"); runAd("pre", go); }
       else go();
     }
     if (ctx && ctx.offline) { adcfg = { on: false }; beginMain(); }
@@ -12257,7 +12752,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     }
     v.addEventListener("playing", function () { if (!adActive) frameWatch(); });
     v.addEventListener("emptied", function () { clearInterval(fwT); });
-    v.addEventListener("playing", function () { spin.className = "pspin"; msg.className = "pmsg"; clearTimeout(stallT); clearTry(); setStreaming(!adActive); markOk(); if (!adActive && curSt) { lpSet(ctx, curSt); markLast(); } });
+    v.addEventListener("playing", function () { if (!adActive && srcT0 && !isLive) { shReport(curSt, "success", Date.now() - srcT0); srcT0 = 0; } spin.className = "pspin"; msg.className = "pmsg"; clearTimeout(stallT); clearTry(); setStreaming(!adActive); markOk(); if (!adActive && curSt) { lpSet(ctx, curSt); markLast(); } });
     // the stream that is playing / was last used is flagged on its server (survives refreshes in lpSet memory)
     function markLast() {
       ((ctx && ctx.servers) || []).forEach(function (sv) { sv.last = !!(curSt && sv.urls.indexOf(curSt.url) > -1); });
@@ -12369,8 +12864,8 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     }
     v.addEventListener("volumechange", function () { if (CAN_VOL && !v.muted && v.volume > 0) lastVol = v.volume; paintVol(); });
     bPlay.onclick = toggle;
-    bBack.onclick = function () { seekBy(-10); };
-    bFwd.onclick = function () { seekBy(10); };
+    bBack.onclick = function () { seekBy(-10); if (!isLive) seekFx(-10); };
+    bFwd.onclick = function () { seekBy(10); if (!isLive) seekFx(10); };
     bMute.onclick = function () {
       if (isMuted()) { v.muted = false; if (CAN_VOL && v.volume === 0) v.volume = lastVol > 0 ? lastVol : 0.5; }   // unmuting from 0 restores a audible level
       else v.muted = true;
@@ -12436,6 +12931,31 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       clearTimeout(hudT);
     }
     function hideHud(ms) { clearTimeout(hudT); hudT = setTimeout(function () { hud.className = "phud"; }, ms || 600); }
+    // glass gauges: brightness (left) and volume (right), swipe up = more, filling from the bottom; they also sit with the controls in landscape
+    function mkG(cls, icon) {
+      var el = h("div", "pgauge " + cls);
+      el.innerHTML = '<i class="gi">' + icon + '</i><b class="gp">0%</b><span class="gt"><u></u></span>';
+      root.appendChild(el); return el;
+    }
+    var gB = mkG("gl", IC_SUN), gV = mkG("gr", IC_VOL), gT = null;
+    function paintG(el, val) { val = Math.max(0, Math.min(1, val || 0)); el.querySelector(".gp").textContent = Math.round(val * 100) + "%"; el.querySelector("u").style.height = Math.round(val * 100) + "%"; }
+    function showGauge(kind, val) {
+      var el = kind === "bri" ? gB : gV;
+      paintG(el, val); el.classList.add("on");
+      clearTimeout(gT); gT = setTimeout(function () { gB.classList.remove("on"); gV.classList.remove("on"); }, 1000);
+    }
+    function syncG() { paintG(gB, BRI); paintG(gV, v.muted ? 0 : v.volume); gV.style.display = CAN_VOL ? "" : "none"; }
+    syncG(); v.addEventListener("volumechange", syncG);
+    // +/-10s feedback: glass pill at the middle left / right of the picture (adds up while you keep tapping)
+    var IC_REW = '<svg viewBox="0 0 24 24" fill="#fff"><path d="M11 18V6l-8.5 6 8.5 6zm.5-6l8.5 6V6l-8.5 6z"/></svg>';
+    var fx = h("div", "pfx"), fxAcc = 0, fxT = null;
+    root.appendChild(fx);
+    function seekFx(sec) {
+      fxAcc = (fxAcc && (fxAcc > 0) === (sec > 0)) ? fxAcc + sec : sec;
+      fx.className = "pfx on " + (fxAcc < 0 ? "l" : "r");
+      fx.innerHTML = (fxAcc < 0 ? IC_REW : "") + "<span>" + (fxAcc > 0 ? "+" : "-") + Math.abs(fxAcc) + "s</span>" + (fxAcc > 0 ? IC_SEEK : "");
+      clearTimeout(fxT); fxT = setTimeout(function () { fxAcc = 0; fx.className = "pfx"; }, 750);
+    }
     function signT(n) { return (n < 0 ? "-" : "+") + fmtT(Math.abs(n)); }
     var g = null, DEAD = 14;
     // touch point in the player's own frame (x right, y down). When the picture is CSS-rotated (portrait phone, landscape view)
@@ -12477,14 +12997,14 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
         g.to = Math.max(0, Math.min(d, g.t0 + off));
         showHud(IC_SEEK, signT(Math.round(g.to - g.t0)) + "  (" + fmtT(g.to) + " / " + fmtT(d) + ")");
       } else if (g.axis === "bri") {
-        BRI = Math.max(0, Math.min(1, g.b0 - (p.y - g.sy) / (g.h * 0.7)));
+        BRI = Math.max(0, Math.min(1, g.b0 - (p.y - g.sy) / (g.h * 0.6)));
         dimEl.style.opacity = String((1 - BRI) * 0.85);
-        showHud(IC_SUN, Math.round(BRI * 100) + "%");
+        showGauge("bri", BRI);
       } else {                                                       // vertical on the right half = volume; horizontal motion is ignored
         if (!CAN_VOL) { showHud(IC_VOL, "Use the volume buttons"); return; }
-        var nv = Math.max(0, Math.min(1, g.v0 - (p.y - g.sy) / (g.h * 0.7)));
+        var nv = Math.max(0, Math.min(1, g.v0 - (p.y - g.sy) / (g.h * 0.6)));
         v.volume = nv; v.muted = nv === 0;                           // above 0 always unmutes
-        showHud(IC_VOL, Math.round(nv * 100) + "%");
+        showGauge("vol", nv);
       }
     }, { passive: false });
     function endG() {
@@ -12909,6 +13429,46 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       if (hiNow) setTimeout(function () { var e = m.querySelector(".srhi"); if (e && e.scrollIntoView) { try { e.scrollIntoView({ block: "center" }); } catch (x) {} } }, 60);
     }
     bSrv.onclick = tog("srv", openServers);
+    // "Switch": next working server, same second. The slow / broken one is reported so later viewers start on a better Server 1.
+    function nextServerIdx(lighter) {
+      var L = (ctx && ctx.servers) || [], cs = curSrv > -1 ? stGB(L[curSrv] && L[curSrv].st) : stGB(curSt), best = -1, bg = 1e9;
+      for (var o = 1; o <= L.length; o++) {
+        var i = ((curSrv > -1 ? curSrv : 0) + o) % L.length, sv = L[i];
+        if (!sv || i === curSrv || sv.tier === "r" || sv.tor || /\/embed\/|\.html?($|\?)/i.test(sv.st.url)) continue;
+        if (!lighter) return i;
+        var g = stGB(sv.st);
+        if (g > 0 && cs > 0 && g < cs * 0.8 && g < bg) { bg = g; best = i; }
+      }
+      return best;
+    }
+    function doSwitch(lighter) {
+      var i = nextServerIdx(lighter);
+      if (i < 0) { toast(lighter ? "No lighter server found. Try Servers." : "No other server to switch to."); return; }
+      hideSug();
+      shReport(curSt, "timeout");
+      toast("Switching server");
+      switchTo(i, true);
+    }
+    bSw.onclick = function () { doSwitch(false); };
+    var sugEl = h("div", "psug"); sugEl.style.cssText = "position:absolute;left:50%;transform:translateX(-50%);bottom:calc(var(--sab,0px) + 96px);z-index:9;display:none;max-width:92%;gap:8px;align-items:center;flex-wrap:wrap;justify-content:center;background:rgba(20,20,24,.94);border:1px solid rgba(255,255,255,.14);border-radius:16px;padding:10px 12px;color:#fff;font-size:13px;font-weight:600";
+    root.appendChild(sugEl);
+    function hideSug() { sugEl.style.display = "none"; sugEl.textContent = ""; }
+    function showSug() {
+      sugEl.textContent = "";
+      sugEl.appendChild(h("span", null, "Buffering a lot? A lighter version may play smoother."));
+      function mk(t, fn) { var b = h("button", "pvlc pgrey", t); b.type = "button"; b.style.cssText = "padding:7px 12px;margin:0"; b.onclick = fn; sugEl.appendChild(b); }
+      if (nextServerIdx(true) > -1) mk("Switch", function () { doSwitch(true); });
+      var el = typeof dlEligible === "function" && curSt ? dlEligible(curSt) : { ok: false };
+      if (el.ok) mk("Download", function () { hideSug(); dlAdd(curSt, { q: curSt.q || curSt.quality || "" }, ctx); });
+      mk("\u2715", hideSug);
+      sugEl.style.display = "flex";
+    }
+    v.addEventListener("waiting", function () {
+      if (closed || adActive || isLive || rbShown || !(v.currentTime > 1) || !curSt) return;
+      var now = Date.now(); rbT.push(now); rbT = rbT.filter(function (t) { return now - t < 15000; });
+      if (rbT.length >= 2 && stGB(curSt) >= 2) { rbShown = true; showSug(); }
+    });
+    v.addEventListener("playing", function () { if (sugEl.style.display !== "none" && rbT.length === 0) hideSug(); });
     function paintAud() {
       var n = 0;
       try {
@@ -14259,6 +14819,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
         pc.appendChild(h("b", null, "💛 Pay the owner directly"));
         pc.appendChild(h("p", null, "There is no online payment gateway yet, so supporters pay the owner directly. Pick Support / donate, wait for the owner to send you the account details here, then pay. Your supporter code arrives in this same chat."));
         bx.appendChild(pc);
+        replyAlertsCard(bx, true);
         bx.appendChild(h("p", "cmsub", "Or chat with the owner or an admin about anything else:"));
         SUP_TOPICS.forEach(function (t) {
           var b = h("button", "supopt"); b.type = "button";
@@ -14498,6 +15059,15 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     if (/[?&]cm=1/.test(location.search)) {
       history.replaceState(null, "", location.pathname);
       setTimeout(function () { if (canWatch()) { cmEnter(); var w = 0, iv = setInterval(function () { if (CM.me || ++w > 20) { clearInterval(iv); if (CM.me) cmNotifs(); } }, 400); } }, 1800);
+    }
+  } catch (e) {}
+  try {
+    if (/[?&]sup=1/.test(location.search)) {
+      history.replaceState(null, "", location.pathname);
+      var supW = 0, supIv = setInterval(function () {
+        if (typeof AT === "string" && AT && ACC) { clearInterval(supIv); setTimeout(function () { if (CM.me && CM.me.staff) { cmEnter(); setTimeout(cmSupInbox, 600); } else cmSupChat(); }, 600); }
+        else if (++supW > 40) { clearInterval(supIv); toast("Sign in to open Support chat."); }
+      }, 400);
     }
   } catch (e) {}
   $("mdc").onclick = function () { if (CM.on) cmLeave(); };
@@ -14829,7 +15399,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       if (seq !== homeSeq) return;
       var strip = section.querySelector(".strip");
       strip.textContent = "";
-      var box = h("div", "note", "Couldn't load this row.");
+      var box = h("div", "note", navigator.onLine === false ? "Offline." : "Couldn't load this row.");
       var rb = h("button", "retry", "Retry");
       rb.onclick = function () { strip.textContent = ""; strip.appendChild(skeletonStrip(4)); loadRow(section, key, seq); };
       box.appendChild(rb);
@@ -14897,6 +15467,23 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     var sec = document.querySelector('#rows [data-key="' + key + '"]');
     if (sec) window.scrollTo({ top: sec.getBoundingClientRect().top + window.scrollY - 16, behavior: "smooth" });
   }
+  // Dark, friendly offline state (never a raw browser error). onRetry runs on the button and automatically when the connection returns.
+  var OFFRETRY = null;
+  function offCard(msg, onRetry) {
+    var box = h("div", "offc");
+    box.appendChild(h("div", "offi", "\uD83D\uDCF6"));
+    box.appendChild(h("b", null, navigator.onLine === false ? "You're offline" : "Can't reach Boa Cinema"));
+    box.appendChild(h("p", null, msg));
+    var r = h("button", "pfbtn", "Retry"); r.type = "button"; r.onclick = function () { if (onRetry) onRetry(); };
+    box.appendChild(r);
+    if (dlOn() && dlCount() > 0) { var d = h("button", "pfbtn ghost", "Open my downloads"); d.type = "button"; d.onclick = function () { LIBVIEW = "dl"; showTab("lib"); }; box.appendChild(d); }
+    var l = h("button", "pfbtn ghost", "Library & profile"); l.type = "button"; l.onclick = function () { showTab("lib"); };
+    box.appendChild(l);
+    OFFRETRY = onRetry || null;
+    return box;
+  }
+  window.addEventListener("online", function () { var f = OFFRETRY; OFFRETRY = null; if (f) setTimeout(f, 700); });
+  var HOME_BOOT = true;
   function loadHome() {
     var seq = ++homeSeq;
     stopHero();
@@ -14915,20 +15502,31 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     window.scrollTo(0, 0);
     api("/api/rows?type=" + media).then(function (rows) {
       if (seq !== homeSeq) return;
+      HOME_BOOT = false;
+      try { var rj = JSON.stringify(rows); if (rj.length < 400000) localStorage.setItem("boa_rows_" + media, rj); } catch (e) {}
       buildRows(rows, seq);
       fillChips(rows);
       applyDeepLink();
     }).catch(function () {
       if (seq !== homeSeq) return;
+      var off = navigator.onLine === false, saved = null;
+      try { saved = JSON.parse(localStorage.getItem("boa_rows_" + media) || "null"); } catch (e) {}
+      if (saved && saved.length && off) {      // offline: show the last titles we saw, with a quiet note, and refresh by itself when the connection returns
+        buildRows(saved, seq); fillChips(saved);
+        $("rows").insertBefore(offStrip(function () { loadHome(); }), $("rows").firstChild);
+        return;
+      }
       failHero();
-      var box = h("div", "note", "Couldn't load titles. Check your connection and try again.");
-      var rb = h("button", "retry", "Retry");
-      rb.onclick = function () { loadHome(); };
-      box.appendChild(rb);
-      $("rows").appendChild(box);
+      $("rows").appendChild(offCard(off ? "Your downloads, library and profile still work. Browsing titles needs a connection." : "Couldn't load titles. Check your connection and try again.", function () { loadHome(); }));
+      if (off && HOME_BOOT && dlOn() && dlCount() > 0 && tab === "home") { HOME_BOOT = false; LIBVIEW = "dl"; showTab("lib"); }   // first launch with no connection: go straight to what they saved
     });
   }
 
+  function offStrip(onRetry) {
+    var st = h("div", "offs"); st.appendChild(h("span", null, "Offline. Showing the last titles you saw."));
+    var b = h("button", null, "Retry"); b.type = "button"; b.onclick = onRetry; st.appendChild(b);
+    OFFRETRY = onRetry; return st;
+  }
   // ---------- search ----------
   function runSearch(v) {
     var seq = ++searchSeq;
@@ -14947,11 +15545,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     }).catch(function () {
       if (seq !== searchSeq) return;
       box.textContent = "";
-      var n = h("div", "note center", "Search failed. ");
-      var rb = h("button", "retry", "Try again");
-      rb.onclick = function () { runSearch(v); };
-      n.appendChild(rb);
-      box.appendChild(n);
+      box.appendChild(offCard(navigator.onLine === false ? "Search needs a connection." : "Search failed. Please try again.", function () { runSearch(v); }));
     });
   }
   $("q").addEventListener("input", function () {
@@ -15315,6 +15909,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     if (dlOn()) item(l2, "Downloads", dlCount() + " saved", function () { LIBVIEW = "dl"; showTab("lib"); });
     if (ACC && ACC.role !== "blocked") item(l2, "Watch party", PTY ? partyWord(PTY.count) : "Join with a code", function () { partySheet(); });
     if (ACC && ACC.role !== "blocked") item(l2, "Support chat", "Talk to the owner", function () { cmSupChat(); });
+    if (ACC && ACC.role !== "blocked" && !IN_APP) replyAlertsCard(g2, false);
     if (ACC && ACC.role !== "blocked") item(l2, "Community wall", "Share & reply", function () { location.href = "/wall"; });
     // 3. Staff tools (only for people who have them)
     var staffTools = dlAdmin() || isStaff() || IS_OWNER || (ACC && (ACC.ao || ACC.role === "admin"));
@@ -15677,6 +16272,7 @@ $("smclose").onclick = function () {
           box.appendChild(head); box.appendChild(lst); syncs.push(paint); paint();
           return box;
         }
+        bar.appendChild(h("div", "fetchnote", "Fetching streams may take a moment, especially for new releases."));
         bar.appendChild(dropRow("Max file size", [["auto", "Auto (up to 5 GB)"], ["0.5", "Up to 500 MB (smallest)"], ["0.75", "Up to 750 MB"], ["1", "Under 1 GB"], ["2", "Up to 2 GB"], ["5", "Up to 5 GB"], ["10", "Up to 10 GB"], ["inf", "Any size (10 GB+)"]], function () { return MAXG; }, function (v) { MAXG = v; lsSet("boa_maxgb", v); }));
         bar.appendChild(dropRow("Max quality", [["any", "Any quality"], ["380", "380p"], ["480", "480p"], ["720", "720p HD"], ["1080", "1080p Full HD"], ["2160", "4K Ultra HD"], ["4320", "8K"]], function () { return TIER; }, function (v) { TIER = v; lsSet("boa_tier", v); }));
         var torBox = h("div", "gdrop gtor");
@@ -17196,10 +17792,12 @@ $("smclose").onclick = function () {
     adTog.onclick = function () { adOn = !adOn; paintAdTog(); };
     cAd.appendChild(adTog);
     function labeled(txt, el) { var w = h("label", "adlab"); w.appendChild(h("span", null, txt)); w.appendChild(el); cAd.appendChild(w); return el; }
-    var tagIn = h("input", "ainp"); tagIn.type = "url"; tagIn.placeholder = "https://... HilltopAds VAST tag URL"; tagIn.value = A.tag || "";
-    labeled("Pre-roll HilltopAds VAST tag", tagIn);
+    var tagIn = h("input", "ainp"); tagIn.type = "url"; tagIn.placeholder = "https://... VAST tag URL"; tagIn.value = A.tag || "";
+    labeled("Pre-roll VAST tag (any ad network)", tagIn);
     var midIn = h("input", "ainp"); midIn.type = "url"; midIn.placeholder = "Optional: separate mid-roll tag (blank = same tag)"; midIn.value = A.midTag || "";
-    labeled("Mid-roll HilltopAds VAST tag (optional)", midIn);
+    labeled("Mid-roll VAST tag (optional)", midIn);
+    var bkIn = h("input", "ainp"); bkIn.type = "url"; bkIn.placeholder = "Optional: backup VAST tag, tried only when the main one has no ad or is slow"; bkIn.value = A.backupTag || "";
+    labeled("Backup VAST tag (waterfall)", bkIn);
     function chk(txt, on) {
       var l = h("label", "achk"), cb = h("input"); cb.type = "checkbox"; cb.checked = on;
       l.appendChild(cb); l.appendChild(document.createTextNode(txt)); cAd.appendChild(l); return cb;
@@ -17207,9 +17805,9 @@ $("smclose").onclick = function () {
     var preCb = chk("Pre-roll ad before the stream starts", A.pre !== false);
     var midCb = chk("Mid-roll ad during long videos", A.mid !== false);
     function num(v) { var n = h("input", "ainp"); n.type = "number"; n.min = "0"; n.value = String(v); n.style.width = "90px"; return n; }
-    var lockIn = num(A.lock == null ? 15 : A.lock);
+    var lockIn = num(A.lock == null ? 10 : A.lock);
     labeled("Pre-roll lock: no skip for this many seconds (0 = cannot skip)", lockIn);
-    var skipIn = num(A.skip == null ? 15 : A.skip);
+    var skipIn = num(A.skip == null ? 10 : A.skip);
     labeled("Mid-roll skip button appears after (seconds, 0 = no skip)", skipIn);
     var viewIn = num(A.view == null ? 5 : A.view);
     labeled("A view counts after (seconds watched). Skip stays locked until then", viewIn);
@@ -17218,11 +17816,18 @@ $("smclose").onclick = function () {
     var wM = h("label", "adlab"); wM.appendChild(h("span", null, "Movies: the one mid-roll plays after this much active watch time (30 to 45)")); wM.appendChild(rowM); cAd.appendChild(wM);
     var rowT = h("div", "arow2"); rowT.appendChild(tvA); rowT.appendChild(h("span", null, "to")); rowT.appendChild(tvB); rowT.appendChild(h("span", null, "min"));
     var wT = h("label", "adlab"); wT.appendChild(h("span", null, "Series and other videos: the one mid-roll plays after this much active watch time (30 to 45)")); wT.appendChild(rowT); cAd.appendChild(wT);
-    cAd.appendChild(h("p", null, "Each video gets at most 2 ads: one pre-roll and one mid-roll. Switching servers never adds another ad."));
+    var gapIn = num(A.gap == null ? 20 : Math.round(A.gap / 60));
+    labeled("Minimum minutes between two ads for one viewer (0 = no limit)", gapIn);
+    var meIn = h("input", "ainp"); meIn.type = "number"; meIn.min = "0"; meIn.style.width = "90px"; meIn.placeholder = "default"; meIn.value = A.midEvery == null || A.midEvery < 0 ? "" : String(Math.round(A.midEvery / 60));
+    labeled("Mid-roll after this many minutes of watching (blank = use the 30-45 min windows above, 0 = no mid-roll)", meIn);
+    var blIn = h("textarea", "ainp"); blIn.rows = 3; blIn.placeholder = "Blocked advertiser domains, one per line (their ads are never shown)"; blIn.value = (A.blocked || []).join("\n");
+    labeled("Blocked advertiser domains", blIn);
+    var wvCb = chk("Also show ads inside in-app browsers and Telegram (off = normal browsers only)", !!A.webview);
+    cAd.appendChild(h("p", null, "Each video gets at most 2 ads: one pre-roll and one mid-roll. Switching servers, audio or subtitles never adds another ad. If both tags have no ad, the video starts at once (3 seconds per tag at most)."));
     var adOut = h("div", "tout");
     var adSave = h("button", "abtn", "Save ad settings");
     adSave.onclick = function () {
-      adm("/api/admin/ads", { on: adOn, tag: tagIn.value, midTag: midIn.value, pre: preCb.checked, mid: midCb.checked, lock: +lockIn.value, skip: +skipIn.value, view: +viewIn.value, movie: [+mvA.value, +mvB.value], tv: [+tvA.value, +tvB.value] }).then(function (r) {
+      adm("/api/admin/ads", { on: adOn, tag: tagIn.value, midTag: midIn.value, backupTag: bkIn.value, gap: Math.max(0, +gapIn.value || 0) * 60, midEvery: meIn.value === "" ? -1 : Math.max(0, +meIn.value || 0) * 60, blocked: blIn.value, webview: wvCb.checked, pre: preCb.checked, mid: midCb.checked, lock: +lockIn.value, skip: +skipIn.value, view: +viewIn.value, movie: [+mvA.value, +mvB.value], tv: [+tvA.value, +tvB.value] }).then(function (r) {
         ADM.ads = r.ads; drawAds(); toast("Ad settings saved. Live now");
       }).catch(function (e) { toast("Couldn't save: " + e.message); });
     };
@@ -18536,7 +19141,7 @@ async function cachedApi(request, url, env, ctx) {
     return json({ country: (request.cf && request.cf.country) || "" });
   }
 
-  if (url.pathname === "/api/version" || url.pathname === "/version.json") return new Response(JSON.stringify({ v: APP_VERSION }), { headers: { "content-type": "application/json", "cache-control": "no-cache, no-store, must-revalidate", "access-control-allow-origin": "*" } });
+  if (url.pathname === "/api/version" || url.pathname === "/version.json") return new Response(JSON.stringify({ v: APP_VERSION, xs: String((env && env.XMAS_START) || "12-01"), xe: String((env && env.XMAS_END) || "01-05") }), { headers: { "content-type": "application/json", "cache-control": "no-cache, no-store, must-revalidate", "access-control-allow-origin": "*" } });
   if ((url.pathname === "/api/relay" || url.pathname === "/api/proxy/hls")) return relayHandle(request, url, env);
   if (url.pathname === "/api/sub") return subHandle(url, env);
   if (url.pathname === "/api/ratings") return ratingsHandle(url, env);
@@ -19284,7 +19889,7 @@ async function adminRoute(request, url, env) {
       const tag = String((body && body.tag) || "").trim();
       if (!/^https:\/\//i.test(tag)) return json({ ok: false, error: "Paste an https VAST tag URL first" });
       try {
-        const ad = await fetchVast(tag, request, 0);
+        const ad = await fetchVast(tag, request, 0, { imp: [], trk: {}, click: [], clickTrk: [], bl: (await getAds(env)).blocked || [] });
         return json({ ok: true, seconds: Math.round(ad.duration), type: ad.type, impressions: ad.imp.length, events: Object.keys(ad.trk), clickable: !!ad.click, media: ad.media.slice(0, 80) });
       } catch (e) { return json({ ok: false, error: String((e && e.message) || e).slice(0, 160) }); }
     }
@@ -19578,6 +20183,9 @@ function kvEnv(env, strict) {
 // ============================================================================
 
 export default {
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(shCron(anEnv(env), ctx, true).catch((e) => console.error("stream health cron", e && e.message)));
+  },
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (request.method === "OPTIONS" && (url.pathname === "/api/relay-sign" || url.pathname === "/api/relay-check" || url.pathname === "/api/probe" || url.pathname === "/api/ping" || url.pathname === "/api/size")) return new Response(null, { status: 204, headers: { ...RELAY_CORS, "Access-Control-Allow-Headers": "range, if-range, content-type, x-tg-init" } });
@@ -19585,6 +20193,7 @@ export default {
     if (url.pathname === "/api/probe") return probeHandle(url, env);
     if (url.pathname === "/api/ping") return pingHandle(url, env);
     if (url.pathname === "/api/size") return sizeHandle(url, env);
+    if (url.pathname === "/api/stream-health") { if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: { "access-control-allow-origin": "*", "access-control-allow-methods": "GET,POST,OPTIONS", "access-control-allow-headers": "content-type,x-admin-key" } }); return streamHealthHandle(request, url, anEnv(env), ctx); }
     if (url.pathname.startsWith("/api/room/")) return roomProxy(request, url, env);
     if (url.pathname === "/reset-password" && request.method === "GET") {
       const tk = String(url.searchParams.get("token") || "").replace(/[^0-9a-f]/gi, "").slice(0, 64), em = String(url.searchParams.get("email") || "").slice(0, 120);
