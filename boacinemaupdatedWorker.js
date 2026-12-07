@@ -1378,7 +1378,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-06.146";
+const APP_VERSION = "2026-12-06.147";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 var OFFHTML='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Boa Cinema</title><style>html,body{margin:0;height:100%;background:#0a0a0a;color:#e4e4e7;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}body{display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}b{display:block;font-size:20px;margin:14px 0 6px}p{margin:0 0 20px;color:#a3a3a8}button{border:0;border-radius:999px;padding:12px 28px;font-weight:800;font-size:15px;background:#e50914;color:#fff}.i{font-size:44px}</style></head><body><div><div class="i">&#128268;</div><b>You are offline</b><p>Boa Cinema needs a connection to open for the first time. Your saved downloads will appear here once the app has opened once.</p><button onclick="location.reload()">Retry</button></div><script>addEventListener("online",function(){location.reload()})</script></body></html>';
@@ -6575,6 +6575,14 @@ body{background:radial-gradient(110% 36% at 50% -6%,rgba(229,9,20,.13),rgba(0,0,
 .offc .offi{font-size:34px}.offc b{display:block;font-size:18px;margin:10px 0 6px}.offc p{margin:0 0 16px;font-size:13.5px;color:#a3a3a8;line-height:1.5}
 .offc .pfbtn{display:block;width:100%;margin:8px 0 0;box-sizing:border-box}
 .offs{display:flex;align-items:center;gap:10px;margin:8px 14px;padding:9px 12px;border-radius:12px;background:#17171a;border:1px solid #2b2b2e;font-size:12.5px;color:#a3a3a8}.offs span{flex:1}.offs button{border:0;border-radius:999px;padding:6px 14px;font-weight:800;background:#e50914;color:#fff}
+/* v.147: Christmas hats get their own room on Who's watching; calmer, professional buffering indicator */
+html.xmas #profiles .pfgrid{row-gap:46px;column-gap:26px;padding-top:34px}
+html.xmas #profiles .pav:not(.add)::after{width:66%;left:0;top:-30%}
+html.xmas #profiles h1{margin-bottom:34px}
+@media (orientation:landscape) and (max-height:560px){html.xmas #profiles .pfgrid{row-gap:40px;column-gap:22px;padding-top:30px}html.xmas #profiles h1{margin-bottom:30px}}
+#player .pspin{gap:14px}
+#player .pspin::before{width:46px;height:46px;border:3px solid rgba(255,255,255,.2);border-top-color:#fff;border-right-color:rgba(255,255,255,.55);box-shadow:none;animation:pspinr .95s linear infinite}
+#player .pspin::after{content:"Buffering";font-size:13px;font-weight:600;letter-spacing:.4px;color:rgba(255,255,255,.88);text-shadow:0 1px 8px rgba(0,0,0,.8);padding-left:0}
 /* v.146: frosted-glass HUD (matches the app): standalone top buttons, glass lock / seek / scrubber, vertical brightness + volume gauges, centred lock */
 #player .pright{background:none;border:0;padding:0;border-radius:0;-webkit-backdrop-filter:none;backdrop-filter:none;gap:8px;flex-wrap:nowrap}
 #player .ptop .pbtn,#player .ptop button,#player .pcirc,#player .ptxt,#player .pcc{background:rgba(255,255,255,.12);border:1px solid rgba(255,255,255,.22);-webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px);color:#fff}
@@ -6588,7 +6596,7 @@ body{background:radial-gradient(110% 36% at 50% -6%,rgba(229,9,20,.13),rgba(0,0,
 #player .plockhint{background:rgba(255,255,255,.12);border:1px solid rgba(255,255,255,.22);-webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px)}
 #player .phud{background:linear-gradient(135deg,rgba(255,255,255,.17),rgba(255,255,255,.08));border:1px solid rgba(255,255,255,.22);border-radius:26px;padding:11px 18px;box-shadow:none;-webkit-backdrop-filter:blur(20px);backdrop-filter:blur(20px)}
 #player .phud svg{color:#fff}
-#player .pgauge{position:absolute;top:50%;transform:translateY(-50%);z-index:4;width:46px;height:min(46vh,230px);min-height:150px;box-sizing:border-box;padding:12px 0;border-radius:26px;display:flex;flex-direction:column;align-items:center;background:linear-gradient(135deg,rgba(255,255,255,.17),rgba(255,255,255,.08));border:1px solid rgba(255,255,255,.22);-webkit-backdrop-filter:blur(20px);backdrop-filter:blur(20px);opacity:0;pointer-events:none;transition:opacity .16s ease}
+#player .pgauge{position:absolute;top:50%;transform:translateY(-50%);z-index:4;width:46px;height:min(40vh,200px);min-height:140px;box-sizing:border-box;padding:12px 0;border-radius:26px;display:flex;flex-direction:column;align-items:center;background:linear-gradient(135deg,rgba(255,255,255,.17),rgba(255,255,255,.08));border:1px solid rgba(255,255,255,.22);-webkit-backdrop-filter:blur(20px);backdrop-filter:blur(20px);opacity:0;pointer-events:none;transition:opacity .16s ease}
 #player .pgauge.gl{left:max(14px,env(safe-area-inset-left,0px))}
 #player .pgauge.gr{right:max(14px,env(safe-area-inset-right,0px))}
 #player.rot .pgauge.gl{left:max(14px,var(--sat))}
@@ -6599,9 +6607,6 @@ body{background:radial-gradient(110% 36% at 50% -6%,rgba(229,9,20,.13),rgba(0,0,
 #player .pgauge .gt{position:relative;flex:1;width:5px;border-radius:3px;background:rgba(255,255,255,.18)}
 #player .pgauge .gt u{position:absolute;left:0;right:0;bottom:0;height:0;border-radius:3px;background:#d5fff3;box-shadow:0 0 8px rgba(159,245,221,.55);text-decoration:none;transition:height .08s linear}
 #player .pgauge.on{opacity:1}
-@media (orientation:landscape){#player:not(.hide):not(.plocked) .pgauge{opacity:1}}
-#player.rot:not(.hide):not(.plocked) .pgauge{opacity:1}
-#player:has(.plcol) .pgauge:not(.on){opacity:0!important}
 #player .pfx{position:absolute;top:44%;z-index:6;display:none;align-items:center;gap:8px;padding:14px 20px;border-radius:30px;font-size:18px;font-weight:700;color:#fff;background:linear-gradient(135deg,rgba(255,255,255,.17),rgba(255,255,255,.08));border:1px solid rgba(255,255,255,.22);-webkit-backdrop-filter:blur(20px);backdrop-filter:blur(20px);pointer-events:none}
 #player .pfx.on{display:flex}
 #player .pfx.l{left:18%}
