@@ -1378,7 +1378,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-06.148";
+const APP_VERSION = "2026-12-07.149";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 var OFFHTML='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Boa Cinema</title><style>html,body{margin:0;height:100%;background:#0a0a0a;color:#e4e4e7;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}body{display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}b{display:block;font-size:20px;margin:14px 0 6px}p{margin:0 0 20px;color:#a3a3a8}button{border:0;border-radius:999px;padding:12px 28px;font-weight:800;font-size:15px;background:#e50914;color:#fff}.i{font-size:44px}</style></head><body><div><div class="i">&#128268;</div><b>You are offline</b><p>Boa Cinema needs a connection to open for the first time. Your saved downloads will appear here once the app has opened once.</p><button onclick="location.reload()">Retry</button></div><script>addEventListener("online",function(){location.reload()})</script></body></html>';
@@ -2074,6 +2074,8 @@ async function authSetup(env) {
     env.DB.prepare("CREATE TABLE IF NOT EXISTS wall_posts (id INTEGER PRIMARY KEY AUTOINCREMENT, parent INTEGER NOT NULL DEFAULT 0, uid TEXT NOT NULL, name TEXT NOT NULL, body TEXT NOT NULL, at INTEGER NOT NULL, hidden INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'open', replies INTEGER NOT NULL DEFAULT 0)"),
     env.DB.prepare("CREATE INDEX IF NOT EXISTS wall_idx ON wall_posts (parent, id)"),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS wall_rep (post INTEGER NOT NULL, uid TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (post, uid))"),
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS fcm_tokens (token TEXT PRIMARY KEY, uid TEXT NOT NULL, at INTEGER NOT NULL)"),
+    env.DB.prepare("CREATE INDEX IF NOT EXISTS fcm_u ON fcm_tokens (uid)"),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS push_subs (endpoint TEXT PRIMARY KEY, uid TEXT NOT NULL, p256dh TEXT NOT NULL, auth TEXT NOT NULL, at INTEGER NOT NULL)"),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS updates (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, body TEXT NOT NULL, mt TEXT NOT NULL DEFAULT '', tid TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL)"),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS tg_chats (chat_id TEXT PRIMARY KEY, opt INTEGER NOT NULL DEFAULT 1, at INTEGER NOT NULL)"),
@@ -2149,14 +2151,69 @@ async function cmNotify(env, uid, kind, actor, an, ref, txt) {
     if (cx && cx.waitUntil) cx.waitUntil(pj);
   } catch (e) {}
 }
+// ---- Android app push (Firebase Cloud Messaging, HTTP v1). Needs the Render variable FCM_SERVICE_ACCOUNT (the service-account JSON). ----
+let FCM_TOK = { t: "", exp: 0 };
+function fcmAcct(env) {
+  try { const j = JSON.parse(String(env.FCM_SERVICE_ACCOUNT || "")); return j && j.private_key && j.client_email && j.project_id ? j : null; } catch (e) { return null; }
+}
+const b64u = (buf) => { let s = ""; const b = new Uint8Array(buf); for (let i = 0; i < b.length; i++) s += String.fromCharCode(b[i]); return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""); };
+async function fcmAccess(env) {
+  const a = fcmAcct(env);
+  if (!a) return null;
+  if (FCM_TOK.t && Date.now() < FCM_TOK.exp) return FCM_TOK.t;
+  const now = Math.floor(Date.now() / 1000);
+  const enc = (o) => b64u(new TextEncoder().encode(JSON.stringify(o)));
+  const unsigned = enc({ alg: "RS256", typ: "JWT" }) + "." + enc({ iss: a.client_email, scope: "https://www.googleapis.com/auth/firebase.messaging", aud: "https://oauth2.googleapis.com/token", iat: now, exp: now + 3600 });
+  const pem = String(a.private_key).replace(/-----[^-]+-----/g, "").replace(/\s+/g, "");
+  const der = Uint8Array.from(atob(pem), (c) => c.charCodeAt(0));
+  const key = await crypto.subtle.importKey("pkcs8", der, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["sign"]);
+  const sig = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", key, new TextEncoder().encode(unsigned));
+  const r = await fetch("https://oauth2.googleapis.com/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: "grant_type=" + encodeURIComponent("urn:ietf:params:oauth:grant-type:jwt-bearer") + "&assertion=" + unsigned + "." + b64u(sig) });
+  const j = await r.json().catch(() => ({}));
+  if (!j.access_token) return null;
+  FCM_TOK = { t: j.access_token, exp: Date.now() + Math.max(60, (j.expires_in || 3600) - 300) * 1000 };
+  return FCM_TOK.t;
+}
+// returns "ok" | "gone" | "fail"
+async function fcmSendOne(env, token, title, body, u, tag) {
+  const a = fcmAcct(env), at = await fcmAccess(env);
+  if (!a || !at) return "fail";
+  const r = await fetch("https://fcm.googleapis.com/v1/projects/" + encodeURIComponent(a.project_id) + "/messages:send", {
+    method: "POST", headers: { authorization: "Bearer " + at, "content-type": "application/json" },
+    body: JSON.stringify({ message: { token, notification: { title: String(title).slice(0, 80), body: String(body).slice(0, 180) }, data: { u: String(u || "/") }, android: { priority: "HIGH", notification: { tag: tag || "boa", sound: "default" } } } }),
+  });
+  if (r.ok) return "ok";
+  const t = await r.text().catch(() => "");
+  return r.status === 404 || /UNREGISTERED|INVALID_ARGUMENT/i.test(t) ? "gone" : "fail";
+}
+// Tells every app install of this person about their newest unseen notification (same wording as the web push).
+async function fcmNotifyUser(env, uid) {
+  try {
+    if (!fcmAcct(env)) return;
+    const rows = (await env.DB.prepare("SELECT token FROM fcm_tokens WHERE uid = ? ORDER BY at DESC LIMIT 5").bind(uid).all()).results || [];
+    if (!rows.length) return;
+    const n = await env.DB.prepare("SELECT kind, an, txt FROM cnotif WHERE uid = ? AND seen = 0 ORDER BY at DESC LIMIT 1").bind(uid).first();
+    const c = await env.DB.prepare("SELECT COUNT(*) AS n FROM cnotif WHERE uid = ? AND seen = 0").bind(uid).first();
+    if (!n) return;
+    const more = c && c.n > 1 ? " (+" + (c.n - 1) + " more)" : "";
+    const sup = n.kind === "support";
+    const title = sup ? "Boa Cinema Support" : "Boa Cinema Community";
+    const bodyT = sup ? n.an + " " + n.txt + more : (n.kind === "request" ? "" : n.an + " ") + n.txt + more;
+    for (const r of rows) {
+      const x = await fcmSendOne(env, r.token, title, bodyT, sup ? "/?sup=1" : "/?cm=1", sup ? "boa-sup" : "boa-cm");
+      if (x === "gone") await env.DB.prepare("DELETE FROM fcm_tokens WHERE token = ?").bind(r.token).run();
+    }
+  } catch (e) { /* push is best effort */ }
+}
 // A phone push for a Community notification. The push itself carries no text; the phone then asks /api/auth/push/peek (by its own private endpoint) what to show.
 const cmPushLast = new Map();
 async function cmPushTickle(env, uid) {
   try {
-    if (!env.VAPID_PUBLIC_KEY || !env.VAPID_PRIVATE_KEY) return;
     const t = Date.now(), last = cmPushLast.get(uid) || 0;
     if (t - last < 15000) return;      // one buzz per 15 seconds per person; the notification text says how many are new
     cmPushLast.set(uid, t); if (cmPushLast.size > 500) cmPushLast.clear();
+    await fcmNotifyUser(env, uid);     // Android app installs
+    if (!env.VAPID_PUBLIC_KEY || !env.VAPID_PRIVATE_KEY) return;
     const rows = (await env.DB.prepare("SELECT endpoint FROM push_subs WHERE uid = ? ORDER BY at DESC LIMIT 3").bind(uid).all()).results || [];
     for (const r of rows) {
       await env.DB.prepare("UPDATE push_subs SET cm = 1 WHERE endpoint = ?").bind(r.endpoint).run();
@@ -2965,6 +3022,15 @@ async function authHandle(request, url, env, ctx) {
         env.DB.prepare("INSERT INTO modlog (at,actor,arole,uid,target,action,reason,note) VALUES (?,?,?,?,?,?,?,?)").bind(now, me.email, "user", uid, me.email, "appeal", "", text.slice(0, 200)),
       ]);
       return authJson({ ok: true });
+    }
+    if (path === "/api/acct/push/fcm" && request.method === "POST") {
+      const tk = String(body.token || "").trim();
+      if (!/^[\w:.\-]{50,400}$/.test(tk)) return authJson({ error: "Bad device token." }, 400);
+      if (body.on === false) { await env.DB.prepare("DELETE FROM fcm_tokens WHERE token = ? AND uid = ?").bind(tk, uid).run(); return authJson({ ok: true, on: false }); }
+      const have = await env.DB.prepare("SELECT COUNT(*) AS n FROM fcm_tokens WHERE uid = ?").bind(uid).first();
+      if (have && have.n >= 5) await env.DB.prepare("DELETE FROM fcm_tokens WHERE token IN (SELECT token FROM fcm_tokens WHERE uid = ? ORDER BY at ASC LIMIT 1)").bind(uid).run();
+      await env.DB.prepare("INSERT INTO fcm_tokens (token, uid, at) VALUES (?, ?, ?) ON CONFLICT(token) DO UPDATE SET uid = excluded.uid, at = excluded.at").bind(tk, uid, Date.now()).run();
+      return authJson({ ok: true, on: true });
     }
     if (path === "/api/acct/push/sub" && request.method === "POST") {
       const sb = body.sub && typeof body.sub === "object" ? body.sub : {};
@@ -7213,6 +7279,19 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
   // ---------- optional account: signed-in sessions use the account (D1) as the sync store instead of Telegram cloud ----------
   var TGCLOUD = cloud;
   var AT = lsGet("boa_tok", "");
+  // Android app push: hand this install's Firebase token to the account (re-sent when the token or the signed-in account changes)
+  function fcmSync() {
+    try {
+      if (!IN_APP || !AT || !(window.flutter_inappwebview && window.flutter_inappwebview.callHandler)) return;
+      window.flutter_inappwebview.callHandler("boaFcm").then(function (tk) {
+        if (!tk || typeof tk !== "string") return;
+        var mark = tk.slice(-16) + ":" + AT.slice(-10);
+        if (lsGet("boa_fcm", "") === mark) return;
+        acctApi("/api/acct/push/fcm", { token: tk }, function (e) { if (!e) { try { lsSet("boa_fcm", mark); } catch (x) {} } });
+      }).catch(function () {});
+    } catch (e) {}
+  }
+  setTimeout(fcmSync, 4000); setInterval(fcmSync, 60000);
   var ACC = null;
   try { ACC = JSON.parse(lsGet("boa_acc", "null")); } catch (e) { ACC = null; }
   if (!AT) ACC = null;
