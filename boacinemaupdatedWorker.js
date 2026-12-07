@@ -1378,7 +1378,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-07.155";
+const APP_VERSION = "2026-12-07.156";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 var OFFHTML='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Boa Cinema</title><style>html,body{margin:0;height:100%;background:#0a0a0a;color:#e4e4e7;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}body{display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}b{display:block;font-size:20px;margin:14px 0 6px}p{margin:0 0 20px;color:#a3a3a8}button{border:0;border-radius:999px;padding:12px 28px;font-weight:800;font-size:15px;background:#e50914;color:#fff}.i{font-size:44px}</style></head><body><div><div class="i">&#128268;</div><b>You are offline</b><p>Boa Cinema needs a connection to open for the first time. Your saved downloads will appear here once the app has opened once.</p><button onclick="location.reload()">Retry</button></div><script>addEventListener("online",function(){location.reload()})</script></body></html>';
@@ -7251,6 +7251,12 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
 #player .pgauge{background:rgba(18,18,22,.62)!important;border:1px solid rgba(255,255,255,.2)!important;top:calc(var(--sat) + 96px);bottom:calc(var(--sab) + 124px)}
 #player.rot .pgauge{top:calc(var(--sat) + 96px)}
 #player .pmorepop{background:#1A1517;border:1px solid rgba(255,255,255,.14)}
+/* v.156: tighter bottom bar, scrim behind it, one run of controls */
+#player .pbot{isolation:isolate}
+#player .pbot::before{content:"";position:absolute;left:0;right:0;bottom:0;top:-28px;background:linear-gradient(to top,rgba(0,0,0,.66),rgba(0,0,0,.38) 62%,rgba(0,0,0,0));pointer-events:none;z-index:-1}
+#player .pbot .prow{justify-content:flex-start;gap:8px}
+#player .pbot .prow .pspace{flex:0 0 0!important;min-width:0!important;width:0;margin:0}
+#player .pbot .prow .pgrp,#player .pbot .prow .pgear{margin-left:0}
 </style>
 <div id="bsplash" aria-hidden="true"><div class="bs-bg"></div><div class="bs-word"><span class="bs-B">B</span><span class="bs-oa"><i>oa</i></span></div></div>
 <script>
@@ -13405,13 +13411,14 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       var p = pt(ev.touches[0]), dx = p.x - g.x, dy = p.y - g.y, ax = Math.abs(dx), ay = Math.abs(dy);
       if (!g.axis) {
         if (Math.max(ax, ay) < DEAD) return;                         // deadzone: small finger jitter is still a tap
-        if (ax >= ay * 1.25) g.axis = "seek";                        // clearly horizontal
+        if (ax >= ay * 1.25) g.axis = "none";                        // clearly horizontal: swipe-to-seek is off (the -10s / +10s buttons and the timeline seek)
         else if (ay >= ax * 1.25) g.axis = g.bot && dy < 0 && ctx && ctx.mt === "tv" && ay > ax * 1.5 ? "eps" : (g.left ? "bri" : "vol");
-        else if (Math.max(ax, ay) > DEAD * 2) g.axis = ax > ay ? "seek" : (g.left ? "bri" : "vol");   // diagonal: larger side wins once it is unmistakable
+        else if (Math.max(ax, ay) > DEAD * 2) g.axis = ax > ay ? "none" : (g.left ? "bri" : "vol");   // diagonal: larger side wins once it is unmistakable
         if (!g.axis) return;
         g.sx = p.x; g.sy = p.y;                                      // measure from where the axis locked, so there is no jump
         seeking = g.axis === "seek";
       }
+      if (g.axis === "none") return;                                 // horizontal drags do nothing and show no HUD
       if (ev.cancelable) ev.preventDefault();
       if (g.axis === "eps") {
         g.dy = p.y - g.y;
@@ -13617,6 +13624,27 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
           })(k);
         }
       } catch (e) {}
+      // after any audio switch, check twice that sound really follows and repair it (never muted / on a dead or out-of-range track)
+      function audVerify() {
+        [900, 2400].forEach(function (ms) {
+          setTimeout(function () {
+            try {
+              if (hls && hls._shk) {
+                var sp = hls._shk, vs = sp.getVariantTracks() || [], act = null;
+                vs.forEach(function (x) { if (x.active) act = x; });
+                if (!act && vs.length) { sp.configure({ abr: { enabled: true } }); if (hls._want) { try { sp.selectAudioLanguage(hls._want.lang, hls._want._r); } catch (e1) {} } else sp.selectVariantTrack(vs[0], true); }
+              } else if (hls && hls.audioTracks && hls.audioTracks.length) {
+                var n = hls.audioTracks.length;
+                if (hls.audioTrack < 0 || hls.audioTrack >= n) { var di = 0; hls.audioTracks.forEach(function (t0, q) { if (t0.default) di = q; }); hls.audioTrack = di; }
+              } else if (v.audioTracks && v.audioTracks.length) {
+                var any = false; for (var q2 = 0; q2 < v.audioTracks.length; q2++) if (v.audioTracks[q2].enabled) any = true;
+                if (!any) v.audioTracks[0].enabled = true;
+              }
+            } catch (e) {}
+          }, ms);
+        });
+      }
+      rows.forEach(function (r0) { var f0 = r0.fn; r0.fn = function () { f0(); audVerify(); }; });
       var real = rows.length;
       // stream info (titles / names from the provider) fills gaps: codec and channels for the tracks above, and languages the player cannot switch
       if (real) {
