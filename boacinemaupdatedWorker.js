@@ -1215,6 +1215,58 @@ function shView() {
   for (const [k, r] of SH) if (now - r.last < SH_TTL) p[k] = { st: r.st, ttff: r.ttff, ok: r.ok, f: r.f.length };
   return { p };
 }
+// ---- proven-working servers, shared by every user (KV "pw:<type>:<id>", one small record per title, 24 h expiry) ----
+// Record: { x: { "<s>x<e>" | "m": { <server>: [lastSuccessMs, lastFailMs] } }, a: { <server>: [lastSuccessMs, lastFailMs] } }
+// x = this exact movie / episode, a = anywhere in the same series. A server counts as proven only while its last success is newer than its last failure.
+const PW_EXACT_MS = 6 * 3600000, PW_SERIES_MS = 24 * 3600000, PW_FAILED_MS = 2 * 3600000;
+const PW_MEM = new Map(), PW_SEEN = new Map();
+const pwKey = (mt, id) => "pw:" + (mt === "tv" ? "tv" : "movie") + ":" + id;
+const pwEp = (mt, s, e) => (mt === "tv" ? (Number(s) || 1) + "x" + (Number(e) || 1) : "m");
+async function pwGet(env, mt, id) {
+  const k = pwKey(mt, id), now = Date.now(), m = PW_MEM.get(k);
+  if (m && now - m.at < 45000) return m.d;        // at most one KV read per title per 45 s per isolate, however often the list is polled
+  let d = null;
+  try { const raw = env && env.BOT_USERS && (await env.BOT_USERS.get(k)); if (raw) d = JSON.parse(raw); } catch (e) { d = null; }
+  if (!d || typeof d !== "object") d = { x: {}, a: {} };
+  PW_MEM.set(k, { at: now, d });
+  while (PW_MEM.size > 200) PW_MEM.delete(PW_MEM.keys().next().value);
+  return d;
+}
+// outcome "success" | "fail"; returns a KV write promise (or null when nothing needed writing)
+function pwNote(env, mt, id, s, e, sid, outcome, ttff) {
+  if (!env || !env.BOT_USERS || !sid) return null;
+  const now = Date.now(), ek = pwEp(mt, s, e), k = pwKey(mt, id);
+  const ok = outcome === "success" && (!ttff || ttff <= 6500);       // a slow start never earns a place at the top
+  const dk = k + "|" + ek + "|" + sid + "|" + (ok ? "1" : "0");
+  const last = PW_SEEN.get(dk) || 0;
+  if (now - last < (ok ? 300000 : 60000)) return null;            // debounce: one write per server per title/episode per 5 min (1 min for a failure)
+  PW_SEEN.set(dk, now);
+  while (PW_SEEN.size > 1500) PW_SEEN.delete(PW_SEEN.keys().next().value);
+  return (async () => {
+    try {
+      PW_MEM.delete(k);
+      const d = await pwGet(env, mt, id);
+      d.x = d.x || {}; d.a = d.a || {};
+      const bump = (o) => { const r = o[sid] || [0, 0]; if (ok) r[0] = now; else r[1] = now; o[sid] = r; };
+      d.x[ek] = d.x[ek] || {};
+      bump(d.x[ek]); bump(d.a);
+      const keys = Object.keys(d.x);
+      if (keys.length > 12) { keys.sort((p, q) => Math.max(0, ...Object.values(d.x[q]).map((r) => Math.max(r[0], r[1]))) - Math.max(0, ...Object.values(d.x[p]).map((r) => Math.max(r[0], r[1])))); keys.slice(12).forEach((z) => delete d.x[z]); }
+      PW_MEM.set(k, { at: Date.now(), d });
+      await env.BOT_USERS.put(k, JSON.stringify(d), { expirationTtl: 86400 });
+    } catch (err) { /* best effort */ }
+  })();
+}
+// 0 = proven for this exact title/episode, 1 = proven elsewhere in the same series, 2 = no signal, 3 = failed here recently
+function pwRank(pw, sid, now) {
+  if (!pw || !pw.d || !sid) return 2;
+  const ex = (pw.d.x || {})[pw.ek], er = ex && ex[sid], ar = (pw.d.a || {})[sid];
+  if (er && er[1] > er[0] && now - er[1] < PW_FAILED_MS) return 3;
+  if (er && er[0] > er[1] && now - er[0] < PW_EXACT_MS) return 0;
+  if (ar && ar[0] > ar[1] && now - ar[0] < PW_SERIES_MS) return 1;
+  return 2;
+}
+const pwSid = (x) => shKey(x && (x.provider || (/^https?:\/\/([^\/]+)/i.exec(String((x && x.url) || "")) || [])[1] || ""));
 // "fast" | "ok" | "slow" | "bad" for a stream (a probed-dead exact link counts as bad)
 function shStateOf(x) {
   if (!x || typeof x !== "object") return "ok";
@@ -1243,6 +1295,11 @@ async function streamHealthHandle(request, url, env, ctx) {
   const sid = shKey(b && b.serverId);
   if (!sid || (outcome !== "success" && outcome !== "timeout" && outcome !== "error")) return J({ error: "bad input" }, 400);
   const changed = shNote(sid, outcome, Number(b.ttffMs) || 0);
+  try {      // per-title signal (older clients send no type: they still count for the provider-wide health above)
+    const pmt = b && b.mt === "tv" ? "tv" : b && b.mt === "movie" ? "movie" : "";
+    const pid = String((b && b.mediaId) || "");
+    if (pmt && /^\d{1,9}$/.test(pid)) { const pw = pwNote(env, pmt, pid, b.s, b.e, sid, outcome === "success" ? "success" : "fail", Number(b.ttffMs) || 0); if (pw && ctx && ctx.waitUntil) ctx.waitUntil(pw); }
+  } catch (e) { /* ignore */ }
   // KV is only written on a failure or when a server's state changed (and never more than once per 5 s)
   if (outcome !== "success" || changed) { shDirty = true; const w = shFlush(env, false); if (ctx && ctx.waitUntil) ctx.waitUntil(w); }
   const r = SH.get(sid);
@@ -1316,7 +1373,7 @@ function shLazyCron(env, ctx) {                                   // hosts witho
 }
 // ---- end stream health ----
 
-function rankStreams(list, ol, native) {
+function rankStreams(list, ol, native, pw) {
   if (!Array.isArray(list)) return list;
   if (!TORRENT_STREAM_AVAILABLE) list = list.filter((x) => !isTorrentStream(x));
   const o = String(ol || "en").toLowerCase();
@@ -1336,9 +1393,12 @@ function rankStreams(list, ol, native) {
     // live health: a provider that is failing sinks below working ones, a quick one rises (same language rank, same playability tier)
     const hs = shStateOf(x);
     if (hs !== "ok") y.hs = hs; else delete y.hs;
-    return { x: y, i, k: [tier + (hs === "bad" ? 0.5 : 0), lr, SH_RANK[hs], i] };
+    // proven by other viewers (exact title/episode first, then the same series); a server that is currently "bad" never gets the bonus
+    const pr = hs === "bad" ? 3 : pwRank(pw, pwSid(x), Date.now());
+    if (pr === 0 || pr === 1) y.pw = pr; else delete y.pw;
+    return { x: y, i, k: [tier + (hs === "bad" ? 0.5 : 0), pr, lr, SH_RANK[hs], i] };
   });
-  rows.sort((a, b) => a.k[0] - b.k[0] || a.k[1] - b.k[1] || a.k[2] - b.k[2] || a.k[3] - b.k[3]);
+  rows.sort((a, b) => a.k[0] - b.k[0] || a.k[1] - b.k[1] || a.k[2] - b.k[2] || a.k[3] - b.k[3] || a.k[4] - b.k[4]);
   return rows.map((r) => r.x);
 }
 
@@ -1378,7 +1438,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-08.158";
+const APP_VERSION = "2026-12-08.160";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 var OFFHTML='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Boa Cinema</title><style>html,body{margin:0;height:100%;background:#0a0a0a;color:#e4e4e7;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}body{display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}b{display:block;font-size:20px;margin:14px 0 6px}p{margin:0 0 20px;color:#a3a3a8}button{border:0;border-radius:999px;padding:12px 28px;font-weight:800;font-size:15px;background:#e50914;color:#fff}.i{font-size:44px}</style></head><body><div><div class="i">&#128268;</div><b>You are offline</b><p>Boa Cinema needs a connection to open for the first time. Your saved downloads will appear here once the app has opened once.</p><button onclick="location.reload()">Retry</button></div><script>addEventListener("online",function(){location.reload()})</script></body></html>';
@@ -2156,8 +2216,15 @@ async function cmNotify(env, uid, kind, actor, an, ref, txt) {
 }
 // ---- Android app push (Firebase Cloud Messaging, HTTP v1). Needs the Render variable FCM_SERVICE_ACCOUNT (the service-account JSON). ----
 let FCM_TOK = { t: "", exp: 0 };
+let FCM_DIAG = { err: "", s: 0, t: "" };      // last failure detail, shown by the "Send test notification" button
 function fcmAcct(env) {
-  try { const j = JSON.parse(String(env.FCM_SERVICE_ACCOUNT || "")); return j && j.private_key && j.client_email && j.project_id ? j : null; } catch (e) { return null; }
+  // tolerant: the value may carry wrapping quotes, real line breaks inside the key, or doubled backslashes (depends how it was pasted)
+  let raw = String(env.FCM_SERVICE_ACCOUNT || "").trim();
+  if (!raw) return null;
+  if (raw.length > 2 && raw[0] === "'" && raw.slice(-1) === "'") raw = raw.slice(1, -1);
+  let j = null;
+  try { j = JSON.parse(raw); } catch (e) { try { j = JSON.parse(raw.replace(/\r?\n/g, "\\n")); } catch (e2) { j = null; } }
+  return j && j.private_key && j.client_email && j.project_id ? j : null;
 }
 const b64u = (buf) => { let s = ""; const b = new Uint8Array(buf); for (let i = 0; i < b.length; i++) s += String.fromCharCode(b[i]); return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""); };
 async function fcmAccess(env) {
@@ -2167,13 +2234,16 @@ async function fcmAccess(env) {
   const now = Math.floor(Date.now() / 1000);
   const enc = (o) => b64u(new TextEncoder().encode(JSON.stringify(o)));
   const unsigned = enc({ alg: "RS256", typ: "JWT" }) + "." + enc({ iss: a.client_email, scope: "https://www.googleapis.com/auth/firebase.messaging", aud: "https://oauth2.googleapis.com/token", iat: now, exp: now + 3600 });
-  const pem = String(a.private_key).replace(/-----[^-]+-----/g, "").replace(/\s+/g, "");
-  const der = Uint8Array.from(atob(pem), (c) => c.charCodeAt(0));
-  const key = await crypto.subtle.importKey("pkcs8", der, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["sign"]);
+  const pem = String(a.private_key).replace(/-----[^-]+-----/g, "").replace(/\\n/g, "").replace(/\s+/g, "");
+  let key;
+  try {
+    const der = Uint8Array.from(atob(pem), (c) => c.charCodeAt(0));
+    key = await crypto.subtle.importKey("pkcs8", der, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["sign"]);
+  } catch (e) { FCM_DIAG.err = "The private key in FCM_SERVICE_ACCOUNT is not readable. Paste the whole JSON file again."; return null; }
   const sig = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", key, new TextEncoder().encode(unsigned));
   const r = await fetch("https://oauth2.googleapis.com/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: "grant_type=" + encodeURIComponent("urn:ietf:params:oauth:grant-type:jwt-bearer") + "&assertion=" + unsigned + "." + b64u(sig) });
   const j = await r.json().catch(() => ({}));
-  if (!j.access_token) return null;
+  if (!j.access_token) { FCM_DIAG.err = "Google refused the service account: " + String(j.error_description || j.error || r.status).slice(0, 160); return null; }
   FCM_TOK = { t: j.access_token, exp: Date.now() + Math.max(60, (j.expires_in || 3600) - 300) * 1000 };
   return FCM_TOK.t;
 }
@@ -2183,13 +2253,16 @@ async function fcmSendOne(env, token, title, body, u, tag) {
   if (!a || !at) return "fail";
   const r = await fetch("https://fcm.googleapis.com/v1/projects/" + encodeURIComponent(a.project_id) + "/messages:send", {
     method: "POST", headers: { authorization: "Bearer " + at, "content-type": "application/json" },
-    body: JSON.stringify({ message: { token, notification: { title: String(title).slice(0, 80), body: String(body).slice(0, 180) }, data: { u: String(u || "/"), route: /[?&]sup=1/.test(String(u || "")) ? "support" : "community" }, android: { priority: "HIGH", notification: Object.assign({ tag: tag || "boa", sound: "default" }, tag === "boa-sup" ? { channel_id: "support" } : {}) }, apns: { headers: { "apns-priority": "10" }, payload: { aps: { sound: "default" } } } } }),
+    body: JSON.stringify({ message: { token, notification: { title: String(title).slice(0, 80), body: String(body).slice(0, 180) }, data: { u: String(u || "/"), route: /[?&]sup=1/.test(String(u || "")) ? "support" : "community" }, android: { priority: "HIGH", notification: Object.assign({ tag: tag || "boa", sound: "default" }, {}) }, apns: { headers: { "apns-priority": "10" }, payload: { aps: { sound: "default" } } } } }),
   });
-  if (r.ok) return "ok";
+  if (r.ok) { FCM_DIAG.s = 200; FCM_DIAG.t = ""; return "ok"; }
   const t = await r.text().catch(() => "");
+  FCM_DIAG.s = r.status; FCM_DIAG.t = String(t).slice(0, 400);
   try { console.warn("fcm send failed", r.status, String(t).slice(0, 200)); } catch (e) {}
   return r.status === 404 || /UNREGISTERED|INVALID_ARGUMENT/i.test(t) ? "gone" : "fail";
 }
+// Support push text: a reply shows the message itself ("hello, are you there?"); other support events keep "<name> <what happened>"
+const supPushBody = (n, more) => (String(n.txt || "").charAt(0) === "\u201c" ? n.txt : n.an + " " + n.txt) + more;
 // Tells every app install of this person about their newest unseen notification (same wording as the web push).
 async function fcmNotifyUser(env, uid) {
   try {
@@ -2202,7 +2275,7 @@ async function fcmNotifyUser(env, uid) {
     const more = c && c.n > 1 ? " (+" + (c.n - 1) + " more)" : "";
     const sup = n.kind === "support";
     const title = sup ? "Boa Cinema Support" : "Boa Cinema Community";
-    const bodyT = sup ? n.an + " " + n.txt + more : (n.kind === "request" ? "" : n.an + " ") + n.txt + more;
+    const bodyT = sup ? supPushBody(n, more) : (n.kind === "request" ? "" : n.an + " ") + n.txt + more;
     for (const r of rows) {
       const x = await fcmSendOne(env, r.token, title, bodyT, sup ? "/?sup=1" : "/?cm=1", sup ? "boa-sup" : "boa-cm");
       if (x === "gone") await env.DB.prepare("DELETE FROM fcm_tokens WHERE token = ?").bind(r.token).run();
@@ -2457,7 +2530,7 @@ async function communityApi0(path, body, env, uid, ctx, request) {
       const mid = await supMsg(th.id, "s", me.name, cmRoleTag(env, me.email) || "staff", text, { cid: body.cid, rt: body.rt, suid: uid });
       const t1 = Date.now();
       await DB.prepare("UPDATE sup_threads SET last = ?, sun = 0, uun = 1 WHERE id = ?").bind(t1, th.id).run();
-      if (!supWatching(th)) { const jb = cmNotify(env, th.uid, "support", uid, me.name, mid, sub === "sup/code" ? "sent you your supporter code" : "replied in Support chat").catch(() => {}); const cx = globalThis.__cmctx; if (cx && cx.waitUntil) cx.waitUntil(jb); else await jb; }
+      if (!supWatching(th)) { const jb = cmNotify(env, th.uid, "support", uid, me.name, mid, sub === "sup/code" ? "sent you your supporter code" : "\u201c" + text.replace(/\s+/g, " ").slice(0, 70) + "\u201d").catch(() => {}); const cx = globalThis.__cmctx; if (cx && cx.waitUntil) cx.waitUntil(jb); else await jb; }
       return J({ ok: true, id: mid, cid: String(body.cid || ""), at: t1 });
     }
     return J({ error: "Not found" }, 404);
@@ -3007,7 +3080,7 @@ async function authHandle(request, url, env, ctx) {
       const c = await env.DB.prepare("SELECT COUNT(*) AS n FROM cnotif WHERE uid = ? AND seen = 0").bind(sb.uid).first();
       if (!n) return authJson({ none: 1 });
       const more = c.n > 1 ? " (+" + (c.n - 1) + " more)" : "";
-      if (n.kind === "support") return authJson({ t: "Boa Cinema Support", b: n.an + " " + n.txt + more, u: "/?sup=1", n: c.n });
+      if (n.kind === "support") return authJson({ t: "Boa Cinema Support", b: supPushBody(n, more), u: "/?sup=1", n: c.n });
       return authJson({ t: "Boa Cinema Community", b: (n.kind === "request" ? "" : n.an + " ") + n.txt + more, u: "/?cm=1", n: c.n });
     }
     // Like / Love counts are public to read (a signed-in viewer also gets their own pick)
@@ -3081,6 +3154,22 @@ async function authHandle(request, url, env, ctx) {
       if (have && have.n >= 5) await env.DB.prepare("DELETE FROM fcm_tokens WHERE token IN (SELECT token FROM fcm_tokens WHERE uid = ? ORDER BY at ASC LIMIT 1)").bind(uid).run();
       await env.DB.prepare("INSERT INTO fcm_tokens (token, uid, at) VALUES (?, ?, ?) ON CONFLICT(token) DO UPDATE SET uid = excluded.uid, at = excluded.at").bind(tk, uid, Date.now()).run();
       return authJson({ ok: true, on: true });
+    }
+    if (path === "/api/acct/push/test" && request.method === "POST") {
+      // "Send test notification": says exactly which step fails (server key, Google, no phone registered, or the phone side)
+      FCM_DIAG = { err: "", s: 0, t: "" };
+      if (!fcmAcct(env)) return authJson({ ok: false, step: "server", msg: "The server has no valid FCM_SERVICE_ACCOUNT. In Render, paste the whole Firebase service-account JSON, save, and wait for the redeploy." });
+      const at = await fcmAccess(env).catch(() => null);
+      if (!at) return authJson({ ok: false, step: "google", msg: FCM_DIAG.err || "Google would not give the server a sending key." });
+      const rows = (await env.DB.prepare("SELECT token FROM fcm_tokens WHERE uid = ? ORDER BY at DESC LIMIT 5").bind(uid).all()).results || [];
+      if (!rows.length) return authJson({ ok: false, step: "phone", msg: "This account has no registered phone yet. Close and reopen the app while signed in, allow notifications for Boa Cinema in Android settings, then tap this again." });
+      let okN = 0, last = "";
+      for (const r of rows) {
+        const x = await fcmSendOne(env, r.token, "Boa Cinema Support", "Test: notifications work on this phone.", "/?sup=1", "boa-sup");
+        if (x === "ok") okN++;
+        else { last = "Google answered " + FCM_DIAG.s + ": " + (/PERMISSION_DENIED|SERVICE_DISABLED/.test(FCM_DIAG.t) ? "turn on the Firebase Cloud Messaging API (V1) for the project in Google Cloud. " : /SENDER_ID_MISMATCH|THIRD_PARTY_AUTH/.test(FCM_DIAG.t) ? "this phone's app belongs to a different Firebase project than the service account. " : /UNREGISTERED|NOT_FOUND/.test(FCM_DIAG.t) ? "this phone's token is stale; reopen the app. " : "") + FCM_DIAG.t.replace(/\s+/g, " ").slice(0, 160); if (x === "gone") await env.DB.prepare("DELETE FROM fcm_tokens WHERE token = ?").bind(r.token).run(); }
+      }
+      return authJson(okN ? { ok: true, sent: okN, msg: "Sent. Put the app in the background; it should arrive in a few seconds. If it doesn't, check Android notification settings for Boa Cinema." } : { ok: false, step: "send", msg: last || "Sending failed." });
     }
     if (path === "/api/acct/push/sub" && request.method === "POST") {
       const sb = body.sub && typeof body.sub === "object" ? body.sub : {};
@@ -3643,9 +3732,9 @@ function legalPage(kind) {
   const lic = kind === "licenses";
   const B = BRAND;
   const body = lic
-    ? "<h1>Open-source licences</h1>\n<p>" + B + " is built with the help of open-source software. We thank the people behind it.</p>\n<h2>The " + B + " app</h2>\n<p>The app plays video with <b>libmpv</b> (the engine of the mpv player, mpv.io) and <b>FFmpeg</b> (ffmpeg.org), loaded through the <b>media_kit</b> package (github.com/media-kit/media-kit, MIT licence) and built with <b>Flutter</b> (flutter.dev, BSD licence). mpv is licensed under the GNU GPL v2 or later, or the LGPL v2.1 or later when built without GPL-only parts, and FFmpeg under the LGPL v2.1 or later. They are used under those licences and remain the property of their authors.</p>\n<p>The full licence texts and the source code of these libraries are published by their authors at the addresses above. To ask for the corresponding source, write to boacinema001@gmail.com.</p>\n<h2>The website</h2>\n<p>The web player uses hls.js (Apache 2.0) and dash.js (BSD) for adaptive streams. Movie and TV data and images are provided by TMDB, which is not endorsed by or affiliated with this service.</p>\n<p>" + B + " does not host any media files. Streams and metadata come from online sources, TMDB and your installed plugins.</p>"
+    ? "<h1>Open-source licences</h1>\n<p>" + B + " is built with the help of open-source software. We thank the people behind it.</p>\n<h2>The " + B + " app</h2>\n<p>The app plays video with <b>libmpv</b> (the engine of the mpv player, mpv.io) and <b>FFmpeg</b> (ffmpeg.org), loaded through the <b>media_kit</b> package (github.com/media-kit/media-kit, MIT licence) and built with <b>Flutter</b> (flutter.dev, BSD licence). mpv is licensed under the GNU GPL v2 or later, or the LGPL v2.1 or later when built without GPL-only parts, and FFmpeg under the LGPL v2.1 or later. They are used under those licences and remain the property of their authors.</p>\n<p>The full licence texts and the source code of these libraries are published by their authors at the addresses above. To ask for the corresponding source, write to boacinema001@gmail.com.</p>\n<h2>The website</h2>\n<p>The web player uses hls.js (Apache 2.0) and dash.js (BSD) for adaptive streams. Movie and TV data and images are provided by TMDB, which is not endorsed by or affiliated with this service.</p>\n<p>" + B + " does not host any media files. Streams and metadata come from online sources.</p>"
     : legal
-    ? "<h1>Legal and Takedown</h1>\n<p>" + B + " does not host any media files. Streams and metadata come from online sources. We do not own or control those sources.</p>\n<h2>Rights holders</h2>\n<p>If you own rights to a work and believe a link or listing should not appear, email boacinema001@gmail.com with: the title and where it appears, a way to contact you, and a statement that you are the rights holder or authorised to act for them. We review every request and act on valid ones promptly.</p>\n<h2>Support is optional</h2>\n<p>" + B + " never charges for streams. Optional support unlocks nothing you need to watch. If nobody supports the site, it stays as it is. Any support goes into keeping the site stable and stronger.</p>\n<h2>Community</h2>\n<p>Posts that break the rules can be hidden, and accounts that abuse the service can be muted, suspended or blocked by the team.</p>\n<h2>Other concerns</h2>\n<p>For privacy, account or safety questions, write to the same address.</p>"
+    ? "<h1>Legal and Takedown</h1>\n<p>" + B + " does not host any media files. Streams and metadata come from online sources, TMDB and installed plugins. We do not own or control those sources.</p>\n<h2>Rights holders</h2>\n<p>If you own rights to a work and believe a link or listing should not appear, email boacinema001@gmail.com with: the title and where it appears, a way to contact you, and a statement that you are the rights holder or authorised to act for them. We review every request and act on valid ones promptly.</p>\n<h2>Support is optional</h2>\n<p>" + B + " never charges for streams. Optional support unlocks nothing you need to watch. If nobody supports the site, it stays as it is. Any support goes into keeping the site stable and stronger.</p>\n<h2>Community</h2>\n<p>Posts that break the rules can be hidden, and accounts that abuse the service can be muted, suspended or blocked by the team.</p>\n<h2>Other concerns</h2>\n<p>For privacy, account or safety questions, write to the same address.</p>"
     : priv
     ? `<h1>Privacy Policy</h1>
 <p>${B} does not host any media files. Streams and metadata come from online sources.</p>
@@ -5007,12 +5096,14 @@ async function handleApi(url, env, request, ctx) {
           await jobWait(job, since, 2500);
           const ol = await originalLang(env, media, id);
           await shWarm(env);
-          return send({ streams: await signStreamSubs(env, rankStreams(job.bag.slice(), ol, nativeClient(url, request))), n: job.bag.length, done: job.fin, ol, src: job.src || "", age: job.age || 0, diag: job.diag || [], to: !!job.timedOut, ms: Date.now() - (job.t0 || Date.now()) }, 200, "no-store");
+          const pwd = await pwGet(env, media, id).catch(() => null);
+          return send({ streams: await signStreamSubs(env, rankStreams(job.bag.slice(), ol, nativeClient(url, request), pwd ? { d: pwd, ek: pwEp(media, s, e) } : null)), n: job.bag.length, done: job.fin, ol, src: job.src || "", age: job.age || 0, diag: job.diag || [], to: !!job.timedOut, ms: Date.now() - (job.t0 || Date.now()) }, 200, "no-store");
         }
         const streams = await fetchPluginStreams(env, id, media, s, e, fresh, ctx);
         const ol2 = await originalLang(env, media, id);
         await shWarm(env);
-        return send(Array.isArray(streams) ? await signStreamSubs(env, rankStreams(streams, ol2, nativeClient(url, request))) : [], 200, "no-store");
+        const pwd2 = await pwGet(env, media, id).catch(() => null);
+        return send(Array.isArray(streams) ? await signStreamSubs(env, rankStreams(streams, ol2, nativeClient(url, request), pwd2 ? { d: pwd2, ek: pwEp(media, s, e) } : null)) : [], 200, "no-store");
       } catch (err) {
         console.error("Plugin fetch error:", err.message);
         return send({ error: err.message }, 500);
@@ -7249,6 +7340,15 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
 @media (hover:hover){.supchat .supact .cmbtn:hover,.supchat .supx:hover{background:rgba(255,255,255,.05)}.supchat .supact .cmbtn.pri:hover{background:#F6121D}}
 @media (prefers-reduced-motion:reduce){.supchat *{transition:none!important;animation:none!important}}
 /* v.154: iOS chat keyboard fit, off-white transport icons, denser glass, gauge placement */
+/* v.159: iOS support chat is a true full-screen, opaque layer: nothing from the page behind it can show through around the input or above the keyboard */
+html.supopen,html.supopen body{background:#0D0809!important;overflow:hidden!important;overscroll-behavior:none}
+html.supopen body>*:not(#cmsh){visibility:hidden!important}
+html.supopen #cmsh{background:#0D0809}
+@media (max-width:700px){
+  html.supopen #cmsh{align-items:stretch}
+  #cmsh .cmpn.supchat{height:100%;max-height:none;max-width:none;width:100%;border:0;border-radius:0;background:#0D0809}
+  .supchat .cmph{padding-top:calc(max(env(safe-area-inset-top,0px),var(--nsat,0px)) + 12px)}
+}
 .supchat .supin .suptxt{font-size:16px}
 .supchat .supin{margin-top:8px;padding-bottom:6px}
 #cmsh .cmpn.supchat.kbup .cmpb{padding-bottom:10px}
@@ -7283,6 +7383,31 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
 #player:not(.hide):not(.ccp-t):not(.ccp-c) .shk-tx{bottom:max(calc(var(--sab) + 24px),calc(var(--sub-lift,96px) + 12px))}
 #player.hide:not(.ccp-t):not(.ccp-c) .shk-tx{bottom:max(calc(var(--sab) + 24px),8%)}
 #player.ccp-t .pcap,#player.ccp-c .pcap,#player.ccp-t .shk-tx,#player.ccp-c .shk-tx{transition:none}
+/* v.159: solid dark HUD (same surface as the EPISODES & UP NEXT panel), compact soft off-white transport */
+#player .ptop .pbtn,#player .ptop button,#player .pbot .pbtn,#player .pbot button.ptxt,#player .pcirc,#player .ptxt,#player .pcc,#player .pmore,#player .pbot .pccb,#player .ptop .pcolb{background:#161618;border:1px solid rgba(255,255,255,.14);color:#EDEDED;-webkit-backdrop-filter:none;backdrop-filter:none}
+#player .pbot .pccb.on{background:#2a1214;border:1px solid #E50914}
+#player .ptop .ptxt:active,#player .pbot .ptxt:active,#player .pcc:active,#player .pmore:active{background:#232326}
+@media (hover:hover){#player .ptop .ptxt:hover,#player .pbot .ptxt:hover,#player .pmore:hover{background:#232326}}
+#player .pcap span,#player .shk-tx span{border-radius:8px}
+#player.ccb-b .pcap span,#player.ccb-b .shk-tx span{background:#141416!important}
+#player.ccb-b video::cue{background:#141416}
+#player .pctr{gap:clamp(30px,9vw,68px)}
+#player .pctr .pcb{width:56px;height:56px}
+#player .pctr .pcb svg{width:46px;height:46px}
+#player .pctr .pcb.cpl{width:68px;height:68px}
+#player .pctr .pcb.cpl svg{width:56px;height:56px}
+#player .pctr .pcb em{font-size:13px}
+#player.ph-s .pctr .pcb{width:48px;height:48px}
+#player.ph-s .pctr .pcb svg{width:38px;height:38px}
+#player.ph-s .pctr .pcb.cpl{width:58px;height:58px}
+#player.ph-s .pctr .pcb.cpl svg{width:46px;height:46px}
+/* v.160: seek feedback sits above the centre transport (never on a seek button); transport and spinner share one centre; iPhone width = the visible screen, not 100vw */
+#player .pfx,#player .pfx.l,#player .pfx.r{top:auto;bottom:calc(50% + 52px);left:50%;right:auto;transform:translateX(-50%);padding:7px 14px;gap:6px;font-size:15px;border-radius:999px;background:#161618;border:1px solid rgba(255,255,255,.14);-webkit-backdrop-filter:none;backdrop-filter:none;color:#E6E6E6;white-space:nowrap}
+#player .pfx svg{width:18px;height:18px}
+#player{width:100%}
+#player .pspin{transform:translate(-50%,calc(-50% + 16px))}
+#player .pctr{left:50%;right:auto;width:max-content;max-width:100%}
+#player .pctr .pcb{flex:none;margin:0}
 </style>
 <div id="bsplash" aria-hidden="true"><div class="bs-bg"></div><div class="bs-word"><span class="bs-B">B</span><span class="bs-oa"><i>oa</i></span></div></div>
 <script>
@@ -7423,7 +7548,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
   var media = "movie", tab = "home", myCC = "";
   var homeSeq = 0, searchSeq = 0, detailSeq = 0;
   var heroItems = [], heroIdx = 0, heroTimer = null;
-  var stack = [], titleCache = {}, seasonCache = {}, histOK = true;
+  var stack = [], titleCache = {}, seasonCache = {}, histOK = true, DFRESH = false;
   var LIB = [];
   var timer = null, toastTimer = null;
   var segEl = document.getElementById("seg");
@@ -7460,11 +7585,13 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       if (!sid) { var m = /^https?:\/\/([^\/]+)/i.exec(String((st && st.url) || "")); sid = m ? m[1] : ""; }
       if (!sid || sid === "Offline" || sid === "This device" || sid === "Live TV") return;
       var now = Date.now();
-      if (outcome === "success") { if (SHR[sid] && now - SHR[sid] < 300000) return; SHR[sid] = now; }
+      var shk = sid + "|" + ((typeof CUR !== "undefined" && CUR) ? (CUR.id || "") + "|" + (CUR.s || 1) + "|" + (CUR.e || 1) : "");
+      if (outcome === "success") { if (SHR[shk] && now - SHR[shk] < 300000) return; SHR[shk] = now; }
       if (now - SHRG < 400) return;
       SHRG = now;
       var mid = (typeof CUR !== "undefined" && CUR && CUR.id) ? String(CUR.id) : "";
-      fetch("/api/stream-health", { method: "POST", headers: { "content-type": "application/json" }, keepalive: true, body: JSON.stringify({ mediaId: mid, serverId: sid, outcome: outcome, ttffMs: Math.round(ttff || 0) }) }).catch(function () {});
+      var pmt = (typeof CUR !== "undefined" && CUR && (CUR.mt === "tv" || CUR.mt === "movie")) ? CUR.mt : "";
+      fetch("/api/stream-health", { method: "POST", headers: { "content-type": "application/json" }, keepalive: true, body: JSON.stringify({ mediaId: mid, mt: pmt, s: (typeof CUR !== "undefined" && CUR && CUR.s) || 1, e: (typeof CUR !== "undefined" && CUR && CUR.e) || 1, serverId: sid, outcome: outcome, ttffMs: Math.round(ttff || 0) }) }).catch(function () {});
     } catch (e) {}
   }
   function api(path, tries, timeoutMs) {
@@ -7806,8 +7933,27 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     pushState(function (on) { if (on) pushDisable(done); else pushEnable(done); });
   }
   // Reply alerts opt-in (Settings + Support chat). iPhone Safari tabs can't do web push: show the Add to Home Screen hint instead.
+  // Android app: registers this phone and sends a real test push, then says which step fails if it does not arrive
+  function appPushCard(parent, compact) {
+    var wrap = h("div", compact ? "rapush c" : "rapush");
+    var t = h("b", null, "Notifications on this phone"), d = h("p", null, "Tap to send yourself a test notification."), b = h("button", "pfbtn", "Send test notification");
+    b.type = "button"; wrap.appendChild(t); wrap.appendChild(d); wrap.appendChild(b); parent.appendChild(wrap);
+    b.onclick = function () {
+      if (!ACC || !AT) { needAuth("Sign in to turn on notifications."); return; }
+      if (!(window.flutter_inappwebview && window.flutter_inappwebview.callHandler)) { d.textContent = "Open this inside the Boa Cinema app."; return; }
+      b.disabled = true; d.textContent = "Checking this phone\u2026";
+      window.flutter_inappwebview.callHandler("boaFcm").then(function (tk) {
+        if (!tk || typeof tk !== "string") { b.disabled = false; d.textContent = "This phone gave no notification token. In Android Settings > Apps > Boa Cinema > Notifications, allow them, then reopen the app. (Also check Google Play services is installed and updated.)"; return; }
+        acctApi("/api/acct/push/fcm", { token: tk }, function (e) {
+          if (e) { b.disabled = false; d.textContent = "Couldn't register this phone: " + e.m; return; }
+          try { lsSet("boa_fcm", tk.slice(-16) + ":" + AT.slice(-10)); } catch (x) {}
+          acctApi("/api/acct/push/test", {}, function (e2, j) { b.disabled = false; d.textContent = e2 ? e2.m : (j && j.msg) || "Done."; });
+        });
+      }).catch(function () { b.disabled = false; d.textContent = "The app could not read its notification token. Update the app and try again."; });
+    };
+  }
   function replyAlertsCard(parent, compact) {
-    if (IN_APP) return;   // the Android app has its own notifications
+    if (IN_APP) { appPushCard(parent, compact); return; }
     var wrap = h("div", "rapush");
     var t = h("b", null, "Get a notification when support replies"), d = h("p", null, ""), b = h("button", "pfbtn", "Turn on reply alerts");
     b.type = "button";
@@ -7827,6 +7973,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     if (compact) wrap.className = "rapush c";
   }
   function drawPushRow(pop) {
+    if (IN_APP) { appPushCard(pop, true); return; }
     if (!pushOK()) return;
     var ft = h("div", "npf"), b = h("button", null, "Turn on notifications");
     b.type = "button"; ft.appendChild(b); pop.appendChild(ft);
@@ -11776,7 +11923,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
         if (!x || !x.url || x.tor || seen[x.url] || /^https?:/i.test(x.url) === false) return;
         seen[x.url] = 1;
         sts.push(x);
-        out.push({ url: x.url, title: x.title || x.n || "", quality: x.q || x.quality || "", provider: x.provider || x.src || "", size: x.size || "", headers: x.headers || {} });
+        out.push({ url: x.url, title: x.title || x.n || "", quality: x.q || x.quality || "", provider: x.provider || x.src || "", size: x.size || "", headers: x.headers || {}, pw: x.pw === 0 || x.pw === 1 ? x.pw : 2 });
       }
       add(st);
       var L = ctx.servers || [], i, j;
@@ -12261,8 +12408,25 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       fileIn.value = "";
     };
 
-    // ----- controls: one tap shows, one tap hides (no auto-dissolve timer) -----
-    function showCtl() { root.classList.remove("hide"); }
+    // ----- controls: a tap shows or hides them at once; left alone while playing they dissolve after 6 s (any touch restarts the 6 s) -----
+    var held = false;
+    function armHide() {
+      clearTimeout(hideT);
+      if (closed || root.classList.contains("hide")) return;
+      hideT = setTimeout(function () {
+        if (closed || root.classList.contains("hide")) return;
+        // never while a menu / server list is open, a finger is down, the video is paused, seeking or finished
+        if (held || seeking || menuEl || v.paused || v.ended || v.seeking) return;
+        root.classList.add("hide");
+      }, 6000);
+    }
+    function showCtl() { root.classList.remove("hide"); armHide(); }
+    ["pointerdown", "keydown", "input", "wheel"].forEach(function (ev) { root.addEventListener(ev, function (e) { if (ev === "pointerdown") held = true; armHide(); }, true); });
+    ["pointerup", "pointercancel"].forEach(function (ev) {
+      var fn = function () { if (closed) { document.removeEventListener(ev, fn, true); return; } if (held) { held = false; armHide(); } };
+      document.addEventListener(ev, fn, true);
+    });
+    v.addEventListener("playing", armHide);
     var ccMo = null;
     try { ccMo = new MutationObserver(function () { var hd = root.classList.contains("hide"); if (hd !== CCHID) { CCHID = hd; liftCues(v); refreshCC(v); } }); ccMo.observe(root, { attributes: true, attributeFilter: ["class"] }); } catch (e) {}
     function paintCCStyle() {
@@ -12270,6 +12434,11 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       liftCues(v); refreshCC(v);   // applies live, with or without playback running (online, offline, uploaded .srt/.vtt)
     }
     paintCCStyle();
+    // strict: the chosen size / position is re-applied whenever a caption track appears or changes (track switch, new episode, late-loaded cues)
+    try {
+      var ccRe = function () { if (!closed) liftCues(v); };
+      v.textTracks.addEventListener("addtrack", ccRe); v.textTracks.addEventListener("change", ccRe);
+    } catch (e) {}
 
     // ----- source -----
     function extOf(u) { var m = /\.(m3u8|mpd|mp4|mkv|avi|mov|flv|webm|ts)(\?|$)/i.exec(String(u || "")); return m ? m[1].toLowerCase() : ""; }
@@ -12361,6 +12530,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       })();
     }
     var srcT0 = 0, rbT = [], rbShown = false;
+    var swPend = false, swPrev = null, swFails = 0;       // a manual server switch in progress, and the server that was playing before it (to go back to if the new one fails)
     var fatalFn = null;
     // where to resume when the source changes: the real position, or the saved one for this video when the current clip is a short error video / not started
     function curPos() {
@@ -12378,13 +12548,16 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
         return;
       }
       var oldN = curSrv > -1 && ((ctx && ctx.servers) || [])[curSrv] ? ((ctx && ctx.servers) || [])[curSrv].n : 0;
+      var prevI = curSrv, wasPlaying = !!(v.readyState >= 2 && v.currentTime > 0 && !dead && !v.error);
       tried[i] = 1; curSrv = i; bad[i] = 0; upd[i] = 0; paintDots();
-      if (!auto) { autoN = 0; failedU[sv.st.url] = 0; triedU[sv.st.url] = 0; }   // a manual pick gets a fresh failover budget and a clean retry
+      if (!auto) { autoN = 0; failedU[sv.st.url] = 0; triedU[sv.st.url] = 0; swPend = true; swFails = 0; swPrev = wasPlaying && prevI > -1 && prevI !== i ? prevI : null; }   // a manual pick gets a fresh failover budget and a clean retry
       var t = curPos();
       if (t > 1 && !isLive) seekAfter = t;
       url = sv.st.url; curSt = sv.st; relayed = false; retried = false; why = "";
       msg.className = "pmsg"; msg.textContent = "";
-      if (auto) showTry(sv.n, oldN !== sv.n ? oldN : 0); else { clearTry(); toast("SERVER " + sv.n); }
+      if (auto) showTry(sv.n, oldN !== sv.n ? oldN : 0);
+      else { tryEl.textContent = "Switching to Server " + sv.n + "\u2026"; tryEl.className = "ptry on"; toast("SERVER " + sv.n); }     // a clear status at once, never a bare black screen
+      spin.className = "pspin on";
       startSource(url, false);
     }
     function stepOrFail() {
@@ -12395,6 +12568,13 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       var tp0 = resumeT(); if (tp0 > 1 && !isLive) seekAfter = tp0;     // every link / server switch resumes from the same second
       if (curSrv > -1) { bad[curSrv] = 1; hadFail[curSrv] = 1; upd[curSrv] = 0; paintDots(); }
       console.warn("[Boa] playback failed on", url, why);
+      if (swPend && swPrev !== null && ((ctx && ctx.servers) || [])[swPrev] && ++swFails >= 2) {      // the server you just picked would not load: go back to the one that was working
+        var pi = swPrev; swPend = false; swPrev = null;
+        toast("That server didn't load. Back to Server " + (((ctx.servers || [])[pi] || {}).n || ""));
+        switchTo(pi, true);
+        return;
+      }
+      if (!(swPend && swPrev !== null)) swPend = false;
       if (autoN++ < 24) {
         // 0) the next link inside the SAME server (its main link, then its more-links in order) before any other server is touched
         var ck = curSrv;
@@ -13251,7 +13431,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     v.addEventListener("pause", function () { setStreaming(false); });
     v.addEventListener("ended", function () { setStreaming(false); });
     v.addEventListener("error", function () { setStreaming(false); });
-    v.addEventListener("canplay", function () { spin.className = "pspin"; clearTimeout(stallT); clearTry(); markOk(); });
+    v.addEventListener("canplay", function () { spin.className = "pspin"; swPend = false; swPrev = null; clearTimeout(stallT); clearTry(); markOk(); });
     v.addEventListener("timeupdate", function () { paintTime(); watchTick(); midCheck(); nextCheck(); });
     v.addEventListener("progress", paintTime);
     v.addEventListener("durationchange", paintTime);
@@ -13623,6 +13803,17 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
         try { openAudio(); } catch (e) {}
       }, tries ? 2000 : 1500);
     }
+    // right after a track switch: sound is never left muted by the switch, and a stalled buffer is nudged at once (no need to press -10 s / +10 s)
+    function audKick() {
+      [150, 800].forEach(function (ms) {
+        setTimeout(function () {
+          try {
+            if (+vol.value > 0.05) { if (v.muted) v.muted = false; if (CAN_VOL && v.volume === 0) v.volume = lastVol > 0 ? lastVol : 0.5; }
+            if (ms > 200 && !v.paused && !v.seeking && v.readyState < 3) { var t0 = v.currentTime; v.currentTime = t0 + 0.01; }
+          } catch (e) {}
+        }, ms);
+      });
+    }
     function audHand(m) {
       var hr = h("div", "ahrow"); hr.style.cssText = "display:flex;gap:8px;margin-top:8px";
       [["Servers", function () { openServers(); }]].concat(IN_APP ? [] : [["VLC", function () { bVlc.onclick(); }], ["Open in App", function () { bOdy.onclick(); }]]).forEach(function (x) {
@@ -13738,7 +13929,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
         b.appendChild(h("span", null, r.label));
         if (r.sub.length) b.appendChild(h("i", null, r.sub.join(" \u2022 ")));
         if (r.on) b.appendChild(h("span", "ck", "\u2713"));
-        if (r.fn) b.onclick = function () { AUDUSER = true; AUDFAIL = null; closeMenu(); try { r.fn(); } catch (e) {} toast("Audio: " + r.label); setTimeout(paintAud, 200); audVerify(r, 0); };
+        if (r.fn) b.onclick = function () { AUDUSER = true; AUDFAIL = null; closeMenu(); try { r.fn(); } catch (e) {} toast("Audio: " + r.label); setTimeout(paintAud, 200); audKick(); audVerify(r, 0); };
         else { b.setAttribute("aria-disabled", "true"); b.onclick = function () { if (r.on) { toast("This is the audio playing now"); return; } offerLang(r); }; }
         m.appendChild(b);
       });
@@ -15509,6 +15700,10 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     ta.addEventListener("keydown", function (ev) { if (ev.key === "Enter" && !ev.shiftKey && !coarse) { ev.preventDefault(); send(); } });
     // keyboard: keep the composer above it (visual viewport), never covered
     var vv = window.visualViewport, ov0 = host.parentNode;
+    if (!window.__supWatch) {      // keeps html.supopen in step with the chat panel: it can never stay behind after the panel closes
+      window.__supWatch = setInterval(function () { try { document.documentElement.classList.toggle("supopen", !!document.querySelector("#cmsh .supchat")); } catch (e) {} }, 400);
+    }
+    try { document.documentElement.classList.add("supopen"); } catch (e) {}
     function fit() {
       try {
         if (vv && ov0 && ov0.id === "cmsh") {
@@ -16680,7 +16875,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     if (dlOn()) item(l2, "Downloads", dlCount() + " saved", function () { LIBVIEW = "dl"; showTab("lib"); });
     if (ACC && ACC.role !== "blocked") item(l2, "Watch party", PTY ? partyWord(PTY.count) : "Join with a code", function () { partySheet(); });
     if (ACC && ACC.role !== "blocked") item(l2, "Support chat", "Talk to the owner", function () { cmSupChat(); });
-    if (ACC && ACC.role !== "blocked" && !IN_APP) replyAlertsCard(g2, false);
+    if (ACC && ACC.role !== "blocked") replyAlertsCard(g2, false);
     if (ACC && ACC.role !== "blocked") item(l2, "Community wall", "Share & reply", function () { location.href = "/wall"; });
     // 3. Staff tools (only for people who have them)
     var staffTools = dlAdmin() || isStaff() || IS_OWNER || (ACC && (ACC.ao || ACC.role === "admin"));
@@ -16838,7 +17033,8 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     var key = top.mt + ":" + top.id;
     if (titleCache[key]) { renderDetail(titleCache[key]); return; }
     body.appendChild(h("div", "load", "Loading\u2026"));
-    api("/api/title?type=" + top.mt + "&id=" + encodeURIComponent(top.id)).then(function (d) {
+    var dfr = DFRESH; DFRESH = false;      // "Try again" asks for a fresh copy: no cached error or empty answer can come back
+    api("/api/title?type=" + top.mt + "&id=" + encodeURIComponent(top.id) + (dfr ? "&r=" + Date.now() : "")).then(function (d) {
       if (seq !== detailSeq) return;
       titleCache[key] = d;
       renderDetail(d);
@@ -16847,7 +17043,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       body.textContent = "";
       var n = h("div", "note center", "Couldn't load this title. ");
       var rb = h("button", "retry", "Try again");
-      rb.onclick = function () { showDetail(); };
+      rb.onclick = function () { rb.disabled = true; delete titleCache[key]; DFRESH = true; showDetail(); };
       n.appendChild(rb);
       body.appendChild(n);
     });
@@ -16973,6 +17169,22 @@ $("smclose").onclick = function () {
       }
       step(0, true);
     };
+    // error state with a working "Try again": clears the message, shows loading at once, and asks the Worker for a FRESH list (r=1 skips every cache)
+    function failBox(msg) {
+      if (tok !== STRM_TOK) return;
+      list.textContent = "";
+      var n = h("div", "note center", msg + " "), rb = h("button", "retry", "Try again");
+      rb.type = "button";
+      rb.onclick = function () {
+        if (tok !== STRM_TOK || rb.disabled) return;
+        rb.disabled = true;
+        list.textContent = "";
+        list.appendChild(h("div", "note center", "Searching the servers again\u2026"));
+        acc.length = 0; seenAcc = {}; started = false;
+        run(1).catch(function (e) { failBox("Still no luck. Check your connection."); });
+      };
+      n.appendChild(rb); list.appendChild(n);
+    }
     function pause(ms) { return new Promise(function (res) { STRM_T = setTimeout(res, ms); }); }
     function onBatch(batch) {
       if (!batch.length || tok !== STRM_TOK) return;
@@ -17003,8 +17215,7 @@ $("smclose").onclick = function () {
         if (attempt >= 2) {
           clearTimeout(slowT);
           if (st === "err") throw new Error("timeout");
-          list.textContent = "";
-          list.appendChild(h("div", "note center", "No stream returned."));
+          failBox("No stream returned for this title yet.");
           return;
         }
         var f = $("smlist").firstChild;
@@ -17125,6 +17336,7 @@ $("smclose").onclick = function () {
             if (/hevc|x265|h\.?265|av1|vp9|10.?bit|hdr|dolby|\bdv\b/i.test(t) || /\.webm(\?|$)/i.test(String(x.url || ""))) sc -= 40;
           }
           sc -= 25 * hostPen(x.url);                    // a host that already failed in this session goes down the list
+          if (x.pw === 0) sc += 55; else if (x.pw === 1) sc += 30;   // other viewers just played this server for this exact title / the same series (the Worker drops the flag after a newer failure)
           return { f: f, heavy: heavy, q: q, sc: sc, gb: gb, over: gb > 5 };
         }
         function tierOf(q) { return !q ? 0 : q <= 400 ? 380 : q <= 576 ? 480 : q <= 900 ? 720 : q <= 1300 ? 1080 : q <= 2500 ? 2160 : 4320; }
@@ -17527,8 +17739,7 @@ $("smclose").onclick = function () {
   if (tok !== STRM_TOK) return;
   clearTimeout(slowT);
   console.error("Plugin query error:", e);
-  list.textContent = "";
-  list.appendChild(h("div", "note center", "Search timed out. Tap Play again; the second try is usually instant because results get cached."));
+  failBox("The servers didn't answer in time.");
       });
   }
   function renderDetail(d) {
