@@ -1438,7 +1438,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-08.163";
+const APP_VERSION = "2026-12-08.164";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 var OFFHTML='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Boa Cinema</title><style>html,body{margin:0;height:100%;background:#0a0a0a;color:#e4e4e7;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}body{display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}b{display:block;font-size:20px;margin:14px 0 6px}p{margin:0 0 20px;color:#a3a3a8}button{border:0;border-radius:999px;padding:12px 28px;font-weight:800;font-size:15px;background:#e50914;color:#fff}.i{font-size:44px}</style></head><body><div><div class="i">&#128268;</div><b>You are offline</b><p>Boa Cinema needs a connection to open for the first time. Your saved downloads will appear here once the app has opened once.</p><button onclick="location.reload()">Retry</button></div><script>addEventListener("online",function(){location.reload()})</script></body></html>';
@@ -4759,10 +4759,26 @@ async function healthFilter(list, max) {
   }));
   return list.filter((x, i) => keep[i]);
 }
+// A link whose own name clearly says another episode (S01E02 when S01E03 was asked) is never offered. No episode marker, or a range / season pack = kept.
+function wrongEp(want, st) {
+  if (!want || !st) return false;
+  let u = "";
+  try { u = decodeURIComponent(String(st.url || "").split("?")[0]).slice(-200); } catch (e) { u = String(st.url || "").split("?")[0].slice(-200); }
+  const t = [st.title, st.name, st.filename, u].map((x) => String(x || "")).join(" ");
+  if (/s\d{1,2}[\s._-]*e\d{1,3}[\s._-]*(?:-|to|&|\+|e)[\s._-]*e?\d{1,3}/i.test(t) || /\bcomplete\b|season[\s._-]*pack|\ball[\s._-]*episodes\b/i.test(t)) return false;
+  const found = [];
+  let m;
+  const re1 = /(?:^|[^a-z0-9])s(\d{1,2})[\s._-]*e(\d{1,3})(?!\d)/gi;
+  while ((m = re1.exec(t))) found.push([Number(m[1]), Number(m[2])]);
+  if (!found.length) { const re2 = /(?:^|[^0-9])(\d{1,2})x(\d{2,3})(?![0-9])/gi; while ((m = re2.exec(t))) found.push([Number(m[1]), Number(m[2])]); }
+  if (!found.length) return false;
+  return !found.some((f) => f[0] === want.s && f[1] === want.e);
+}
 function jobPush(job, list, needUrl, prov, trusted) {
   const fresh = [];
   for (const st of list || []) {
     if (!st || (needUrl && !st.url)) continue;
+    if (job.ep && wrongEp(job.ep, st)) continue;
     if (!st.url && (st.infoHash || st.fileIdx !== undefined)) continue;  // a bare object with no link (normStremio turns real infoHashes into magnet links first)
     const k = String(st.url || st.title || "");
     if (!k || job.seen.has(k)) continue;
@@ -4919,6 +4935,7 @@ async function runBackend(job, env, tmdbId, mediaType, season, episode) {
 function startJob(env, ctx, key, tmdbId, mediaType, season, episode, follow, fresh) {
   const job = newJob();
   job.env = env; job.fresh = !!fresh;
+  if (mediaType === "tv") job.ep = { s: Number(season) || 1, e: Number(episode) || 1 };
   job.src = env.STREAM_BACKEND ? "render" : globalThis.__fastStreams ? "fast" : "worker";
   STREAM_JOBS.set(key, job);
   const run = env.STREAM_BACKEND ? runBackend : globalThis.__fastStreams ? runFast : runScrapers;
@@ -4948,7 +4965,7 @@ function startJob(env, ctx, key, tmdbId, mediaType, season, episode, follow, fre
 // Returns a job-like object { bag, fin, done, ws }. Cached lists come back finished; stale ones are refreshed in the background.
 async function streamsFor(env, ctx, tmdbId, mediaType, season, episode, fresh, join) {
   const s = Number(season) || 1, e = Number(episode) || 1;
-  const key = [STREAM_EPOCH, mediaType, tmdbId, mediaType === "tv" ? s : 0, mediaType === "tv" ? e : 0].join(":");
+  const key = ["e163-" + STREAM_EPOCH, mediaType, tmdbId, mediaType === "tv" ? s : 0, mediaType === "tv" ? e : 0].join(":");
   if (join && STREAM_JOBS.get(key)) return STREAM_JOBS.get(key);      // follow-up polls of a Refresh All: join the running lookup, never start another
   if (fresh) {
     // Refresh All: never inherit an older (possibly stale or empty) lookup. A job younger than 4 s that is itself fresh is the one this same tap just started.
