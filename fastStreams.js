@@ -15,6 +15,8 @@ function toMagnet(s) {
 
 const SCRAPER_TIMEOUT = Number(process.env.SCRAPER_TIMEOUT_MS) || 12000; // each scraper
 const DEADLINE = Number(process.env.SEARCH_DEADLINE_MS) || 25000; // whole search
+const MIN_FOUND = Number(process.env.MIN_FOUND_PROVIDERS) || 3;     // below this many working providers the search waits a bit longer
+const EXTRA_MS = process.env.EXTRA_WAIT_MS ? Number(process.env.EXTRA_WAIT_MS) : 10000;
 const CONCURRENCY = Number(process.env.SCRAPER_CONCURRENCY) || 24;
 const RESULT_TTL = 10 * 60 * 1000;
 const EMPTY_TTL = 30 * 1000;
@@ -283,6 +285,12 @@ async function search(env, id, type, season, episode, only, key, more) {
   });
 
   await Promise.race([finished, new Promise((resolve) => setTimeout(resolve, DEADLINE))]);
+  // thin result (fewer than MIN_FOUND providers gave links): the rotation keeps running, so wait a little longer for it instead of returning a one-server list
+  const foundN = () => { let c = 0; for (const v of rep.values()) if (v.st === 'ok') c++; return c; };
+  if (foundN() < MIN_FOUND && EXTRA_MS > 0) {
+    const until = Date.now() + EXTRA_MS;
+    while (foundN() < MIN_FOUND && Date.now() < until && done < ord.length) await new Promise((r) => setTimeout(r, 400));
+  }
   console.log('[fast] ' + type + ' ' + id + (more ? ' (more)' : '') + ': ' + all.length + ' streams, ' + done + '/' + ord.length + ' scrapers finished');
   return all;
 }

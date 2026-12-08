@@ -1318,6 +1318,17 @@ async function shProbe(u, headers) {
     return { ok: false, code: 0 };
   } finally { clearTimeout(t); }
 }
+// Canary: resolve one well-known title the same way a viewer does; if nothing comes back, the owner gets a Telegram message. CANARY="movie:550" (type:tmdbId) to change it; CANARY=off to stop.
+async function canaryRun(env, ctx) {
+  const cfg = String(env.CANARY || "movie:550");
+  if (cfg === "off" || !env.STREAM_BACKEND) return;
+  const m = /^(movie|tv):(\d{1,9})$/.exec(cfg) || ["", "movie", "550"];
+  let n = 0, err = "";
+  try { const list = await fetchPluginStreams(env, m[2], m[1], 1, 1, true, ctx); n = Array.isArray(list) ? list.length : 0; } catch (e) { err = String((e && e.message) || e).slice(0, 80); }
+  if (n > 0) return;
+  const chat = ownerIds(env)[0];
+  if (chat && env.BOT_TOKEN) await tg(env, "sendMessage", { chat_id: chat, text: "\u26a0\ufe0f Boa Cinema canary: no streams for " + m[1] + " " + m[2] + (err ? " (" + err + ")" : "") + ". The server list may be empty for viewers." });
+}
 async function shCron(env, ctx, force) {
   const now = Date.now();
   if (SHC.running || (!force && now - SHC.at < 25 * 60000)) return { skipped: true };
@@ -1438,7 +1449,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-08.164";
+const APP_VERSION = "2026-12-08.165";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 var OFFHTML='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Boa Cinema</title><style>html,body{margin:0;height:100%;background:#0a0a0a;color:#e4e4e7;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}body{display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}b{display:block;font-size:20px;margin:14px 0 6px}p{margin:0 0 20px;color:#a3a3a8}button{border:0;border-radius:999px;padding:12px 28px;font-weight:800;font-size:15px;background:#e50914;color:#fff}.i{font-size:44px}</style></head><body><div><div class="i">&#128268;</div><b>You are offline</b><p>Boa Cinema needs a connection to open for the first time. Your saved downloads will appear here once the app has opened once.</p><button onclick="location.reload()">Retry</button></div><script>addEventListener("online",function(){location.reload()})</script></body></html>';
@@ -4922,15 +4933,37 @@ async function runFast(job, env, tmdbId, mediaType, season, episode) {
   await Promise.all(tasks);
 }
 async function runBackend(job, env, tmdbId, mediaType, season, episode) {
-  try {
-    const r = await fetch(
-      env.STREAM_BACKEND.replace(/\/+$/, "") + "/api/plugin-streams?type=" + encodeURIComponent(mediaType) + "&id=" + encodeURIComponent(tmdbId) + "&s=" + season + "&e=" + episode + (job.fresh ? "&r=1" : ""),
-      { headers: { "x-stream-key": env.STREAM_KEY || "" }, signal: AbortSignal.timeout(Number(env.BACKEND_TIMEOUT_MS) || 45000) }
-    );
-    const list = r.ok ? await r.json() : [];
-    if (Array.isArray(list)) jobPush(job, list, false);
-    jobDiag(job, "Stream backend", !r.ok ? (r.status === 401 || r.status === 403 || r.status === 429 ? "blocked" : "error") : Array.isArray(list) && list.length ? "ok" : "none", Array.isArray(list) ? list.length : 0);
-  } catch (err) { jobDiag(job, "Stream backend", /timed? ?out|timeout|abort/i.test(String((err && err.message) || err)) ? "timeout" : "error", 0); }
+  // Render (free) sleeps when idle and takes up to ~1 min to wake. Up to 3 tries inside one deadline, only for network errors / timeouts / 5xx / a page that is not JSON;
+  // while that is going on the job says "warm" so the app shows "waking up" instead of an empty list. An empty answer from a running backend is NOT retried.
+  const url = env.STREAM_BACKEND.replace(/\/+$/, "") + "/api/plugin-streams?type=" + encodeURIComponent(mediaType) + "&id=" + encodeURIComponent(tmdbId) + "&s=" + season + "&e=" + episode + (job.fresh ? "&r=1" : "");
+  const budget = Number(env.BACKEND_TIMEOUT_MS) || 45000, t0 = Date.now();
+  let state = "error", n = 0;
+  for (let a = 0; a < 3; a++) {
+    const left = budget - (Date.now() - t0);
+    if (left < 3000) break;
+    let retry = true;
+    try {
+      const r = await fetch(url, { headers: { "x-stream-key": env.STREAM_KEY || "" }, signal: AbortSignal.timeout(a === 0 ? Math.min(left, 28000) : left) });
+      if (r.ok) {
+        let list = null;
+        try { list = await r.json(); } catch (e) { list = null; }
+        if (Array.isArray(list)) { job.warm = false; jobPush(job, list, false); n = list.length; state = n ? "ok" : "none"; retry = false; }
+        else { state = "error"; job.warm = true; }
+      } else {
+        try { r.body && r.body.cancel(); } catch (e) {}
+        if (r.status === 401 || r.status === 403) { state = "blocked"; retry = false; }
+        else if (r.status === 429) state = "blocked";
+        else { state = "error"; job.warm = true; }
+      }
+    } catch (err) {
+      state = /timed? ?out|timeout|abort/i.test(String((err && err.message) || err)) ? "timeout" : "error";
+      job.warm = true;
+    }
+    if (!retry) break;
+    await new Promise((res) => setTimeout(res, 500 + Math.floor(Math.random() * 700)));
+  }
+  if (state === "ok" || state === "none") job.warm = false;
+  jobDiag(job, "Stream backend", state, n);
 }
 function startJob(env, ctx, key, tmdbId, mediaType, season, episode, follow, fresh) {
   const job = newJob();
@@ -5155,7 +5188,7 @@ async function handleApi(url, env, request, ctx) {
           const ol = await originalLang(env, media, id);
           await shWarm(env);
           const pwd = await pwGet(env, media, id).catch(() => null);
-          return send({ streams: await signStreamSubs(env, rankStreams(job.bag.slice(), ol, nativeClient(url, request), pwd ? { d: pwd, ek: pwEp(media, s, e) } : null)), n: job.bag.length, done: job.fin, ol, src: job.src || "", age: job.age || 0, diag: job.diag || [], to: !!job.timedOut, ms: Date.now() - (job.t0 || Date.now()) }, 200, "no-store");
+          return send({ streams: await signStreamSubs(env, rankStreams(job.bag.slice(), ol, nativeClient(url, request), pwd ? { d: pwd, ek: pwEp(media, s, e) } : null)), n: job.bag.length, done: job.fin, ol, src: job.src || "", age: job.age || 0, diag: job.diag || [], to: !!job.timedOut, warm: !!(job.warm && !job.bag.length), ms: Date.now() - (job.t0 || Date.now()) }, 200, "no-store");
         }
         const streams = await fetchPluginStreams(env, id, media, s, e, fresh, ctx);
         const ol2 = await originalLang(env, media, id);
@@ -11880,7 +11913,7 @@ html.supopen #cmsh{background:#0D0809}
   // ---------- click-time size check ----------
   // Runs only when a stream/server is clicked (never while the server list is drawn, which uses the metadata already fetched).
   // Metadata size known and inside the limit = start at once; otherwise the real size is read from the host (1 byte, max ~3.5 s, then it just plays).
-  var SZC = {}, SZP = {}, SZN = 0;
+  var SZC = {}, SZP = {}, SZN = 0, SZT = {};
   function stGB(x) {
     var m = /(\d+(?:\.\d+)?)\s?(GB|GiB|MB|MiB)/i.exec(String((x && x.title) || "") + " " + String((x && x.name) || "") + " " + (x && typeof x.size === "string" ? x.size : ""));
     if (m) return /G/i.test(m[2]) ? +m[1] : +m[1] / 1024;
@@ -17215,7 +17248,7 @@ $("smclose").onclick = function () {
       var me = CUR;
       if (RFB || !started || !rer || tok !== STRM_TOK) return;
       RFB = true; paintRf();
-      HLT = {}; HLP = {}; HLN = 0; SZC = {}; SZP = {}; SZN = 0;
+      HLT = {}; HLP = {}; HLN = 0; SZC = {}; SZP = {}; SZN = 0; SZT = {};
       var nacc = [], nseen = {}, t0 = Date.now(), errs = 0, lastDiag = [], lastTo = false, lastFail = "";
       function rfWhy() {
         var c = { none: 0, timeout: 0, blocked: 0, error: 0 };
@@ -17292,6 +17325,7 @@ $("smclose").onclick = function () {
             if (r && r.src && CUR && CUR.id === id) { CUR.src = r.src; CUR.age = r.age || 0; }
             if (r && r.ol && CUR && CUR.id === id) CUR.ol = String(r.ol);        // TMDB original language: the player prefers that audio track
             if (!r || !Array.isArray(r.streams)) { if (++errs > 2) return "err"; return pause(1500).then(function () { return step(seen); }); }
+            if (r.warm && !r.streams.length) { var wf = $("smlist") && $("smlist").firstChild; if (wf && wf.className === "note center") wf.textContent = "Servers are waking up, one moment\u2026"; }
             var batch = [];
             r.streams.forEach(function (x) { if (x && x.url && !seenAcc[x.url]) { seenAcc[x.url] = 1; acc.push(x); batch.push(x); } });
             onBatch(batch);
@@ -17430,10 +17464,32 @@ $("smclose").onclick = function () {
         }
         function tierOf(q) { return !q ? 0 : q <= 400 ? 380 : q <= 576 ? 480 : q <= 900 ? 720 : q <= 1300 ? 1080 : q <= 2500 ? 2160 : 4320; }
         // hard filter: a stream outside the chosen tier or above the chosen size ceiling is never shown, routed or auto-played
-        function pickOk(sd) {
-          if (TIER !== "any" && sd.q && tierOf(sd.q) > +TIER) return false;                 // quality is a ceiling; unknown resolution stays
-          if (MAXG !== "auto" && MAXG !== "inf" && sd.gb > 0 && sd.gb > +MAXG) return false;   // unknown size stays
+        // with a cap on (not Any / Auto) a stream must PROVE it fits: a known quality and a known or measured size. Unknown = hidden (Show all brings them back).
+        function pickOk(sd, x) {
+          if (TIER !== "any") { if (!sd.q || tierOf(sd.q) > +TIER) return false; }
+          if (MAXG !== "auto" && MAXG !== "inf") {
+            var g0 = sd.gb, z0 = x && SZC[x.url];
+            if (z0 && z0.state === "ok" && z0.bytes) g0 = z0.bytes / 1073741824;
+            if (!(g0 > 0) || g0 > +MAXG) return false;
+          }
           return true;
+        }
+        // sizes are measured BEFORE the cap is applied: up to 10 unknown-size file links per pass are asked once (cached per link), then the list is drawn again
+        if (!APP && MAXG !== "auto" && MAXG !== "inf") {
+          var need0 = [];
+          streams.forEach(function (x) {
+            if (need0.length >= 10 || !x || !x.url || SZT[x.url] || SZC[x.url]) return;
+            var s0 = scoreOf(x);
+            if (!s0.tor && !(s0.gb > 0) && s0.f !== "hls" && s0.f !== "dash" && s0.f !== "embed") need0.push(x);
+          });
+          if (need0.length) {
+            var tk0 = STRM_TOK;
+            need0.forEach(function (x) { SZT[x.url] = 1; });
+            Promise.all(need0.map(function (x) { return sizeCheck(x); })).then(function (rs) {
+              if (tk0 !== STRM_TOK || !rs.some(function (r) { return r && r.state === "ok"; })) return;
+              if (!playerOpen()) renderServers();
+            }).catch(function () {});
+          }
         }
         var pool = [], seenU = {}, total = 0, cands = [], seenC = {};
         streams.forEach(function (x) {
@@ -17441,7 +17497,7 @@ $("smclose").onclick = function () {
           var sd = scoreOf(x);
           total++;
           if (!sd.tor && !seenC[ukey(x.url)]) { seenC[ukey(x.url)] = 1; cands.push({ st: x, q: sd.q, gb: sd.gb, heavy: sd.heavy, tor: false, sc: sd.sc, f: sd.f }); }
-          if (!pickOk(sd)) return;
+          if (!pickOk(sd, x)) return;
           var key = ukey(x.url);
           if (seenU[key]) return;
           seenU[key] = 1;
@@ -17453,7 +17509,7 @@ $("smclose").onclick = function () {
         var LP = CUR ? lpGet(CUR) : null, lpK = LP ? ukey(LP.url) : "";
         if (LP && !seenU[lpK]) {
           var lsd = scoreOf(LP);
-          if (!lsd.tor && pickOk(lsd)) {
+          if (!lsd.tor && pickOk(lsd, LP)) {
             var lhb = healthBonus(LP.url);
             if (lhb) { lsd.sc += lhb; if (lhb <= -1000) lsd.dead = true; }
             seenU[lpK] = 1; pool.push({ st: LP, sd: lsd });
@@ -21276,12 +21332,24 @@ function kvEnv(env, strict) {
 
 export default {
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(shCron(anEnv(env), ctx, true).catch((e) => console.error("stream health cron", e && e.message)));
+    const e2 = anEnv(env), now = new Date();
+    // 1) keep Render awake: one tiny request per tick (set the Cron Trigger to every 10 minutes). WARM_HOURS="6-23" limits it to those UTC hours; empty = always. KEEP_WARM=0 turns it off.
+    try {
+      const wh = /^(\d{1,2})-(\d{1,2})$/.exec(String(e2.WARM_HOURS || "")), hr = now.getUTCHours();
+      const inWin = !wh || (Number(wh[1]) <= Number(wh[2]) ? hr >= Number(wh[1]) && hr <= Number(wh[2]) : hr >= Number(wh[1]) || hr <= Number(wh[2]));
+      if (e2.STREAM_BACKEND && String(e2.KEEP_WARM) !== "0" && inWin) ctx.waitUntil(fetch(String(e2.STREAM_BACKEND).replace(/\/+$/, "") + "/health", { signal: AbortSignal.timeout(25000) }).then((r) => { try { r.body && r.body.cancel(); } catch (x) {} }).catch(() => {}));
+    } catch (x) {}
+    // 2) the heavier jobs (stream probe + canary) run about once an hour even when the trigger fires every 10 minutes
+    if (now.getUTCMinutes() < 10 || !e2.STREAM_BACKEND) {
+      ctx.waitUntil(shCron(e2, ctx, true).catch((e) => console.error("stream health cron", e && e.message)));
+      ctx.waitUntil(canaryRun(e2, ctx).catch(() => {}));
+    }
   },
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (request.method === "OPTIONS" && (url.pathname === "/api/relay-sign" || url.pathname === "/api/relay-check" || url.pathname === "/api/probe" || url.pathname === "/api/ping" || url.pathname === "/api/size")) return new Response(null, { status: 204, headers: { ...RELAY_CORS, "Access-Control-Allow-Headers": "range, if-range, content-type, x-tg-init" } });
     if ((url.pathname === "/api/relay" || url.pathname === "/api/proxy/hls")) return relayHandle(request, url, env);   // heavy stream proxy: handled first, no KV, no metadata work
+    if (url.pathname === "/health") return new Response("ok", { headers: { "content-type": "text/plain", "cache-control": "no-store" } });   // tiny keep-awake target
     if (url.pathname === "/api/probe") return probeHandle(url, env);
     if (url.pathname === "/api/ping") return pingHandle(url, env);
     if (url.pathname === "/api/size") return sizeHandle(url, env);
