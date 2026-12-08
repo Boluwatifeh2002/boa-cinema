@@ -1438,7 +1438,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-08.162";
+const APP_VERSION = "2026-12-08.163";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 var OFFHTML='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Boa Cinema</title><style>html,body{margin:0;height:100%;background:#0a0a0a;color:#e4e4e7;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}body{display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}b{display:block;font-size:20px;margin:14px 0 6px}p{margin:0 0 20px;color:#a3a3a8}button{border:0;border-radius:999px;padding:12px 28px;font-weight:800;font-size:15px;background:#e50914;color:#fff}.i{font-size:44px}</style></head><body><div><div class="i">&#128268;</div><b>You are offline</b><p>Boa Cinema needs a connection to open for the first time. Your saved downloads will appear here once the app has opened once.</p><button onclick="location.reload()">Retry</button></div><script>addEventListener("online",function(){location.reload()})</script></body></html>';
@@ -2218,14 +2218,37 @@ async function cmNotify(env, uid, kind, actor, an, ref, txt) {
 // ---- Android app push (Firebase Cloud Messaging, HTTP v1). Needs the Render variable FCM_SERVICE_ACCOUNT (the service-account JSON). ----
 let FCM_TOK = { t: "", exp: 0 };
 let FCM_DIAG = { err: "", s: 0, t: "" };      // last failure detail, shown by the "Send test notification" button
-function fcmAcct(env) {
-  // tolerant: the value may carry wrapping quotes, real line breaks inside the key, or doubled backslashes (depends how it was pasted)
-  let raw = String(env.FCM_SERVICE_ACCOUNT || "").trim();
-  if (!raw) return null;
-  if (raw.length > 2 && raw[0] === "'" && raw.slice(-1) === "'") raw = raw.slice(1, -1);
-  let j = null;
-  try { j = JSON.parse(raw); } catch (e) { try { j = JSON.parse(raw.replace(/\r?\n/g, "\\n")); } catch (e2) { j = null; } }
-  return j && j.private_key && j.client_email && j.project_id ? j : null;
+function fcmRead(env) {
+  // tolerant: the value may carry wrapping quotes, be JSON inside a JSON string, be base64, have real line breaks inside the key, or doubled backslashes
+  const raw0 = String(env.FCM_SERVICE_ACCOUNT || "").trim();
+  if (!raw0) return { j: null, why: "empty" };
+  const attempt = (t) => {
+    const a = [t, t.replace(/\r?\n/g, "\\n")];
+    const f = t.indexOf("{"), l = t.lastIndexOf("}");
+    if (f >= 0 && l > f) a.push(t.slice(f, l + 1), t.slice(f, l + 1).replace(/\r?\n/g, "\\n"), t.slice(f, l + 1).replace(/\\"/g, '"'));
+    for (const x of a) { try { return JSON.parse(x); } catch (e) {} }
+    return undefined;
+  };
+  let v = raw0;
+  if (!/^[\[{"']/.test(raw0)) { try { const d = atob(raw0.replace(/\s+/g, "")); if (d.indexOf("{") >= 0) v = d; } catch (e) {} }
+  for (let k = 0; k < 4 && typeof v === "string"; k++) {
+    let t = v.trim();
+    if (t.length > 1 && (t[0] === "'" || t[0] === '"') && t.slice(-1) === t[0]) { try { if (t[0] === '"') { v = JSON.parse(t); continue; } } catch (e) {} t = t.slice(1, -1); }
+    const n = attempt(t);
+    if (n === undefined) return { j: null, why: "json", len: raw0.length, head: raw0.slice(0, 1) };
+    v = n;
+  }
+  if (!v || typeof v !== "object") return { j: null, why: "json", len: raw0.length, head: raw0.slice(0, 1) };
+  const miss = ["private_key", "client_email", "project_id"].filter((k) => !v[k]);
+  return miss.length ? { j: null, why: "keys", miss } : { j: v, why: "" };
+}
+function fcmAcct(env) { return fcmRead(env).j; }
+function fcmWhy(env) {
+  const r = fcmRead(env);
+  if (r.j) return "";
+  if (r.why === "empty") return "FCM_SERVICE_ACCOUNT is empty on THIS Worker. Accounts run on the Cloudflare Worker, so add it there: Workers & Pages > your Worker > Settings > Variables and Secrets > add a Secret named FCM_SERVICE_ACCOUNT with the whole Firebase JSON, then Deploy. (Setting it only on Render does not reach the accounts Worker.)";
+  if (r.why === "keys") return "FCM_SERVICE_ACCOUNT is set but is missing: " + r.miss.join(", ") + ". Paste the whole service-account JSON file again.";
+  return "FCM_SERVICE_ACCOUNT is set (" + r.len + " characters, starts with '" + r.head + "') but is not readable JSON. Paste the whole service-account JSON file again.";
 }
 const b64u = (buf) => { let s = ""; const b = new Uint8Array(buf); for (let i = 0; i < b.length; i++) s += String.fromCharCode(b[i]); return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""); };
 async function fcmAccess(env) {
@@ -3159,17 +3182,22 @@ async function authHandle(request, url, env, ctx) {
     if (path === "/api/acct/push/test" && request.method === "POST") {
       // "Send test notification": says exactly which step fails (server key, Google, no phone registered, or the phone side)
       FCM_DIAG = { err: "", s: 0, t: "" };
-      if (!fcmAcct(env)) return authJson({ ok: false, step: "server", msg: "The server has no valid FCM_SERVICE_ACCOUNT. In Render, paste the whole Firebase service-account JSON, save, and wait for the redeploy." });
+      const tm = await env.DB.prepare("SELECT email FROM users WHERE id = ?").bind(uid).first();
+      const tAdmin = !!tm && roleFor(env, tm.email) === "admin";
+      // only admins ever see technical details; everyone else gets a plain sentence
+      const soft = (o) => tAdmin ? o : { ok: false, step: o.step, msg: "Notifications are not available on this phone right now. We are working on it, please try again later." };
+      if (!fcmAcct(env)) return authJson(soft({ ok: false, step: "server", msg: fcmWhy(env) }));
       const at = await fcmAccess(env).catch(() => null);
-      if (!at) return authJson({ ok: false, step: "google", msg: FCM_DIAG.err || "Google would not give the server a sending key." });
+      if (!at) return authJson(soft({ ok: false, step: "google", msg: FCM_DIAG.err || "Google would not give the server a sending key." }));
       const rows = (await env.DB.prepare("SELECT token FROM fcm_tokens WHERE uid = ? ORDER BY at DESC LIMIT 5").bind(uid).all()).results || [];
-      if (!rows.length) return authJson({ ok: false, step: "phone", msg: "This account has no registered phone yet. Close and reopen the app while signed in, allow notifications for Boa Cinema in Android settings, then tap this again." });
+      if (!rows.length) return authJson(soft({ ok: false, step: "phone", msg: "This account has no registered phone yet. Close and reopen the app while signed in, allow notifications for Boa Cinema in Android settings, then tap this again." }));
       let okN = 0, last = "";
       for (const r of rows) {
         const x = await fcmSendOne(env, r.token, "Boa Cinema Support", "Test: notifications work on this phone.", "/?sup=1", "boa-sup");
         if (x === "ok") okN++;
         else { last = "Google answered " + FCM_DIAG.s + ": " + (/PERMISSION_DENIED|SERVICE_DISABLED/.test(FCM_DIAG.t) ? "turn on the Firebase Cloud Messaging API (V1) for the project in Google Cloud. " : /SENDER_ID_MISMATCH|THIRD_PARTY_AUTH/.test(FCM_DIAG.t) ? "this phone's app belongs to a different Firebase project than the service account. " : /UNREGISTERED|NOT_FOUND/.test(FCM_DIAG.t) ? "this phone's token is stale; reopen the app. " : "") + FCM_DIAG.t.replace(/\s+/g, " ").slice(0, 160); if (x === "gone") await env.DB.prepare("DELETE FROM fcm_tokens WHERE token = ?").bind(r.token).run(); }
       }
+      if (!tAdmin) return authJson(okN ? { ok: true, sent: okN, msg: "Notifications are on for this phone." } : soft({ ok: false, step: "send", msg: "" }));
       return authJson(okN ? { ok: true, sent: okN, msg: "Sent. Put the app in the background; it should arrive in a few seconds. If it doesn't, check Android notification settings for Boa Cinema." } : { ok: false, step: "send", msg: last || "Sending failed." });
     }
     if (path === "/api/acct/push/sub" && request.method === "POST") {
@@ -3214,7 +3242,7 @@ async function authHandle(request, url, env, ctx) {
         return authJson(out);
       }
       if (body.stage === "fcm") {
-        if (!fcmAcct(env)) return authJson({ error: "App notifications are not set up on the server yet (FCM_SERVICE_ACCOUNT)." }, 400);
+        if (!fcmAcct(env)) return authJson({ error: fcmWhy(env) }, 400);
         const rows = (await env.DB.prepare("SELECT rowid AS rid, token FROM fcm_tokens WHERE rowid > ? ORDER BY rowid LIMIT ?").bind(after, BATCH).all()).results || [];
         const out = { ok: true, sent: 0, gone: 0, fail: 0 };
         const flink = upd.mt && upd.tid ? "/?id=" + upd.tid + "&type=" + upd.mt : "/";
@@ -7958,7 +7986,8 @@ html.supopen #cmsh{background:#0D0809}
   // Android app: registers this phone and sends a real test push, then says which step fails if it does not arrive
   function appPushCard(parent, compact) {
     var wrap = h("div", compact ? "rapush c" : "rapush");
-    var t = h("b", null, "Notifications on this phone"), d = h("p", null, "Tap to send yourself a test notification."), b = h("button", "pfbtn", "Send test notification");
+    var adm = !!(ACC && ACC.role === "admin");
+    var t = h("b", null, "Notifications on this phone"), d = h("p", null, adm ? "Tap to send yourself a test notification." : "Get alerts for support replies and news."), b = h("button", "pfbtn", adm ? "Send test notification" : "Turn on notifications");
     b.type = "button"; wrap.appendChild(t); wrap.appendChild(d); wrap.appendChild(b); parent.appendChild(wrap);
     b.onclick = function () {
       if (!ACC || !AT) { needAuth("Sign in to turn on notifications."); return; }
