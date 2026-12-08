@@ -1378,7 +1378,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-07.156";
+const APP_VERSION = "2026-12-08.158";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 var OFFHTML='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Boa Cinema</title><style>html,body{margin:0;height:100%;background:#0a0a0a;color:#e4e4e7;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}body{display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}b{display:block;font-size:20px;margin:14px 0 6px}p{margin:0 0 20px;color:#a3a3a8}button{border:0;border-radius:999px;padding:12px 28px;font-weight:800;font-size:15px;background:#e50914;color:#fff}.i{font-size:44px}</style></head><body><div><div class="i">&#128268;</div><b>You are offline</b><p>Boa Cinema needs a connection to open for the first time. Your saved downloads will appear here once the app has opened once.</p><button onclick="location.reload()">Retry</button></div><script>addEventListener("online",function(){location.reload()})</script></body></html>';
@@ -3643,9 +3643,9 @@ function legalPage(kind) {
   const lic = kind === "licenses";
   const B = BRAND;
   const body = lic
-    ? "<h1>Open-source licences</h1>\n<p>" + B + " is built with the help of open-source software. We thank the people behind it.</p>\n<h2>The " + B + " app</h2>\n<p>The app plays video with <b>libmpv</b> (the engine of the mpv player, mpv.io) and <b>FFmpeg</b> (ffmpeg.org), loaded through the <b>media_kit</b> package (github.com/media-kit/media-kit, MIT licence) and built with <b>Flutter</b> (flutter.dev, BSD licence). mpv is licensed under the GNU GPL v2 or later, or the LGPL v2.1 or later when built without GPL-only parts, and FFmpeg under the LGPL v2.1 or later. They are used under those licences and remain the property of their authors.</p>\n<p>The full licence texts and the source code of these libraries are published by their authors at the addresses above. To ask for the corresponding source, write to boacinema001@gmail.com.</p>\n<h2>The website</h2>\n<p>The web player uses hls.js (Apache 2.0) and dash.js (BSD) for adaptive streams. Movie and TV data and images are provided by TMDB, which is not endorsed by or affiliated with this service.</p>\n<p>" + B + " does not host any media files. Streams and metadata come from online sources.</p>"
+    ? "<h1>Open-source licences</h1>\n<p>" + B + " is built with the help of open-source software. We thank the people behind it.</p>\n<h2>The " + B + " app</h2>\n<p>The app plays video with <b>libmpv</b> (the engine of the mpv player, mpv.io) and <b>FFmpeg</b> (ffmpeg.org), loaded through the <b>media_kit</b> package (github.com/media-kit/media-kit, MIT licence) and built with <b>Flutter</b> (flutter.dev, BSD licence). mpv is licensed under the GNU GPL v2 or later, or the LGPL v2.1 or later when built without GPL-only parts, and FFmpeg under the LGPL v2.1 or later. They are used under those licences and remain the property of their authors.</p>\n<p>The full licence texts and the source code of these libraries are published by their authors at the addresses above. To ask for the corresponding source, write to boacinema001@gmail.com.</p>\n<h2>The website</h2>\n<p>The web player uses hls.js (Apache 2.0) and dash.js (BSD) for adaptive streams. Movie and TV data and images are provided by TMDB, which is not endorsed by or affiliated with this service.</p>\n<p>" + B + " does not host any media files. Streams and metadata come from online sources, TMDB and your installed plugins.</p>"
     : legal
-    ? "<h1>Legal and Takedown</h1>\n<p>" + B + " does not host any media files. Streams and metadata come from online sources, TMDB and installed plugins. We do not own or control those sources.</p>\n<h2>Rights holders</h2>\n<p>If you own rights to a work and believe a link or listing should not appear, email boacinema001@gmail.com with: the title and where it appears, a way to contact you, and a statement that you are the rights holder or authorised to act for them. We review every request and act on valid ones promptly.</p>\n<h2>Support is optional</h2>\n<p>" + B + " never charges for streams. Optional support unlocks nothing you need to watch. If nobody supports the site, it stays as it is. Any support goes into keeping the site stable and stronger.</p>\n<h2>Community</h2>\n<p>Posts that break the rules can be hidden, and accounts that abuse the service can be muted, suspended or blocked by the team.</p>\n<h2>Other concerns</h2>\n<p>For privacy, account or safety questions, write to the same address.</p>"
+    ? "<h1>Legal and Takedown</h1>\n<p>" + B + " does not host any media files. Streams and metadata come from online sources. We do not own or control those sources.</p>\n<h2>Rights holders</h2>\n<p>If you own rights to a work and believe a link or listing should not appear, email boacinema001@gmail.com with: the title and where it appears, a way to contact you, and a statement that you are the rights holder or authorised to act for them. We review every request and act on valid ones promptly.</p>\n<h2>Support is optional</h2>\n<p>" + B + " never charges for streams. Optional support unlocks nothing you need to watch. If nobody supports the site, it stays as it is. Any support goes into keeping the site stable and stronger.</p>\n<h2>Community</h2>\n<p>Posts that break the rules can be hidden, and accounts that abuse the service can be muted, suspended or blocked by the team.</p>\n<h2>Other concerns</h2>\n<p>For privacy, account or safety questions, write to the same address.</p>"
     : priv
     ? `<h1>Privacy Policy</h1>
 <p>${B} does not host any media files. Streams and metadata come from online sources.</p>
@@ -4584,7 +4584,8 @@ function withTimeout(p, ms, label) {
 const SC_FRESH_MS = 90 * 1000;       // served as-is
 let STREAM_EPOCH = 0;                // bumped when plugins change, so NEW lookups skip older cached lists (running jobs are untouched)
 function providerMs(env) { return Math.min(Math.max(Number(env.PROVIDER_TIMEOUT_MS) || 5000, 1500), 12000); }
-function newJob() { return { bag: [], seen: new Set(), ws: [], fin: false, done: Promise.resolve() }; }
+function newJob() { return { bag: [], seen: new Set(), ws: [], fin: false, done: Promise.resolve(), diag: [], t0: Date.now(), timedOut: false }; }
+function jobDiag(job, name, status, n) { try { if (job && job.diag && job.diag.length < 40) job.diag.push({ n: String(name || "?").slice(0, 40), s: status, c: n || 0 }); } catch (e) {} }
 function jobWake(job) { const w = job.ws; job.ws = []; for (const f of w) f(); }
 // ---- Parallel stream health check: every http(s) / HLS / extractor url gets one HEAD (then a 1-byte Range GET if HEAD is refused) inside a single 2.5 s AbortController.
 // Kept only on 200 / 206. DNS failure, timeout, any other status => dropped. Uses the stream's own request headers (behaviorHints.proxyHeaders.request / headers).
@@ -4751,8 +4752,13 @@ async function runScrapers(job, env, tmdbId, mediaType, season, episode) {
             else {
               if (!res.length) console.warn("[scraper " + label + "] returned [] for " + ctxs + " (see its fetch/require lines above for the cause)");
               jobPush(job, res, false, sc.name || sc.id);
+              jobDiag(job, label, res.length ? "ok" : "none", res.length);
             }
-          } catch (err) { console.warn("[scraper " + label + "] failed for " + ctxs + ": " + ((err && err.message) || err)); }
+          } catch (err) {
+            const em = String((err && err.message) || err);
+            console.warn("[scraper " + label + "] failed for " + ctxs + ": " + em);
+            jobDiag(job, label, /timed? ?out|timeout|abort/i.test(em) ? "timeout" : /40[13]|blocked|forbidden|cloudflare|captcha/i.test(em) ? "blocked" : "error", 0);
+          }
         }));
       }
     })
@@ -4762,7 +4768,7 @@ async function runScrapers(job, env, tmdbId, mediaType, season, episode) {
 async function runFast(job, env, tmdbId, mediaType, season, episode) {
   const tasks = [
     withTimeout(Promise.resolve(globalThis.__fastStreams(env, tmdbId, mediaType, season, episode, { fresh: !!job.fresh })), Number(env.FAST_TIMEOUT_MS) || 15000, "fast")
-      .then((l) => { jobPush(job, Array.isArray(l) ? l : [], true); }).catch(() => {}),
+      .then((l) => { jobPush(job, Array.isArray(l) ? l : [], true); jobDiag(job, "Fast sources", Array.isArray(l) && l.length ? "ok" : "none", Array.isArray(l) ? l.length : 0); }).catch((err) => { jobDiag(job, "Fast sources", /timed? ?out|timeout|abort/i.test(String((err && err.message) || err)) ? "timeout" : "error", 0); }),
   ];
   const repos = (await getPluginRepos(env)).filter((r) => r.enabled !== false && r.kind === "stremio" && !(r.disabled || []).includes("stremio"));
   const per = providerMs(env);
@@ -4777,7 +4783,8 @@ async function runBackend(job, env, tmdbId, mediaType, season, episode) {
     );
     const list = r.ok ? await r.json() : [];
     if (Array.isArray(list)) jobPush(job, list, false);
-  } catch (err) {}
+    jobDiag(job, "Stream backend", !r.ok ? (r.status === 401 || r.status === 403 || r.status === 429 ? "blocked" : "error") : Array.isArray(list) && list.length ? "ok" : "none", Array.isArray(list) ? list.length : 0);
+  } catch (err) { jobDiag(job, "Stream backend", /timed? ?out|timeout|abort/i.test(String((err && err.message) || err)) ? "timeout" : "error", 0); }
 }
 function startJob(env, ctx, key, tmdbId, mediaType, season, episode, follow, fresh) {
   const job = newJob();
@@ -4793,14 +4800,16 @@ function startJob(env, ctx, key, tmdbId, mediaType, season, episode, follow, fre
     await run(job, env, tmdbId, mediaType, season, episode);
   };
   job.done = withTimeout(Promise.resolve().then(go), (Number(env.STREAM_JOB_MS) || 30000) + (follow ? 8000 : 0), "job")
-    .catch(() => {})
+    .catch((err) => { job.timedOut = /job/i.test(String((err && err.message) || err)); })
     .then(async () => {
       while (job.checks && job.checks.length) await Promise.allSettled(job.checks.splice(0));   // health checks finish (<= 2.5 s each, in parallel) before the list is final
       job.fin = true;
       jobWake(job);
-      STREAM_JOBS.delete(key);
-      cacheSetStreams(key, job.bag.slice());
-      await edgePut(key, job.bag);
+      const mine = STREAM_JOBS.get(key) === job;       // a newer Refresh All may have replaced this job: then it must not delete or overwrite anything
+      if (mine) STREAM_JOBS.delete(key);
+      // Only lists with real links are cached. An empty / failed / timed-out result is never stored, so the next open or refresh asks again at once.
+      if (mine && job.bag.length) { cacheSetStreams(key, job.bag.slice()); await edgePut(key, job.bag); }
+      else if (mine) { try { STREAM_CACHE.delete(key); } catch (e) {} }
       if (env.STREAM_BACKEND) await lockDrop(key);
     });
   try { if (ctx && ctx.waitUntil) ctx.waitUntil(job.done); } catch (e) {}      // keeps running after the first response is sent
@@ -4811,6 +4820,14 @@ async function streamsFor(env, ctx, tmdbId, mediaType, season, episode, fresh, j
   const s = Number(season) || 1, e = Number(episode) || 1;
   const key = [STREAM_EPOCH, mediaType, tmdbId, mediaType === "tv" ? s : 0, mediaType === "tv" ? e : 0].join(":");
   if (join && STREAM_JOBS.get(key)) return STREAM_JOBS.get(key);      // follow-up polls of a Refresh All: join the running lookup, never start another
+  if (fresh) {
+    // Refresh All: never inherit an older (possibly stale or empty) lookup. A job younger than 4 s that is itself fresh is the one this same tap just started.
+    const run = STREAM_JOBS.get(key);
+    if (run && !(run.fresh && Date.now() - (run.t0 || 0) < 4000)) STREAM_JOBS.delete(key);
+    try { STREAM_CACHE.delete(key); } catch (e) {}
+    try { if (globalThis.caches && caches.default) await caches.default.delete(scReq(key)); } catch (e) {}
+    if (env.STREAM_BACKEND) { try { await lockDrop(key); } catch (e) {} }
+  }
   const fin = (list, src, at) => { const j = newJob(); j.bag = list; j.fin = true; j.src = src || "cache"; j.age = at ? Math.round((Date.now() - at) / 1000) : 0; return j; };
   const now = Date.now();
   let hit = null;
@@ -4990,7 +5007,7 @@ async function handleApi(url, env, request, ctx) {
           await jobWait(job, since, 2500);
           const ol = await originalLang(env, media, id);
           await shWarm(env);
-          return send({ streams: await signStreamSubs(env, rankStreams(job.bag.slice(), ol, nativeClient(url, request))), n: job.bag.length, done: job.fin, ol, src: job.src || "", age: job.age || 0 }, 200, "no-store");
+          return send({ streams: await signStreamSubs(env, rankStreams(job.bag.slice(), ol, nativeClient(url, request))), n: job.bag.length, done: job.fin, ol, src: job.src || "", age: job.age || 0, diag: job.diag || [], to: !!job.timedOut, ms: Date.now() - (job.t0 || Date.now()) }, 200, "no-store");
         }
         const streams = await fetchPluginStreams(env, id, media, s, e, fresh, ctx);
         const ol2 = await originalLang(env, media, id);
@@ -6595,6 +6612,7 @@ html.splashlock,html.splashlock body{overflow:hidden!important;height:100%;overs
 @media (prefers-reduced-motion:reduce){#bsplash .bs-word{animation:none;opacity:1;transform:none}#bsplash.out .bs-word{transition:none}}
 #upbar{position:fixed;left:12px;right:12px;bottom:calc(var(--sab) + 78px);z-index:1000002;background:#0a0a0a;border:1px solid #2a2a2e;border-radius:16px;padding:10px 10px 10px 16px;display:none;align-items:center;gap:10px;box-shadow:0 8px 30px rgba(0,0,0,.7);max-width:520px;margin:0 auto}
 #upbar.on{display:flex;animation:pfUp .35s ease both}
+html.inapp #upbar{display:none!important}
 #upbar span{flex:1;font-size:14px;font-weight:700;color:#fff}
 #upbar .upgo{background:#E50914;color:#fff;border:0;border-radius:999px;padding:10px 20px;font-weight:800;font-size:14px}
 #upbar .upx{background:none;border:0;color:#a1a1aa;font-size:24px;line-height:1;padding:4px 8px}
@@ -7257,6 +7275,14 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
 #player .pbot .prow{justify-content:flex-start;gap:8px}
 #player .pbot .prow .pspace{flex:0 0 0!important;min-width:0!important;width:0;margin:0}
 #player .pbot .prow .pgrp,#player .pbot .prow .pgear{margin-left:0}
+/* v.157: subtitle Top / Middle / Bottom, bottom clears the control bar */
+#player.ccp-t .pcap{top:calc(var(--sat) + var(--ptop-h,56px) + 12px)!important;bottom:auto!important}
+#player.ccp-c .pcap{top:50%!important;bottom:auto!important;transform:translateY(-50%)}
+#player.ccp-t .shk-tx{top:calc(var(--sat) + var(--ptop-h,56px) + 12px)!important;bottom:auto!important;height:34%}
+#player.ccp-c .shk-tx{top:50%!important;bottom:auto!important;height:30%;transform:translateY(-50%)}
+#player:not(.hide):not(.ccp-t):not(.ccp-c) .shk-tx{bottom:max(calc(var(--sab) + 24px),calc(var(--sub-lift,96px) + 12px))}
+#player.hide:not(.ccp-t):not(.ccp-c) .shk-tx{bottom:max(calc(var(--sab) + 24px),8%)}
+#player.ccp-t .pcap,#player.ccp-c .pcap,#player.ccp-t .shk-tx,#player.ccp-c .shk-tx{transition:none}
 </style>
 <div id="bsplash" aria-hidden="true"><div class="bs-bg"></div><div class="bs-word"><span class="bs-B">B</span><span class="bs-oa"><i>oa</i></span></div></div>
 <script>
@@ -7500,7 +7526,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     return parent;
   }
   function fsHost() { return document.fullscreenElement || document.webkitFullscreenElement || document.body; }
-  var IN_APP = (navigator.userAgent || "").indexOf("BoaNative") >= 0;   // inside the Boa Cinema app: storage is the app's own, never cleared like a browser tab
+  var IN_APP = (navigator.userAgent || "").indexOf("BoaNative") >= 0; if (IN_APP) { try { document.documentElement.classList.add("inapp"); } catch (e) {} }   // inside the Boa Cinema app: storage is the app's own, never cleared like a browser tab
   function toast(msg, ms) {
     var t = $("toast");
     try { var fh = fsHost(); if (t.parentNode !== fh) fh.appendChild(t); } catch (e) {}      // in full screen only the full-screen element is drawn
@@ -10664,7 +10690,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
   var SUBSEL = "", SUBUSER = false, SUBEN = false, SUBHKEY = "";
   var GREEN_SET = {};
   var TIER = lsGet("boa_tier", "any"), MAXG = lsGet("boa_maxgb", "auto");   // stream picker: resolution tier + hard file-size ceiling (GB)
-  var CCSIZE = lsGet("boa_ccsize", "m"), CCPOS = lsGet("boa_ccpos", "b"), CCCOL = lsGet("boa_cccol", "w"), CCBG = lsGet("boa_ccbg", "b"), CCHID = false;   // caption size (s/m/l) and position (b = bottom, m = lower-mid)
+  var CCSIZE = lsGet("boa_ccsize", "m"), CCPOS = ({ t: "t", c: "c", b: "b", m: "b", h: "c" })[lsGet("boa_ccpos", "b")] || "b", CCCOL = lsGet("boa_cccol", "w"), CCBG = lsGet("boa_ccbg", "b"), CCHID = false;   // caption size (s/m/l) and position (b = bottom, m = lower-mid)
   function isEn(x) { return !!x && (x.lang === "eng" || x.lang === "en" || /english/i.test(x.label || x.name || "")); }
   var LANGS = { yor: "Yoruba", yo: "Yoruba", eng: "English", spa: "Spanish", fre: "French", fra: "French", por: "Portuguese", ara: "Arabic", ger: "German", deu: "German", ita: "Italian", rus: "Russian", hin: "Hindi", tur: "Turkish", chi: "Chinese", zho: "Chinese", jpn: "Japanese", kor: "Korean", dut: "Dutch", pol: "Polish", ind: "Indonesian", swa: "Swahili", yor: "Yoruba" };
   var DM = { en: ["eng"], fr: ["fre", "fra"], es: ["spa"], pt: ["por"], ar: ["ara"], de: ["ger", "deu"], it: ["ita"], ru: ["rus"], hi: ["hin"], tr: ["tur"], zh: ["chi", "zho"], ja: ["jpn"], ko: ["kor"], nl: ["dut"], pl: ["pol"], id: ["ind"], sw: ["swa"] };
@@ -10716,9 +10742,11 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
   }
   // explicit: the chosen track is "showing", every other text track is "disabled"
   // captions sit above the control bar while it is showing and drop low when it is hidden (cue line counts from the bottom edge)
-  function ccLineNow() { return CCPOS === "h" ? -9 : CCPOS === "m" ? -5 : -2; }   // fixed rows from the bottom of the picture: the Position setting alone decides, controls never push captions up
+  function ccLineNow() { return CCPOS === "t" ? 1 : CCPOS === "c" ? 7 : -2; }   // fixed rows from the bottom of the picture: the Position setting alone decides, controls never push captions up
   function liftCues(v) {
-    var ln = ccLineNow();
+    var ln = ccLineNow(), P = CCPOS, pl = $("player"), vh = (v && v.clientHeight) || (pl && pl.clientHeight) || 0, lift = 0, topH = 0, hasEnd = false;
+    try { lift = parseFloat(pl.style.getPropertyValue("--sub-lift")) || 0; topH = parseFloat(pl.style.getPropertyValue("--ptop-h")) || 0; } catch (e) {}
+    try { hasEnd = typeof VTTCue !== "undefined" && "lineAlign" in VTTCue.prototype; } catch (e) {}
     try {
       var tt = v.textTracks;
       for (var k = 0; k < tt.length; k++) {
@@ -10726,7 +10754,12 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
         if (!cs) continue;
         for (var i = 0; i < cs.length; i++) {
           var c = cs[i];
-          c.snapToLines = true; c.line = ln;
+          if (vh) {                                   // Top / Middle / Bottom, in % of the picture; Bottom clears the control bar while it shows
+            c.snapToLines = false;
+            if (P === "t") { c.line = Math.max(2, (topH + 12) / vh * 100); try { c.lineAlign = "start"; } catch (e3) {} }
+            else if (P === "c") { c.line = hasEnd ? 50 : 42; try { c.lineAlign = hasEnd ? "center" : "start"; } catch (e3) {} }
+            else { var bp = CCHID ? Math.max(24, vh * 0.08) : Math.max(24, lift + 4), pc0 = (vh - bp) / vh * 100; c.line = hasEnd ? pc0 : Math.max(5, pc0 - 76 / vh * 100); try { c.lineAlign = hasEnd ? "end" : "start"; } catch (e3) {} }
+          } else { c.snapToLines = true; c.line = ln; }
           try { c.position = "auto"; c.align = "center"; c.size = 100; } catch (e2) {}
         }
       }
@@ -12018,7 +12051,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
         if (!root.isConnected) { teardown(); return; }
         var nowT = Date.now();
         if (nowT - mT0 > 1000) { mT0 = nowT; mCount = 0; }
-        if (++mCount > 12) { return; }          // safety: never more than a few layout passes per second
+        if (++mCount > 12) { teardown(); return; }   // safety: a runaway layout loop is shut off for good instead of freezing the phone
         var w = root.clientWidth || window.innerWidth, hh = root.clientHeight || window.innerHeight;
         root.classList.toggle("pw-s", w < 600); root.classList.toggle("pw-m", w >= 600 && w < 760);
         root.classList.toggle("ph-s", hh <= 340); root.classList.toggle("ph-x", hh <= 300);
@@ -12029,6 +12062,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
         if (w < 600) { while (guard++ < 14 && k < FOLD.length && clash()) { k++; foldUpTo(k); } }
         if (clash()) { try { if (localStorage.getItem("boa_dev") === "1") console.warn("[player] controls still overlap at " + w + "x" + hh); } catch (e) {} }
         try { root.style.setProperty("--sub-lift", (bot.offsetHeight + 12) + "px"); root.style.setProperty("--ptop-h", top.offsetHeight + "px"); } catch (e) {}
+        try { liftCues(v); } catch (e) {}
         try { if (mo) mo.takeRecords(); } catch (e) {}     // our own button moves are not changes to react to (this loop froze the phone)
       }
       function sched() { if (!rafId) rafId = requestAnimationFrame(measure); }
@@ -12039,7 +12073,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
         document.removeEventListener("fullscreenchange", sched); document.removeEventListener("webkitfullscreenchange", sched);
         try { if (window.visualViewport) window.visualViewport.removeEventListener("resize", sched); } catch (e) {}
       }
-      try { ro = new ResizeObserver(sched); ro.observe(root); ro.observe(bot); ro.observe(top); } catch (e) {}
+      try { ro = new ResizeObserver(sched); ro.observe(root); } catch (e) {}
       try { mo = new MutationObserver(sched); mo.observe(row, { childList: true }); mo.observe(tr, { childList: true }); } catch (e) {}
       window.addEventListener("resize", sched); window.addEventListener("orientationchange", sched);
       document.addEventListener("fullscreenchange", sched); document.addEventListener("webkitfullscreenchange", sched);
@@ -12191,7 +12225,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
       }
       m.appendChild(ccTable("Subtitle settings", [
         { label: "Size", opts: [["s", "Small"], ["m", "Medium"], ["l", "Large"]], get: function () { return CCSIZE; }, set: function (k) { CCSIZE = k; lsSet("boa_ccsize", k); paintCCStyle(); } },
-        { label: "Position", opts: [["b", "Bottom"], ["m", "Lower"], ["h", "High"]], get: function () { return CCPOS; }, set: function (k) { CCPOS = k; lsSet("boa_ccpos", k); paintCCStyle(); } },
+        { label: "Position", opts: [["t", "Top"], ["c", "Middle"], ["b", "Bottom"]], get: function () { return CCPOS; }, set: function (k) { CCPOS = k; lsSet("boa_ccpos", k); paintCCStyle(); } },
         { label: "Colour", opts: [["w", "White"], ["y", "Yellow"], ["c", "Cyan"], ["g", "Green"]], get: function () { return CCCOL; }, set: function (k) { CCCOL = k; lsSet("boa_cccol", k); paintCCStyle(); } },
         { label: "Background", opts: [["o", "Outline"], ["b", "Box"]], get: function () { return CCBG; }, set: function (k) { CCBG = k; lsSet("boa_ccbg", k); paintCCStyle(); } }
       ]));
@@ -12232,7 +12266,7 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
     var ccMo = null;
     try { ccMo = new MutationObserver(function () { var hd = root.classList.contains("hide"); if (hd !== CCHID) { CCHID = hd; liftCues(v); refreshCC(v); } }); ccMo.observe(root, { attributes: true, attributeFilter: ["class"] }); } catch (e) {}
     function paintCCStyle() {
-      root.classList.remove("ccs-s", "ccs-m", "ccs-l", "ccc-w", "ccc-y", "ccc-c", "ccc-g", "ccb-o", "ccb-b"); root.classList.add("ccs-" + CCSIZE, "ccc-" + CCCOL, "ccb-" + CCBG); root.classList.toggle("ccp-m", CCPOS === "m"); root.classList.toggle("ccp-h", CCPOS === "h");
+      root.classList.remove("ccs-s", "ccs-m", "ccs-l", "ccc-w", "ccc-y", "ccc-c", "ccc-g", "ccb-o", "ccb-b"); root.classList.add("ccs-" + CCSIZE, "ccc-" + CCCOL, "ccb-" + CCBG); root.classList.remove("ccp-m", "ccp-h"); root.classList.toggle("ccp-t", CCPOS === "t"); root.classList.toggle("ccp-c", CCPOS === "c");
       liftCues(v); refreshCC(v);   // applies live, with or without playback running (online, offline, uploaded .srt/.vtt)
     }
     paintCCStyle();
@@ -14270,9 +14304,9 @@ html.xmas #cmh::after{content:"";position:absolute;left:0;right:0;bottom:-1px;he
         { label: "Text size: Small", on: CCSIZE === "s", fn: function () { setS("s"); } },
         { label: "Text size: Medium", on: CCSIZE === "m", fn: function () { setS("m"); } },
         { label: "Text size: Large", on: CCSIZE === "l", fn: function () { setS("l"); } },
+        { label: "Position: Top", on: CCPOS === "t", fn: function () { setP("t"); } },
+        { label: "Position: Middle", on: CCPOS === "c", fn: function () { setP("c"); } },
         { label: "Position: Bottom", on: CCPOS === "b", fn: function () { setP("b"); } },
-        { label: "Position: Lower-mid", on: CCPOS === "m", fn: function () { setP("m"); } },
-        { label: "Position: High", on: CCPOS === "h", fn: function () { setP("h"); } },
         { label: "Colour: White", on: CCCOL === "w", fn: function () { setK("w"); } },
         { label: "Colour: Yellow", on: CCCOL === "y", fn: function () { setK("y"); } },
         { label: "Colour: Cyan", on: CCCOL === "c", fn: function () { setK("c"); } },
@@ -16897,12 +16931,23 @@ $("smclose").onclick = function () {
       if (RFB || !started || !rer || tok !== STRM_TOK) return;
       RFB = true; paintRf();
       HLT = {}; HLP = {}; HLN = 0; SZC = {}; SZP = {}; SZN = 0;
-      var nacc = [], nseen = {}, t0 = Date.now(), errs = 0;
+      var nacc = [], nseen = {}, t0 = Date.now(), errs = 0, lastDiag = [], lastTo = false, lastFail = "";
+      function rfWhy() {
+        var c = { none: 0, timeout: 0, blocked: 0, error: 0 };
+        lastDiag.forEach(function (d) { if (d && c[d.s] !== undefined) c[d.s]++; });
+        if (lastFail) return lastFail;
+        if (c.blocked) return "Sources blocked the request";
+        if (c.timeout || lastTo) return "Sources timed out";
+        if (c.error && !c.none) return "Sources returned errors";
+        return "No links found for this title right now";
+      }
       function stop(ok) {
         if (me !== CUR || tok !== STRM_TOK) { RFB = false; paintRf(); return; }
-        if (!ok || !nacc.length) { RFB = false; paintRf(); toast(ok ? "No new streams found. Kept your current list." : "Refresh failed. Kept your current list."); return; }
+        if (!ok || !nacc.length) { RFB = false; paintRf(); toast((ok ? rfWhy() : (lastFail || "Could not reach the server")) + ". Your current servers are kept. Tap Refresh to retry."); return; }
+        var oldAcc = acc.slice();
         acc.length = 0; seenAcc = {};
         nacc.forEach(function (x) { seenAcc[x.url] = 1; acc.push(x); });
+        oldAcc.forEach(function (x) { if (x && x.url && !seenAcc[x.url]) { seenAcc[x.url] = 1; x.fb = 1; acc.push(x); } });      // servers that worked before stay selectable (after the fresh ones); dead ones are dropped by the health check
         CUR.hl = false; CUR.hlDone = false; CUR.auto = false; CUR.rfr = true;
         RFE = function () { RFB = false; paintRf(); };
         setTimeout(function () { rfFin(); }, 9000);
@@ -16918,10 +16963,11 @@ $("smclose").onclick = function () {
           .then(function (r) {
             if (r && Array.isArray(r.streams)) {
               r.streams.forEach(function (x) { if (x && x.url && !nseen[x.url]) { nseen[x.url] = 1; nacc.push(x); } });
+              if (Array.isArray(r.diag)) lastDiag = r.diag; lastTo = !!r.to;
               if (r.done || Date.now() - t0 > 50000) return stop(true);
               return step(r.n || seen, false);
             }
-            if (++errs > 2) return stop(false);
+            if (++errs > 2) { lastFail = (r && r.error) ? "Server error" : "Network problem"; return stop(false); }
             return new Promise(function (res) { setTimeout(res, 1200); }).then(function () { step(seen, false); });
           });
       }
