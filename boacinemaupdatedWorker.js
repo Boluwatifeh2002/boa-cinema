@@ -1451,7 +1451,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-09.173";
+const APP_VERSION = "2026-12-10.176";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 var OFFHTML='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Boa Cinema</title><style>html,body{margin:0;height:100%;background:#0a0a0a;color:#e4e4e7;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}body{display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}b{display:block;font-size:20px;margin:14px 0 6px}p{margin:0 0 20px;color:#a3a3a8}button{border:0;border-radius:999px;padding:12px 28px;font-weight:800;font-size:15px;background:#e50914;color:#fff}.i{font-size:44px}</style></head><body><div><div class="i">&#128268;</div><b>You are offline</b><p>Boa Cinema needs a connection to open for the first time. Your saved downloads will appear here once the app has opened once.</p><button onclick="location.reload()">Retry</button></div><script>addEventListener("online",function(){location.reload()})</script></body></html>';
@@ -4933,7 +4933,7 @@ async function runScrapers(job, env, tmdbId, mediaType, season, episode) {
 async function runFast(job, env, tmdbId, mediaType, season, episode) {
   const tasks = [
     withTimeout(Promise.resolve(globalThis.__fastStreams(env, tmdbId, mediaType, season, episode, { fresh: !!job.fresh })), Number(env.FAST_TIMEOUT_MS) || 15000, "fast")
-      .then((l) => { jobPush(job, Array.isArray(l) ? l : [], true); jobDiag(job, "Fast sources", Array.isArray(l) && l.length ? "ok" : "none", Array.isArray(l) ? l.length : 0); }).catch((err) => { jobDiag(job, "Fast sources", /timed? ?out|timeout|abort/i.test(String((err && err.message) || err)) ? "timeout" : "error", 0); }),
+      .then((l) => { jobPush(job, Array.isArray(l) ? l : [], true, undefined, String(env.HEALTH_RENDER) !== "1"); jobDiag(job, "Fast sources", Array.isArray(l) && l.length ? "ok" : "none", Array.isArray(l) ? l.length : 0); }).catch((err) => { jobDiag(job, "Fast sources", /timed? ?out|timeout|abort/i.test(String((err && err.message) || err)) ? "timeout" : "error", 0); }),
   ];
   const repos = (await getPluginRepos(env)).filter((r) => r.enabled !== false && r.kind === "stremio" && !(r.disabled || []).includes("stremio"));
   const per = providerMs(env);
@@ -4955,7 +4955,7 @@ async function runBackend(job, env, tmdbId, mediaType, season, episode) {
       if (r.ok) {
         let list = null;
         try { list = await r.json(); } catch (e) { list = null; }
-        if (Array.isArray(list)) { job.warm = false; jobPush(job, list, false); n = list.length; state = n ? "ok" : "none"; retry = false; }
+        if (Array.isArray(list)) { job.warm = false; jobPush(job, list, false, undefined, String(env.HEALTH_RENDER) !== "1"); n = list.length; state = n ? "ok" : "none"; retry = false; }
         else { state = "error"; job.warm = true; }
       } else {
         try { r.body && r.body.cancel(); } catch (e) {}
@@ -12123,7 +12123,7 @@ html.supopen #cmsh{background:#0D0809}
       if (!out.length) return false;
       window.__nativeCtx = ctx;
       window.__nativeSts = sts;
-      W.callHandler("boaPlay", { tok: (typeof AT === "string" ? AT : ""), title: ctx.title || "", mt: ctx.mt, id: ctx.id, s: ctx.s || 1, e: ctx.e || 1, resume: ctx.resumeAt || 0, live: !!ctx.live, servers: out });
+      W.callHandler("boaPlay", { tok: (typeof AT === "string" ? AT : ""), title: ctx.title || "", mt: ctx.mt, id: ctx.id, s: ctx.mt === "tv" ? ctx.s : 1, e: ctx.mt === "tv" ? ctx.e : 1, resume: ctx.resumeAt || 0, live: !!ctx.live, servers: out });
       return true;
     } catch (e) { return false; }
   }
@@ -12246,7 +12246,7 @@ html.supopen #cmsh{background:#0D0809}
         var t0 = curPos(), c0 = ctx;
         if (navigator.onLine === false) { toast("You're offline. Connect to the internet to use online servers."); return; }
         closeP();
-        openStreams(c0.mt, c0.id, c0.title, c0.s || 1, c0.e || 1, {}, t0 > 1 ? t0 : 0, t0 > 1);
+        openStreams(c0.mt, c0.id, c0.title, c0.s, c0.e, {}, t0 > 1 ? t0 : 0, t0 > 1);
       };
       tr.appendChild(bOnl);
     }
@@ -16831,7 +16831,7 @@ html.supopen #cmsh{background:#0D0809}
     pl.setAttribute("aria-label", "Resume");
     pl.onclick = function (ev) {
       ev.stopPropagation();
-      openStreams(o.m, o.i, o.t + (tv ? " (S" + (o.s || 1) + "E" + (o.e || 1) + ")" : ""), o.s || 1, o.e || 1, { p: o.p, y: o.y, b: o.b }, o.nx ? 0 : (o.pos || 0), !o.nx && o.pos > 0);
+      openStreams(o.m, o.i, o.t + (tv ? " (S" + (o.s || 1) + "E" + (o.e || 1) + ")" : ""), (o.s === 0 ? 0 : (o.s || 1)), o.e || 1, { p: o.p, y: o.y, b: o.b }, o.nx ? 0 : (o.pos || 0), !o.nx && o.pos > 0);
     };
     b.appendChild(pl);
     if (o.dur > 0 && o.pos > 0 && !o.nx) {
@@ -17290,13 +17290,17 @@ $("smclose").onclick = function () {
     if (x && !/^(english|yoruba|french|spanish|hindi|portuguese|german|italian|russian|arabic|turkish|japanese|korean|chinese|en|eng|yo|yor|fr|fre|fra|es|spa|hi|hin|und|original|dub|dubbed)(\s*\(s\d+e\d+\))?$/i.test(x)) { TITLE_MEMO[k] = x; return x; }
     return TITLE_MEMO[k] || x;
   }
+  // one rule for every client path: a series asks for exactly the season / episode it was given. Season 0 (specials) is real; only a missing or non-numeric value falls back to 1.
+  function seasonN(x) { var n = parseInt(x, 10); return isFinite(n) && n >= 0 ? n : 1; }
+  function epN(x) { var n = parseInt(x, 10); return isFinite(n) && n >= 1 ? n : 1; }
   function openStreams(mt, id, title, s, e, meta, resumeAt, auto) {
     if (!canWatch()) { needAuth(); return; }
+    if (mt === "tv") { s = seasonN(s); e = epN(e); } else { s = 1; e = 1; }
     paintPriv();
     try { partyPending(); } catch (e) {}
     loadSubs(mt, id, s, e);
     title = goodTitle(mt, id, title);
-    CUR = { mt: mt, id: id, title: title, base: String(title || "").replace(/ \(S\d+E\d+\)$/, ""), s: s || 1, e: e || 1, meta: meta || {}, resumeAt: resumeAt || 0, auto: !!auto || mt === "movie" };
+    CUR = { mt: mt, id: id, title: title, base: String(title || "").replace(/ \(S\d+E\d+\)$/, ""), s: s, e: e, meta: meta || {}, resumeAt: resumeAt || 0, auto: !!auto || mt === "movie" };
     var slowT = setTimeout(function () {
       var f = $("smlist").firstChild;
       if (f && f.className === "note center") f.textContent = "Still searching providers… the first search for a title can take up to a minute.";
@@ -17353,7 +17357,7 @@ $("smclose").onclick = function () {
       }
       function step(seen, first) {
         if (me !== CUR || tok !== STRM_TOK) return stop(false);
-        api("/api/streams?p=1&type=" + me.mt + "&id=" + encodeURIComponent(me.id) + "&s=" + (me.s || 1) + "&e=" + (me.e || 1) + "&n=" + seen + "&r=" + (first ? 1 : 2), 0, 15000)
+        api("/api/streams?p=1&type=" + me.mt + "&id=" + encodeURIComponent(me.id) + "&s=" + me.s + "&e=" + me.e + "&n=" + seen + "&r=" + (first ? 1 : 2), 0, 15000)
           .catch(function () { return null; })
           .then(function (r) {
             if (r && Array.isArray(r.streams)) {
@@ -17394,13 +17398,13 @@ $("smclose").onclick = function () {
       var t0 = Date.now(), errs = 0;
       function step(seen) {
         if (tok !== STRM_TOK) return Promise.resolve("x");
-        return api("/api/streams?p=1&type=" + mt + "&id=" + encodeURIComponent(id) + "&s=" + (s || 1) + "&e=" + (e || 1) + "&n=" + seen + "&r=" + (attempt ? 1 : 0), 0, 15000)
+        return api("/api/streams?p=1&type=" + mt + "&id=" + encodeURIComponent(id) + "&s=" + s + "&e=" + e + "&n=" + seen + "&r=" + (attempt ? 1 : 0), 0, 15000)
           .catch(function () { return null; })
           .then(function (r) {
             if (tok !== STRM_TOK) return "x";
             if (Array.isArray(r)) r = { streams: r, n: r.length, done: true };      // plain-array answer (older server)
-            if (r && r.src && CUR && CUR.id === id) { CUR.src = r.src; CUR.age = r.age || 0; }
-            if (r && r.ol && CUR && CUR.id === id) CUR.ol = String(r.ol);        // TMDB original language: the player prefers that audio track
+            if (r && r.src && CUR && CUR.id === id && CUR.s === s && CUR.e === e) { CUR.src = r.src; CUR.age = r.age || 0; CUR.wn = r.n || 0; CUR.dg = Array.isArray(r.diag) ? r.diag : []; }
+            if (r && r.ol && CUR && CUR.id === id && CUR.s === s && CUR.e === e) CUR.ol = String(r.ol);        // TMDB original language: the player prefers that audio track
             if (!r || !Array.isArray(r.streams)) { if (++errs > 2) return "err"; return pause(1500).then(function () { return step(seen); }); }
             if (r.warm && !r.streams.length) { var wf = $("smlist") && $("smlist").firstChild; if (wf && wf.className === "note center") wf.textContent = "Servers are waking up, one moment\u2026"; }
             var batch = [];
@@ -17729,7 +17733,7 @@ $("smclose").onclick = function () {
         }
         if (ACC && ACC.role === "admin" && CUR.src) {
           var sn = { render: "fresh from Render", fast: "fresh from Render code", worker: "fresh from the Worker (Render NOT used)", memory: "saved list, " + (CUR.age || 0) + "s old (Render not called)", edge: "saved list, " + (CUR.age || 0) + "s old (Render not called)" };
-          var an = h("div", "note fnote", "Admin: " + (sn[CUR.src] || CUR.src) + ". Tap Refresh to ask Render again. ");
+          var an = h("div", "note fnote", "Admin: " + (sn[CUR.src] || CUR.src) + ". Tap Refresh to ask Render again. Server holds " + (CUR.wn || 0) + " links" + ((CUR.dg || []).length ? " (" + CUR.dg.map(function (d) { return d.n + ": " + d.s + " " + d.c; }).join("; ") + ")" : "") + ". ");
           var rb = h("button", "splaybtn vlc", "Provider report"); rb.type = "button";
           rb.onclick = function () { provReport(CUR); };
           an.appendChild(rb); host.appendChild(an);
@@ -18171,7 +18175,7 @@ $("smclose").onclick = function () {
     // warm the stream lookup while the details page is open, so Play resolves from the cache (the server answers at once)
     if (!isUnreleased(d) && /^\d+$/.test(String(d.id)) && (d.mt === "movie" || d.mt === "tv")) {
       var wp = d.mt === "tv" ? (watchGet("tv", d.id) || {}) : {};
-      api("/api/streams?warm=1&type=" + d.mt + "&id=" + d.id + "&s=" + (wp.s || 1) + "&e=" + (wp.e || 1), 0, 8000).catch(function () {});
+      api("/api/streams?warm=1&type=" + d.mt + "&id=" + d.id + "&s=" + (wp.s === 0 ? 0 : (wp.s || 1)) + "&e=" + (wp.e || 1), 0, 8000).catch(function () {});
     }
     if (!d.lg && d.mt && /^\d+$/.test(String(d.id))) {
       api("/api/logo?type=" + d.mt + "&id=" + d.id, 0).then(function (r) {
