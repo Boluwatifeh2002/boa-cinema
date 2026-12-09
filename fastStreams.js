@@ -161,7 +161,7 @@ async function runScraper(entry, id, type, season, episode, timeoutMs = SCRAPER_
   try {
     const getStreams = await getScraperFn(entry);
     const result = await withTimeout(
-      Promise.resolve(getStreams(tid, type, tv ? Number(season) || 1 : null, tv ? Number(episode) || 1 : null)),
+      Promise.resolve(getStreams(tid, type, tv ? (Number.isInteger(Number(season)) && Number(season) >= 0 && season !== '' && season != null ? Number(season) : 1) : null, tv ? Number(episode) || 1 : null)),
       timeoutMs
     );
     if (!Array.isArray(result)) console.warn('[scraper ' + (entry.name || entry.id) + '] returned ' + typeof result + ' instead of an array for ' + ctx);
@@ -289,6 +289,26 @@ async function search(env, id, type, season, episode, only, key, more) {
   const foundN = () => { let c = 0; for (const v of rep.values()) if (v.st === 'ok') c++; return c; };
   if (foundN() < MIN_FOUND && EXTRA_MS > 0) {
     const until = Date.now() + EXTRA_MS;
+    // second wave: providers that were left out (resting after earlier errors, or not reached) are asked now. A provider that failed while the server was waking up must not stay benched for a thin title.
+    const left = list.filter((e) => !tried.has(String(e.name || e.id)));
+    if (left.length) {
+      const wave = pool(shuffle(left.slice()), CONCURRENCY, async (e) => {
+        if (Date.now() > until) return;
+        const n = String(e.name || e.id);
+        if (tried.has(n)) return;
+        tried.add(n);
+        const r = await runScraper(e, id, type, season, episode, Math.min(SCRAPER_TIMEOUT, Math.max(2000, until - Date.now())));
+        done++;
+        rep.set(n, { st: !r.ok ? 'fail' : r.streams.length ? 'ok' : 'empty', n: r.streams.length, ms: r.ms || 0, err: r.ok ? '' : String(r.error || '').slice(0, 90) });
+        const st = statOf(n); st.last = Date.now();
+        if (!r.ok) { st.fail++; st.streak++; } else if (r.streams.length) { st.ok++; st.streak = 0; } else { st.empty++; st.streak = 0; }
+        if (r.ok && r.streams.length) {
+          let c = 0;
+          for (const x of r.streams) { if (c >= PER_PROVIDER) break; if (x.url && seen.has(x.url)) continue; if (x.url) seen.add(x.url); all.push(x); c++; }
+        }
+      });
+      await Promise.race([wave, new Promise((r) => setTimeout(r, Math.max(0, until - Date.now())))]);
+    }
     while (foundN() < MIN_FOUND && Date.now() < until && done < ord.length) await new Promise((r) => setTimeout(r, 400));
   }
   console.log('[fast] ' + type + ' ' + id + (more ? ' (more)' : '') + ': ' + all.length + ' streams, ' + done + '/' + ord.length + ' scrapers finished');

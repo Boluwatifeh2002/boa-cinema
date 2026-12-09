@@ -3,6 +3,8 @@ import { createServer } from 'node:http';
 import { roomHandle } from './rooms.js';
 import fs from 'node:fs';
 import path from 'node:path';
+// season 0 (specials) is real: only a missing or non-numeric season becomes 1
+const sNum = (x) => { const n = Number(x); return x !== '' && x != null && Number.isInteger(n) && n >= 0 ? n : 1; };
 import { createRequire } from 'node:module';
 import { createHash } from 'node:crypto';
 import { gzip, brotliCompress, constants as zc } from 'node:zlib';
@@ -385,7 +387,7 @@ if (!onRender) {
       res.setHeader('cache-control', 'no-store');
       if (pub && !(k && req.headers['x-stream-key'] === k)) { res.statusCode = 401; res.end('{"error":"unauthorized"}'); return; }
       try {
-        const rp = await globalThis.__providerReport(env, reqUrl.searchParams.get('id') || '', reqUrl.searchParams.get('type') || 'movie', Number(reqUrl.searchParams.get('s')) || 1, Number(reqUrl.searchParams.get('e')) || 1);
+        const rp = await globalThis.__providerReport(env, reqUrl.searchParams.get('id') || '', reqUrl.searchParams.get('type') || 'movie', sNum(reqUrl.searchParams.get('s')), Number(reqUrl.searchParams.get('e')) || 1);
         res.statusCode = 200; res.end(JSON.stringify(rp));
       } catch (e) { res.statusCode = 500; res.end(JSON.stringify({ error: String((e && e.message) || e) })); }
       return;
@@ -405,7 +407,7 @@ if (!onRender) {
           env,
           reqUrl.searchParams.get('id') || '',
           reqUrl.searchParams.get('type') || 'movie',
-          Number(reqUrl.searchParams.get('s')) || 1,
+          sNum(reqUrl.searchParams.get('s')),
           Number(reqUrl.searchParams.get('e')) || 1
         );
         const slim = slimPayload(out);

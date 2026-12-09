@@ -1221,7 +1221,9 @@ function shView() {
 const PW_EXACT_MS = 6 * 3600000, PW_SERIES_MS = 24 * 3600000, PW_FAILED_MS = 2 * 3600000;
 const PW_MEM = new Map(), PW_SEEN = new Map();
 const pwKey = (mt, id) => "pw:" + (mt === "tv" ? "tv" : "movie") + ":" + id;
-const pwEp = (mt, s, e) => (mt === "tv" ? (Number(s) || 1) + "x" + (Number(e) || 1) : "m");
+// season 0 (specials) is a real season: only a missing / non-numeric season falls back to 1
+const seasonNum = (x) => { const n = Number(x); return x !== "" && x != null && Number.isInteger(n) && n >= 0 ? n : 1; };
+const pwEp = (mt, s, e) => (mt === "tv" ? seasonNum(s) + "x" + (Number(e) || 1) : "m");
 async function pwGet(env, mt, id) {
   const k = pwKey(mt, id), now = Date.now(), m = PW_MEM.get(k);
   if (m && now - m.at < 45000) return m.d;        // at most one KV read per title per 45 s per isolate, however often the list is polled
@@ -1449,7 +1451,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-08.165";
+const APP_VERSION = "2026-12-09.168";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 var OFFHTML='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Boa Cinema</title><style>html,body{margin:0;height:100%;background:#0a0a0a;color:#e4e4e7;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}body{display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}b{display:block;font-size:20px;margin:14px 0 6px}p{margin:0 0 20px;color:#a3a3a8}button{border:0;border-radius:999px;padding:12px 28px;font-weight:800;font-size:15px;background:#e50914;color:#fff}.i{font-size:44px}</style></head><body><div><div class="i">&#128268;</div><b>You are offline</b><p>Boa Cinema needs a connection to open for the first time. Your saved downloads will appear here once the app has opened once.</p><button onclick="location.reload()">Retry</button></div><script>addEventListener("online",function(){location.reload()})</script></body></html>';
@@ -3195,21 +3197,22 @@ async function authHandle(request, url, env, ctx) {
       FCM_DIAG = { err: "", s: 0, t: "" };
       const tm = await env.DB.prepare("SELECT email FROM users WHERE id = ?").bind(uid).first();
       const tAdmin = !!tm && roleFor(env, tm.email) === "admin";
+      const tj = (o) => authJson(Object.assign({ v: APP_VERSION, adm: tAdmin, tok: 0 }, o));      // version + admin flag ride along so the app can tell an old server from a failing step
       // only admins ever see technical details; everyone else gets a plain sentence
       const soft = (o) => tAdmin ? o : { ok: false, step: o.step, msg: "Notifications are not available on this phone right now. We are working on it, please try again later." };
-      if (!fcmAcct(env)) return authJson(soft({ ok: false, step: "server", msg: fcmWhy(env) }));
+      if (!fcmAcct(env)) return tj(soft({ ok: false, step: "server", msg: fcmWhy(env) }));
       const at = await fcmAccess(env).catch(() => null);
-      if (!at) return authJson(soft({ ok: false, step: "google", msg: FCM_DIAG.err || "Google would not give the server a sending key." }));
+      if (!at) return tj(soft({ ok: false, step: "google", msg: FCM_DIAG.err || "Google would not give the server a sending key." }));
       const rows = (await env.DB.prepare("SELECT token FROM fcm_tokens WHERE uid = ? ORDER BY at DESC LIMIT 5").bind(uid).all()).results || [];
-      if (!rows.length) return authJson(soft({ ok: false, step: "phone", msg: "This account has no registered phone yet. Close and reopen the app while signed in, allow notifications for Boa Cinema in Android settings, then tap this again." }));
+      if (!rows.length) return tj(soft({ ok: false, step: "phone", msg: "This account has no registered phone yet. Close and reopen the app while signed in, allow notifications for Boa Cinema in Android settings, then tap this again." }));
       let okN = 0, last = "";
       for (const r of rows) {
         const x = await fcmSendOne(env, r.token, "Boa Cinema Support", "Test: notifications work on this phone.", "/?sup=1", "boa-sup");
         if (x === "ok") okN++;
         else { last = "Google answered " + FCM_DIAG.s + ": " + (/PERMISSION_DENIED|SERVICE_DISABLED/.test(FCM_DIAG.t) ? "turn on the Firebase Cloud Messaging API (V1) for the project in Google Cloud. " : /SENDER_ID_MISMATCH|THIRD_PARTY_AUTH/.test(FCM_DIAG.t) ? "this phone's app belongs to a different Firebase project than the service account. " : /UNREGISTERED|NOT_FOUND/.test(FCM_DIAG.t) ? "this phone's token is stale; reopen the app. " : "") + FCM_DIAG.t.replace(/\s+/g, " ").slice(0, 160); if (x === "gone") await env.DB.prepare("DELETE FROM fcm_tokens WHERE token = ?").bind(r.token).run(); }
       }
-      if (!tAdmin) return authJson(okN ? { ok: true, sent: okN, msg: "Notifications are on for this phone." } : soft({ ok: false, step: "send", msg: "" }));
-      return authJson(okN ? { ok: true, sent: okN, msg: "Sent. Put the app in the background; it should arrive in a few seconds. If it doesn't, check Android notification settings for Boa Cinema." } : { ok: false, step: "send", msg: last || "Sending failed." });
+      if (!tAdmin) return tj(okN ? { ok: true, sent: okN, msg: "Notifications are on for this phone." } : soft({ ok: false, step: "send", msg: "" }));
+      return tj(okN ? { ok: true, sent: okN, msg: "Sent. Put the app in the background; it should arrive in a few seconds. If it doesn't, check Android notification settings for Boa Cinema." } : { ok: false, step: "send", msg: last || "Sending failed." });
     }
     if (path === "/api/acct/push/sub" && request.method === "POST") {
       const sb = body.sub && typeof body.sub === "object" ? body.sub : {};
@@ -4943,7 +4946,7 @@ async function runBackend(job, env, tmdbId, mediaType, season, episode) {
     if (left < 3000) break;
     let retry = true;
     try {
-      const r = await fetch(url, { headers: { "x-stream-key": env.STREAM_KEY || "" }, signal: AbortSignal.timeout(a === 0 ? Math.min(left, 28000) : left) });
+      const r = await fetch(url, { headers: { "x-stream-key": env.STREAM_KEY || "" }, signal: AbortSignal.timeout(a === 0 ? Math.min(left, 40000) : left) });
       if (r.ok) {
         let list = null;
         try { list = await r.json(); } catch (e) { list = null; }
@@ -4968,7 +4971,7 @@ async function runBackend(job, env, tmdbId, mediaType, season, episode) {
 function startJob(env, ctx, key, tmdbId, mediaType, season, episode, follow, fresh) {
   const job = newJob();
   job.env = env; job.fresh = !!fresh;
-  if (mediaType === "tv") job.ep = { s: Number(season) || 1, e: Number(episode) || 1 };
+  if (mediaType === "tv") job.ep = { s: seasonNum(season), e: Number(episode) || 1 };
   job.src = env.STREAM_BACKEND ? "render" : globalThis.__fastStreams ? "fast" : "worker";
   STREAM_JOBS.set(key, job);
   const run = env.STREAM_BACKEND ? runBackend : globalThis.__fastStreams ? runFast : runScrapers;
@@ -4979,7 +4982,7 @@ function startJob(env, ctx, key, tmdbId, mediaType, season, episode, follow, fre
     }
     await run(job, env, tmdbId, mediaType, season, episode);
   };
-  job.done = withTimeout(Promise.resolve().then(go), (Number(env.STREAM_JOB_MS) || 30000) + (follow ? 8000 : 0), "job")
+  job.done = withTimeout(Promise.resolve().then(go), (Number(env.STREAM_JOB_MS) || 42000) + (follow ? 8000 : 0), "job")
     .catch((err) => { job.timedOut = /job/i.test(String((err && err.message) || err)); })
     .then(async () => {
       while (job.checks && job.checks.length) await Promise.allSettled(job.checks.splice(0));   // health checks finish (<= 2.5 s each, in parallel) before the list is final
@@ -4997,7 +5000,7 @@ function startJob(env, ctx, key, tmdbId, mediaType, season, episode, follow, fre
 }
 // Returns a job-like object { bag, fin, done, ws }. Cached lists come back finished; stale ones are refreshed in the background.
 async function streamsFor(env, ctx, tmdbId, mediaType, season, episode, fresh, join) {
-  const s = Number(season) || 1, e = Number(episode) || 1;
+  const s = seasonNum(season), e = Number(episode) || 1;
   const key = ["e163-" + STREAM_EPOCH, mediaType, tmdbId, mediaType === "tv" ? s : 0, mediaType === "tv" ? e : 0].join(":");
   if (join && STREAM_JOBS.get(key)) return STREAM_JOBS.get(key);      // follow-up polls of a Refresh All: join the running lookup, never start another
   if (fresh) {
@@ -5182,13 +5185,25 @@ async function handleApi(url, env, request, ctx) {
           return send({ ok: true, n: wj.bag.length, done: wj.fin }, 200, "no-store");
         }
         if (url.searchParams.get("p") === "1") {               // progressive: whatever has arrived so far, long-polled
+          const tReq = Date.now();
           const since = Number(url.searchParams.get("n")) || 0;
           const job = await streamsFor(env, ctx, id, media, s, e, fresh, joinJob);
           await jobWait(job, since, 2500);
           const ol = await originalLang(env, media, id);
           await shWarm(env);
           const pwd = await pwGet(env, media, id).catch(() => null);
-          return send({ streams: await signStreamSubs(env, rankStreams(job.bag.slice(), ol, nativeClient(url, request), pwd ? { d: pwd, ek: pwEp(media, s, e) } : null)), n: job.bag.length, done: job.fin, ol, src: job.src || "", age: job.age || 0, diag: job.diag || [], to: !!job.timedOut, warm: !!(job.warm && !job.bag.length), ms: Date.now() - (job.t0 || Date.now()) }, 200, "no-store");
+          const pOut = { streams: await signStreamSubs(env, rankStreams(job.bag.slice(), ol, nativeClient(url, request), pwd ? { d: pwd, ek: pwEp(media, s, e) } : null)), n: job.bag.length, done: job.fin, ol, src: job.src || "", age: job.age || 0, diag: job.diag || [], to: !!job.timedOut, warm: !!(job.warm && !job.bag.length), ms: Date.now() - (job.t0 || Date.now()) };
+          // owner-only ?debug=1: what this lookup did (cache key, source, timings, backend diagnostics) plus a Server-Timing header. Everyone else gets the normal answer.
+          if (url.searchParams.get("debug") === "1" && request) {
+            const who = await ownerCheck(request, env).catch(() => ({ ok: false }));
+            if (who && who.ok) {
+              const tot = Date.now() - tReq;
+              pOut.debug = { key: ["e163-" + STREAM_EPOCH, media, id, media === "tv" ? seasonNum(s) : 0, media === "tv" ? (Number(e) || 1) : 0].join(":"), src: job.src || "", fin: !!job.fin, fresh, join: joinJob, n: job.bag.length, ageS: job.age || 0, jobMs: pOut.ms, reqMs: tot, backend: !!env.STREAM_BACKEND, warm: !!job.warm, timedOut: !!job.timedOut, diag: job.diag || [] };
+              const stH = "total;dur=" + tot + ", job;dur=" + pOut.ms;
+              return new Response(JSON.stringify(pOut), { status: 200, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", "server-timing": stH } });
+            }
+          }
+          return send(pOut, 200, "no-store");
         }
         const streams = await fetchPluginStreams(env, id, media, s, e, fresh, ctx);
         const ol2 = await originalLang(env, media, id);
@@ -8048,7 +8063,14 @@ html.supopen #cmsh{background:#0D0809}
         acctApi("/api/acct/push/fcm", { token: tk }, function (e) {
           if (e) { b.disabled = false; d.textContent = "Couldn't register this phone: " + e.m; return; }
           try { lsSet("boa_fcm", tk.slice(-16) + ":" + AT.slice(-10)); } catch (x) {}
-          acctApi("/api/acct/push/test", {}, function (e2, j) { b.disabled = false; d.textContent = e2 ? e2.m : (j && j.msg) || "Done."; });
+          acctApi("/api/acct/push/test", {}, function (e2, j) {
+            b.disabled = false;
+            if (e2) { d.textContent = e2.m; return; }
+            // admins only: an answer with no version stamp means Cloudflare is still running an old Worker; a non-admin flag means ADMIN_EMAILS there lacks this email
+            if (adm && j && !j.v) { d.textContent = "The server answering this app is an OLD Worker version (no version stamp). Deploy the latest Worker to Cloudflare, then try again."; return; }
+            if (adm && j && j.adm === false) { d.textContent = "The server does not see this account as admin (ADMIN_EMAILS on the Cloudflare Worker must contain your sign-in email). Step that failed: " + (j.step || "?") + ". Server " + j.v; return; }
+            d.textContent = ((j && j.msg) || "Done.") + (adm && j && j.v ? "  [server " + j.v + "]" : "");
+          });
         });
       }).catch(function () { b.disabled = false; d.textContent = "The app could not read its notification token. Update the app and try again."; });
     };
@@ -12536,7 +12558,7 @@ html.supopen #cmsh{background:#0D0809}
         // never while a menu / server list is open, a finger is down, the video is paused, seeking or finished
         if (held || seeking || menuEl || v.paused || v.ended || v.seeking) return;
         root.classList.add("hide");
-      }, 6000);
+      }, 4000);
     }
     function showCtl() { root.classList.remove("hide"); armHide(); }
     ["pointerdown", "keydown", "input", "wheel"].forEach(function (ev) { root.addEventListener(ev, function (e) { if (ev === "pointerdown") held = true; armHide(); }, true); });
@@ -14327,9 +14349,15 @@ html.supopen #cmsh{background:#0D0809}
       c.appendChild(tx); c.appendChild(go); c.appendChild(x);
       root.appendChild(c); nextEl = c; c._go = go;
     }
+    var nextWarmed = "";
     function nextCheck() {
       if (!nextInfo || nextDismissed || adActive || nextShown) return;
       var d = v.duration;
+      // prefetch: in the last few minutes the server starts looking up the next episode, so Play opens it from the cache (one quiet request per episode)
+      if (d && isFinite(d) && d > 600 && ctx && d - v.currentTime <= Math.min(300, d * 0.15)) {
+        var wk = ctx.id + ":" + nextInfo.s + ":" + nextInfo.e;
+        if (nextWarmed !== wk) { nextWarmed = wk; try { api("/api/streams?warm=1&type=tv&id=" + ctx.id + "&s=" + nextInfo.s + "&e=" + nextInfo.e, 0, 8000).catch(function () {}); } catch (e) {} }
+      }
       if (d && isFinite(d) && d > 300 && d - v.currentTime <= 45) showNext();
     }
     // ----- Episodes & Up Next drawer: open any time (swipe up from the bottom edge, the Episodes button, or the E key) -----
