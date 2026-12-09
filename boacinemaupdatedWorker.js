@@ -1451,7 +1451,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-09.172";
+const APP_VERSION = "2026-12-09.173";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 var OFFHTML='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Boa Cinema</title><style>html,body{margin:0;height:100%;background:#0a0a0a;color:#e4e4e7;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}body{display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}b{display:block;font-size:20px;margin:14px 0 6px}p{margin:0 0 20px;color:#a3a3a8}button{border:0;border-radius:999px;padding:12px 28px;font-weight:800;font-size:15px;background:#e50914;color:#fff}.i{font-size:44px}</style></head><body><div><div class="i">&#128268;</div><b>You are offline</b><p>Boa Cinema needs a connection to open for the first time. Your saved downloads will appear here once the app has opened once.</p><button onclick="location.reload()">Retry</button></div><script>addEventListener("online",function(){location.reload()})</script></body></html>';
@@ -4754,9 +4754,14 @@ async function streamAlive(st) {
       r = await fetch(url, { method: "GET", headers: Object.assign({}, h, { Range: "bytes=0-0" }), redirect: "follow", signal: ctl.signal });
     }
     ok = r.status === 200 || r.status === 206;
-    if (!ok) why = "HTTP " + r.status;
+    // 401 / 403 / 405 / 429 / 451 from this datacentre only says the HOST dislikes this server's address (hot-link, geo or IP rules); the viewer's phone usually gets through. Those links are kept. Only a missing / gone / broken link (404, 410, 5xx) or an unreachable host drops one.
+    if (!ok && [401, 403, 405, 429, 451].indexOf(r.status) > -1) { ok = true; why = "kept: HTTP " + r.status + " from here"; }
+    else if (!ok) why = "HTTP " + r.status;
     try { r.body && r.body.cancel(); } catch (e) {}
-  } catch (e) { why = ctl.signal.aborted ? "timeout > " + HEALTH_MS + "ms" : "unreachable (" + ((e && e.message) || "dns/connect") + ")"; }
+  } catch (e) {
+    if (ctl.signal.aborted) { ok = true; why = "kept: slow to answer (> " + HEALTH_MS + "ms)"; }     // slow is not dead
+    else why = "unreachable (" + ((e && e.message) || "dns/connect") + ")";
+  }
   clearTimeout(timer);
   if (!ok) console.warn("[health] dropped", url.slice(0, 120), "-", why);
   capSet(HEALTH_CACHE, url, { at: Date.now(), ok }, 400);
@@ -4802,7 +4807,7 @@ function jobPush(job, list, needUrl, prov, trusted) {
   if (!fresh.length) return 0;
   const env = job.env || {};
   if (trusted || String(env.HEALTH_CHECK) === "0") { for (const x of fresh) job.bag.push(x); jobWake(job); return fresh.length; }
-  const p = healthFilter(fresh, Number(env.HEALTH_MAX) || 24).then((ok) => { for (const x of ok) job.bag.push(x); if (ok.length) jobWake(job); }).catch(() => { for (const x of fresh) job.bag.push(x); jobWake(job); });
+  const p = healthFilter(fresh, Number(env.HEALTH_MAX) || 24).then((ok) => { for (const x of ok) job.bag.push(x); if (ok.length) jobWake(job); if (ok.length < fresh.length) jobDiag(job, "Link check dropped dead links", "none", fresh.length - ok.length); }).catch(() => { for (const x of fresh) job.bag.push(x); jobWake(job); });
   (job.checks || (job.checks = [])).push(p);
   return fresh.length;
 }
