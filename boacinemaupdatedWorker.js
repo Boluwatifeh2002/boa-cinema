@@ -1451,7 +1451,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-09.168";
+const APP_VERSION = "2026-12-09.172";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 var OFFHTML='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Boa Cinema</title><style>html,body{margin:0;height:100%;background:#0a0a0a;color:#e4e4e7;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}body{display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}b{display:block;font-size:20px;margin:14px 0 6px}p{margin:0 0 20px;color:#a3a3a8}button{border:0;border-radius:999px;padding:12px 28px;font-weight:800;font-size:15px;background:#e50914;color:#fff}.i{font-size:44px}</style></head><body><div><div class="i">&#128268;</div><b>You are offline</b><p>Boa Cinema needs a connection to open for the first time. Your saved downloads will appear here once the app has opened once.</p><button onclick="location.reload()">Retry</button></div><script>addEventListener("online",function(){location.reload()})</script></body></html>';
@@ -9401,11 +9401,24 @@ html.supopen #cmsh{background:#0D0809}
         else if (it.status === "active") { it.status = "paused"; it.err = "Interrupted. Tap Resume."; dlSave(it); }
         DL.items[it.id] = it;
       });
+      setTimeout(offCrumb, 1200);
       setTimeout(dlHealth, 1500);
       setTimeout(dlAuto, 2500);                          // downloads the phone cut short (app closed, tab killed) carry on from the saved bytes
       return true;
     }).catch(function () { return false; });
     return DL.init;
+  }
+  // a saved video that was still loading when the app was killed (frozen screen, force close): remembered. The second time in a row it is marked unplayable here so it can't freeze the app again.
+  function offCrumb() {
+    var c = null;
+    try { c = JSON.parse(localStorage.getItem("boa_offplay") || "null"); localStorage.removeItem("boa_offplay"); } catch (e) { c = null; }
+    if (!c || !c.id || Date.now() - c.t > 6 * 3600000) return;
+    var it = DL.items[c.id];
+    if (!it || it.nat) return;
+    it.hang = (it.hang || 0) + 1;
+    if (it.hang >= 2) { it.bad = 1; it.badWhy = "it froze the app twice."; toast("\u201c" + (it.title || "A saved video") + "\u201d froze the app twice, so it is marked unplayable here. Delete it and save a different MP4, or play it in the Boa Cinema app."); }
+    else toast("\u201c" + (it.title || "A saved video") + "\u201d didn't finish loading last time. If it freezes again it will be disabled.");
+    dlSave(it); dlPaint();
   }
   // once per app start: a finished download whose parts were removed by the browser (low storage) is flagged, so nobody taps Play on a dead file
   function dlHealth() {
@@ -10218,6 +10231,36 @@ html.supopen #cmsh{background:#0D0809}
     CUR = { mt: it.mt, id: it.tid, title: it.title, base: it.base || it.title, s: it.s || 1, e: it.e || 1, meta: {}, resumeAt: (!it.fin && it.pos > 10) ? it.pos : 0, auto: false, offline: true, dlid: it.id,
       servers: [{ n: 1, tier: "g", label: "Offline copy", st: st, q: 0, f: it.kind === "hls" ? "hls" : "mp4", tor: false, last: false, urls: [u], alts: [], sizeOK: 1 }] };
     var mySess = CUR;
+    try { localStorage.setItem("boa_offplay", JSON.stringify({ id: it.id, t: Date.now() })); } catch (e) {}     // cleared when the picture starts or the player is closed; still here at the next start = the app was killed while it loaded
+    // before anything else: are all the stored parts really there? A file with missing parts used to open a player that never answered. Now it is refused with a clear message.
+    var wantN = it.kind === "hls" ? (it.nseg || 0) + (it.nsa || 0) + (it.hasInit ? 1 : 0) + (it.hasAInit ? 1 : 0) : Math.ceil((it.total || 0) / (it.ch || DLCH));
+    if (wantN > 0) {
+      dlTx("chunks", "readonly", function (s0) { return s0.count(IDBKeyRange.bound(it.id + ":", it.id + ":\uffff")); }).then(function (cnt) {
+        if (typeof cnt !== "number" || cnt >= wantN || CUR !== mySess) return;
+        it.bad = 1; it.badWhy = "parts are missing."; dlSave(it); dlPaint();
+        try { if (window.__closePlayer) window.__closePlayer(); } catch (e) {}
+        toast("This saved video is incomplete (" + cnt + " of " + wantN + " parts). Delete it and save it again.");
+      }).catch(function () {});
+    }
+    // what is inside the saved file? The video / audio format is read from the file's own header. A format this phone cannot decode (HEVC, Dolby audio) is refused up front instead of opening a player that never answers.
+    if (it.kind !== "hls" && it.total > 0) {
+      var cap0 = capGet(), ch0 = it.ch || DLCH, lastK = Math.max(0, Math.ceil(it.total / ch0) - 1);
+      var rd = function (k) { return dlTx("chunks", "readonly", function (s0) { return s0.get(it.id + ":" + k); }).catch(function () { return null; }); };
+      Promise.all([rd(0), lastK > 0 ? rd(lastK) : Promise.resolve(null)]).then(function (bufs) {
+        var txt = "";
+        bufs.forEach(function (b0) { if (b0 && b0.byteLength) { var u8 = new Uint8Array(b0), o = ""; for (var q = 0; q < u8.length; q += 8192) o += String.fromCharCode.apply(null, u8.subarray(q, Math.min(u8.length, q + 8192))); txt += o; } });
+        var hevc = /hvc1|hev1|dvh1|dvhe/.test(txt), h264 = /avc1|avc3/.test(txt), dolby = /ec-3|ac-3/.test(txt), aac = /mp4a/.test(txt);
+        it.fmt = (hevc ? "HEVC" : h264 ? "H.264" : /av01/.test(txt) ? "AV1" : "?") + " / " + (dolby && !aac ? "Dolby" : aac ? "AAC" : "?");
+        if (CUR !== mySess) return;
+        var why = "";
+        if (hevc && !h264 && !cap0.hevc) why = "uses HEVC (H.265) video, which this phone's browser can't play";
+        else if (dolby && !aac && !cap0.ac3) why = "has only Dolby (AC3) audio, which this phone's browser can't play";
+        if (!why) return;
+        it.bad = 1; it.badWhy = why; dlSave(it); dlPaint();
+        try { if (window.__closePlayer) window.__closePlayer(); } catch (e) {}
+        toast("This saved video " + why + ". Play it in the Boa Cinema app, or delete it and save an MP4 (H.264 + AAC) link.");
+      }).catch(function () {});
+    }
     openPlayer(u, st);
     setTimeout(function () {                    // never leave a frozen spinner: if nothing has loaded after 15 s, say so and remember it
       var pl = $("player"), pv = document.querySelector("#player video");
@@ -13060,7 +13103,7 @@ html.supopen #cmsh{background:#0D0809}
           var p2 = v.play(); if (p2 && p2.catch) p2.catch(function () {});
         }
       }
-      if (/^blob:/i.test(src0)) { relayed = false; go(src0); return; }
+      if (/^blob:/i.test(src0) || src0.indexOf(location.origin + "/offline/") === 0) { relayed = false; go(src0); return; }     // local files never go through the relay
       if (RELAY_ON() || viaProxy) {
         relayed = true;
         relaySign(src0, curSt).then(function (ru) {
@@ -13538,7 +13581,7 @@ html.supopen #cmsh{background:#0D0809}
         }
       }, 2500);
     }
-    v.addEventListener("playing", function () { if (!adActive) frameWatch(); });
+    v.addEventListener("playing", function () { if (ctx && ctx.offline) { try { localStorage.removeItem("boa_offplay"); } catch (e) {} if (ctx.dlid && DL.items[ctx.dlid] && DL.items[ctx.dlid].hang) { DL.items[ctx.dlid].hang = 0; dlSave(DL.items[ctx.dlid]); } } if (!adActive) frameWatch(); });
     v.addEventListener("emptied", function () { clearInterval(fwT); });
     v.addEventListener("playing", function () { if (!adActive && srcT0 && !isLive) { shReport(curSt, "success", Date.now() - srcT0); srcT0 = 0; } spin.className = "pspin"; msg.className = "pmsg"; clearTimeout(stallT); clearTry(); setStreaming(!adActive); markOk(); if (!adActive && curSt) { lpSet(ctx, curSt); markLast(); } });
     // the stream that is playing / was last used is flagged on its server (survives refreshes in lpSet memory)
@@ -14717,6 +14760,7 @@ html.supopen #cmsh{background:#0D0809}
     function closeP() {
       if (closed) return;
       closed = true;
+      try { if (ctx && ctx.offline) localStorage.removeItem("boa_offplay"); } catch (e) {}
       if (IN_APP && window.flutter_inappwebview) { try { window.flutter_inappwebview.callHandler("boaRotate", "portrait"); } catch (e) {} }
       if (LOCALBLOB && url === LOCALBLOB) { try { URL.revokeObjectURL(LOCALBLOB); } catch (e) {} LOCALBLOB = ""; }
       if (ctx) { ctx.keep = null; ctx.rebind = null; ctx.reopen = null; }
@@ -17492,13 +17536,19 @@ $("smclose").onclick = function () {
         }
         function tierOf(q) { return !q ? 0 : q <= 400 ? 380 : q <= 576 ? 480 : q <= 900 ? 720 : q <= 1300 ? 1080 : q <= 2500 ? 2160 : 4320; }
         // hard filter: a stream outside the chosen tier or above the chosen size ceiling is never shown, routed or auto-played
-        // with a cap on (not Any / Auto) a stream must PROVE it fits: a known quality and a known or measured size. Unknown = hidden (Show all brings them back).
+        // with a cap on (not Any / Auto) a plain file must PROVE it fits: a known quality and a known or measured size. Unknown = hidden (Show all brings them back).
+        // HLS / DASH / embedded players have no single file size by nature, so they are never hidden for it (hiding them emptied whole lists).
         function pickOk(sd, x) {
-          if (TIER !== "any") { if (!sd.q || tierOf(sd.q) > +TIER) return false; }
+          var adaptive = sd.f === "hls" || sd.f === "dash" || sd.f === "embed";
+          if (TIER !== "any") {
+            if (!sd.q) { if (!adaptive) return false; }
+            else if (tierOf(sd.q) > +TIER) return false;
+          }
           if (MAXG !== "auto" && MAXG !== "inf") {
             var g0 = sd.gb, z0 = x && SZC[x.url];
             if (z0 && z0.state === "ok" && z0.bytes) g0 = z0.bytes / 1073741824;
-            if (!(g0 > 0) || g0 > +MAXG) return false;
+            if (!(g0 > 0)) { if (!adaptive) return false; }
+            else if (g0 > +MAXG) return false;
           }
           return true;
         }
