@@ -208,6 +208,8 @@ function onlyList(env) {
 // so the same ones showed up on every refresh. Now the run order is rotated, providers that keep failing rest for a while,
 // and a Refresh continues with the providers that have not been asked yet for this title.
 const stats = new Map();
+// one provider = one script. Several repos can list scrapers with the SAME name (e.g. more than one Plavio / Vidlink); keying by name alone skipped all but the first of them
+function pk(e) { return String(e.name || e.id) + '|' + String(e.url || e.id || ''); }
 function statOf(n) {
   let s = stats.get(n);
   if (!s) { s = { ok: 0, empty: 0, fail: 0, streak: 0, last: 0 }; stats.set(n, s); }
@@ -220,7 +222,7 @@ function shuffle(a) {
 function order(list, skip) {
   const now = Date.now(), good = [], fresh = [], meh = [];
   for (const e of list) {
-    const n = String(e.name || e.id);
+    const n = pk(e);
     if (skip && skip.has(n)) continue;
     const s = stats.get(n);
     if (!s) { fresh.push(e); continue; }
@@ -258,12 +260,12 @@ async function search(env, id, type, season, episode, only, key, more) {
   resultCache.set(key, entry);
 
   const finished = pool(ord, CONCURRENCY, async (e) => {
-    const n = String(e.name || e.id);
+    const n = pk(e);
     if (tried.has(n)) return;                    // another run of this title (still going after its deadline) already asked this provider
     tried.add(n);
     const r = await runScraper(e, id, type, season, episode);
     done++;
-    rep.set(n, { st: !r.ok ? 'fail' : r.streams.length ? 'ok' : 'empty', n: r.streams.length, ms: r.ms || 0, err: r.ok ? '' : String(r.error || '').slice(0, 90) });
+    rep.set(n, { nm: String(e.name || e.id), st: !r.ok ? 'fail' : r.streams.length ? 'ok' : 'empty', n: r.streams.length, ms: r.ms || 0, err: r.ok ? '' : String(r.error || '').slice(0, 90) });
     const s = statOf(n);
     s.last = Date.now();
     if (!r.ok) { s.fail++; s.streak++; }
@@ -290,16 +292,16 @@ async function search(env, id, type, season, episode, only, key, more) {
   if (foundN() < MIN_FOUND && EXTRA_MS > 0) {
     const until = Date.now() + EXTRA_MS;
     // second wave: providers that were left out (resting after earlier errors, or not reached) are asked now. A provider that failed while the server was waking up must not stay benched for a thin title.
-    const left = list.filter((e) => !tried.has(String(e.name || e.id)));
+    const left = list.filter((e) => !tried.has(pk(e)));
     if (left.length) {
       const wave = pool(shuffle(left.slice()), CONCURRENCY, async (e) => {
         if (Date.now() > until) return;
-        const n = String(e.name || e.id);
+        const n = pk(e);
         if (tried.has(n)) return;
         tried.add(n);
         const r = await runScraper(e, id, type, season, episode, Math.min(SCRAPER_TIMEOUT, Math.max(2000, until - Date.now())));
         done++;
-        rep.set(n, { st: !r.ok ? 'fail' : r.streams.length ? 'ok' : 'empty', n: r.streams.length, ms: r.ms || 0, err: r.ok ? '' : String(r.error || '').slice(0, 90) });
+        rep.set(n, { nm: String(e.name || e.id), st: !r.ok ? 'fail' : r.streams.length ? 'ok' : 'empty', n: r.streams.length, ms: r.ms || 0, err: r.ok ? '' : String(r.error || '').slice(0, 90) });
         const st = statOf(n); st.last = Date.now();
         if (!r.ok) { st.fail++; st.streak++; } else if (r.streams.length) { st.ok++; st.streak = 0; } else { st.empty++; st.streak = 0; }
         if (r.ok && r.streams.length) {
@@ -340,7 +342,7 @@ export async function reportFor(env, tmdbId, mediaType, season = 1, episode = 1)
   const now = Date.now();
   let resting = 0;
   for (const s of stats.values()) if (s.streak >= 3 && now - s.last < COOL_MS) resting++;
-  const rows = [...e.rep.entries()].map(([name, v]) => ({ name: name.slice(0, 40), ...v }));
+  const rows = [...e.rep.entries()].map(([key, v]) => ({ ...v, name: String(v.nm || key).slice(0, 40) }));
   const rank = { ok: 0, fail: 1, empty: 2 };
   rows.sort((a, b) => rank[a.st] - rank[b.st] || b.n - a.n || a.ms - b.ms);
   return { have: true, age: Math.round((now - e.t) / 1000), all: e.all || 0, sup: e.sup || 0, tried: e.tried ? e.tried.size : rows.length, found: rows.filter((r) => r.st === 'ok').length, resting, rows: rows.slice(0, 400) };
