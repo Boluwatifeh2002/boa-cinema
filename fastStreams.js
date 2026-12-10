@@ -243,6 +243,7 @@ function order(list, skip) {
 async function search(env, id, type, season, episode, only, key, more) {
   const every = await loadScrapers(env);
   let list = every.filter((e) => supports(e, type));
+  const supAll = list.length;                 // how many providers CAN serve this type (before any ONLY_SCRAPERS limit)
   if (only.length) {
     list = list.filter((e) => only.some((o) => String(e.name || e.id).toLowerCase().includes(o)));
   }
@@ -255,7 +256,7 @@ async function search(env, id, type, season, episode, only, key, more) {
   let done = 0;
   const entry = prev || { t: Date.now(), list: all };
   entry.tried = tried;
-  entry.all = every.length; entry.sup = list.length;
+  entry.all = every.length; entry.sup = supAll;
   const rep = entry.rep || (entry.rep = new Map());      // what each provider did for this title (admin provider report)
   resultCache.set(key, entry);
 

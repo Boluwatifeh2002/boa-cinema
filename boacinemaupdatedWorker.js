@@ -1451,7 +1451,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-10.179";
+const APP_VERSION = "2026-12-10.181";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 var OFFHTML='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Boa Cinema</title><style>html,body{margin:0;height:100%;background:#0a0a0a;color:#e4e4e7;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}body{display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}b{display:block;font-size:20px;margin:14px 0 6px}p{margin:0 0 20px;color:#a3a3a8}button{border:0;border-radius:999px;padding:12px 28px;font-weight:800;font-size:15px;background:#e50914;color:#fff}.i{font-size:44px}</style></head><body><div><div class="i">&#128268;</div><b>You are offline</b><p>Boa Cinema needs a connection to open for the first time. Your saved downloads will appear here once the app has opened once.</p><button onclick="location.reload()">Retry</button></div><script>addEventListener("online",function(){location.reload()})</script></body></html>';
@@ -4648,8 +4648,19 @@ async function stremioStreams(repo, env, mediaType, tmdbId, season, episode, tim
         signal: sig,
       });
       if (!r.ok) continue;
-      const j = await r.json();
-      let list = (Array.isArray(j.streams) ? j.streams : []).map((x) => normStremio(repo, x)).filter(Boolean);
+      let j = await r.json();
+      // some add-ons (Comet, Torrentio mirrors) answer "Scraping in progress, please try again in a few seconds" while they search: that is a wait notice, not a video.
+      // Ask the same add-on again a few seconds later (inside this provider's own deadline) and never offer the notice itself.
+      const wait = (x) => /scraping in progress|try again in a few|please wait|status\]/i.test(String((x && (x.name || "")) + " " + (x && (x.title || "")) + " " + (x && (x.description || ""))));
+      const sig2 = AbortSignal.timeout(13000);     // the notice means "still searching": give the retries their own short window
+      for (let tryN = 0; tryN < 3 && !sig2.aborted && Array.isArray(j.streams) && j.streams.length && j.streams.every(wait); tryN++) {
+        await new Promise((res) => setTimeout(res, 3000));
+        if (sig2.aborted) break;
+        const r2 = await fetch(base + "/stream/" + (mediaType === "tv" ? "series" : "movie") + "/" + encodeURIComponent(vid).replace(/%3A/g, ":") + ".json", { headers: { "user-agent": "BoaCinema/1.0" }, signal: sig2 });
+        if (!r2.ok) break;
+        j = await r2.json();
+      }
+      let list = (Array.isArray(j.streams) ? j.streams : []).filter((x) => !wait(x)).map((x) => normStremio(repo, x)).filter(Boolean);
       // keep the answer small: at most the 8 best-seeded torrent results per add-on
       if (list.some((x) => x.torrent)) list = list.filter((x) => !x.torrent).concat(list.filter((x) => x.torrent).sort((a, b) => (b.seeders || 0) - (a.seeders || 0)).slice(0, 8));
       if (list.length) return list;
@@ -4790,7 +4801,14 @@ function wrongEp(want, st) {
   const re1 = /(?:^|[^a-z0-9])s(\d{1,2})[\s._-]*e(\d{1,3})(?!\d)/gi;
   while ((m = re1.exec(t))) found.push([Number(m[1]), Number(m[2])]);
   if (!found.length) { const re2 = /(?:^|[^0-9])(\d{1,2})x(\d{2,3})(?![0-9])/gi; while ((m = re2.exec(t))) found.push([Number(m[1]), Number(m[2])]); }
-  if (!found.length) return false;
+  if (!found.length) {
+    // "Episode 3" / "Ep 03" / "episode-3" with no season: the episode number alone decides (0 is a placeholder some sites use, never a real episode)
+    if (/episodes?[\s._-]*\d{1,3}[\s._-]*(?:-|to|&|\+)[\s._-]*\d{1,3}/i.test(t)) return false;     // a range of episodes can hold this one
+    const re3 = /(?:^|[^a-z0-9])(?:episode|ep)[\s._-]*0*(\d{1,3})(?![0-9])/gi, eps = [];
+    while ((m = re3.exec(t))) { const n = Number(m[1]); if (n >= 1) eps.push(n); }
+    if (!eps.length) return false;
+    return !eps.some((n) => n === want.e);
+  }
   return !found.some((f) => f[0] === want.s && f[1] === want.e);
 }
 function jobPush(job, list, needUrl, prov, trusted) {
