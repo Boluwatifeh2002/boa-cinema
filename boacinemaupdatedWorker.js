@@ -1409,9 +1409,11 @@ function rankStreams(list, ol, native, pw) {
     // proven by other viewers (exact title/episode first, then the same series); a server that is currently "bad" never gets the bonus
     const pr = hs === "bad" ? 3 : pwRank(pw, pwSid(x), Date.now());
     if (pr === 0 || pr === 1) y.pw = pr; else delete y.pw;
-    return { x: y, i, k: [tier + (hs === "bad" ? 0.5 : 0), pr, lr, SH_RANK[hs], i] };
+    const vh = x.url ? VERIFIED.get(String(x.url)) : null, vok = vh && vh.v === "good" && Date.now() - vh.at < 1800000;
+    if (vok) y.vf = 1; else delete y.vf;
+    return { x: y, i, k: [tier + (hs === "bad" ? 0.5 : 0), pr, lr, vok ? 0 : 1, SH_RANK[hs], i] };
   });
-  rows.sort((a, b) => a.k[0] - b.k[0] || a.k[1] - b.k[1] || a.k[2] - b.k[2] || a.k[3] - b.k[3] || a.k[4] - b.k[4]);
+  rows.sort((a, b) => a.k[0] - b.k[0] || a.k[1] - b.k[1] || a.k[2] - b.k[2] || a.k[3] - b.k[3] || a.k[4] - b.k[4] || a.k[5] - b.k[5]);
   return rows.map((r) => r.x);
 }
 
@@ -1451,7 +1453,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-11.182";
+const APP_VERSION = "2026-12-11.183";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 var OFFHTML='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Boa Cinema</title><style>html,body{margin:0;height:100%;background:#0a0a0a;color:#e4e4e7;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}body{display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}b{display:block;font-size:20px;margin:14px 0 6px}p{margin:0 0 20px;color:#a3a3a8}button{border:0;border-radius:999px;padding:12px 28px;font-weight:800;font-size:15px;background:#e50914;color:#fff}.i{font-size:44px}</style></head><body><div><div class="i">&#128268;</div><b>You are offline</b><p>Boa Cinema needs a connection to open for the first time. Your saved downloads will appear here once the app has opened once.</p><button onclick="location.reload()">Retry</button></div><script>addEventListener("online",function(){location.reload()})</script></body></html>';
@@ -4789,6 +4791,63 @@ async function healthFilter(list, max) {
   }));
   return list.filter((x, i) => keep[i]);
 }
+// "Does it really play?" Reads the first bytes of the link and decides: good (real video / a manifest with sound), bad (gone, or a manifest with no audio track)
+// or unknown (the host refused THIS server's address, a challenge page, a timeout: the viewer's phone may still get through, so unknown never hides anything).
+const VERIFIED = new Map();
+async function verifyOne(st) {
+  const url = String(st.url || "");
+  if (!/^https?:\/\//i.test(url) || !relayAllowed(url)) return "unknown";
+  const hit = VERIFIED.get(url);
+  if (hit && Date.now() - hit.at < 1800000) return hit.v;
+  const raw = (st.behaviorHints && st.behaviorHints.proxyHeaders && st.behaviorHints.proxyHeaders.request) || st.headers || null;
+  let hdr = {};
+  try { if (raw && typeof raw === "object") { const c = relayHdrClean(raw); if (c) hdr = JSON.parse(c); } } catch (e) {}
+  const h = Object.assign({ "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Mobile Safari/537.36", Accept: "*/*", Range: "bytes=0-8191" }, hdr);
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 4500);
+  let v = "unknown";
+  try {
+    const r = await fetch(url, { method: "GET", headers: h, redirect: "follow", signal: ctl.signal });
+    if (r.status === 404 || r.status === 410) v = "bad";
+    else if (r.status === 200 || r.status === 206) {
+      let bytes = new Uint8Array(0);
+      try {
+        const rd = r.body.getReader();
+        while (bytes.length < 8192) {
+          const c = await rd.read();
+          if (c.done || !c.value) break;
+          const m = new Uint8Array(bytes.length + c.value.length); m.set(bytes); m.set(c.value, bytes.length); bytes = m;
+        }
+        try { rd.cancel(); } catch (e) {}
+      } catch (e) {}
+      const head = new TextDecoder("utf-8", { fatal: false }).decode(bytes.slice(0, 4096));
+      if (/^\s*#EXTM3U/.test(head)) {
+        if (/#EXT-X-STREAM-INF/i.test(head)) {
+          const audio = /TYPE=AUDIO/i.test(head) || /CODECS="[^"]*(mp4a|ac-3|ec-3|opus|flac|vorbis)/i.test(head);
+          v = /CODECS=/i.test(head) && !audio ? "bad" : "good";
+        } else if (/#EXTINF/i.test(head)) v = "good";
+      } else if (/^\s*<MPD|^\s*<\?xml[\s\S]*<MPD/i.test(head)) {
+        v = /contentType="video"|mimeType="video/i.test(head) && !/contentType="audio"|mimeType="audio/i.test(head) ? "unknown" : "good";
+      } else if (bytes.length >= 8 && (String.fromCharCode(bytes[4], bytes[5], bytes[6], bytes[7]) === "ftyp" || (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) || bytes[0] === 0x47 || head.slice(0, 3) === "ID3")) v = "good";
+    } else { try { r.body && r.body.cancel(); } catch (e) {} }
+  } catch (e) { v = "unknown"; }
+  clearTimeout(timer);
+  capSet(VERIFIED, url, { at: Date.now(), v }, 500);
+  if (v === "bad") SH_DEAD.set(url, Date.now());          // ranks as a failing server from now on (sinks below working ones)
+  return v;
+}
+// checks a few of the links as they arrive (the first ones are the ones a viewer meets first); runs inside the job, so the list is not final before it is done
+function verifyKick(job, items) {
+  const env = job.env || {};
+  if (String(env.VERIFY) === "0") return;
+  const max = Number(env.VERIFY_MAX) || 10;
+  for (const st of items || []) {
+    if ((job.vn || 0) >= max) break;
+    if (!st || !st.url || !/^https?:\/\//i.test(String(st.url))) continue;
+    job.vn = (job.vn || 0) + 1;
+    (job.checks || (job.checks = [])).push(verifyOne(st).catch(() => "unknown"));
+  }
+}
 // A link whose own name clearly says another episode (S01E02 when S01E03 was asked) is never offered. No episode marker, or a range / season pack = kept.
 function wrongEp(want, st) {
   if (!want || !st) return false;
@@ -4825,8 +4884,8 @@ function jobPush(job, list, needUrl, prov, trusted) {
   }
   if (!fresh.length) return 0;
   const env = job.env || {};
-  if (trusted || String(env.HEALTH_CHECK) === "0") { for (const x of fresh) job.bag.push(x); jobWake(job); return fresh.length; }
-  const p = healthFilter(fresh, Number(env.HEALTH_MAX) || 24).then((ok) => { for (const x of ok) job.bag.push(x); if (ok.length) jobWake(job); if (ok.length < fresh.length) jobDiag(job, "Link check dropped dead links", "none", fresh.length - ok.length); }).catch(() => { for (const x of fresh) job.bag.push(x); jobWake(job); });
+  if (trusted || String(env.HEALTH_CHECK) === "0") { for (const x of fresh) job.bag.push(x); jobWake(job); verifyKick(job, fresh); return fresh.length; }
+  const p = healthFilter(fresh, Number(env.HEALTH_MAX) || 24).then((ok) => { for (const x of ok) job.bag.push(x); if (ok.length) { jobWake(job); verifyKick(job, ok); } if (ok.length < fresh.length) jobDiag(job, "Link check dropped dead links", "none", fresh.length - ok.length); }).catch(() => { for (const x of fresh) job.bag.push(x); jobWake(job); });
   (job.checks || (job.checks = [])).push(p);
   return fresh.length;
 }
