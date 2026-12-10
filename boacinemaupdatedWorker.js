@@ -1451,7 +1451,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-10.176";
+const APP_VERSION = "2026-12-10.177";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 var OFFHTML='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Boa Cinema</title><style>html,body{margin:0;height:100%;background:#0a0a0a;color:#e4e4e7;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}body{display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}b{display:block;font-size:20px;margin:14px 0 6px}p{margin:0 0 20px;color:#a3a3a8}button{border:0;border-radius:999px;padding:12px 28px;font-weight:800;font-size:15px;background:#e50914;color:#fff}.i{font-size:44px}</style></head><body><div><div class="i">&#128268;</div><b>You are offline</b><p>Boa Cinema needs a connection to open for the first time. Your saved downloads will appear here once the app has opened once.</p><button onclick="location.reload()">Retry</button></div><script>addEventListener("online",function(){location.reload()})</script></body></html>';
@@ -17736,7 +17736,20 @@ $("smclose").onclick = function () {
           var an = h("div", "note fnote", "Admin: " + (sn[CUR.src] || CUR.src) + ". Tap Refresh to ask Render again. Server holds " + (CUR.wn || 0) + " links" + ((CUR.dg || []).length ? " (" + CUR.dg.map(function (d) { return d.n + ": " + d.s + " " + d.c; }).join("; ") + ")" : "") + ". ");
           var rb = h("button", "splaybtn vlc", "Provider report"); rb.type = "button";
           rb.onclick = function () { provReport(CUR); };
-          an.appendChild(rb); host.appendChild(an);
+          an.appendChild(rb);
+          // admin only: every link this phone received for this episode, before any filtering, so one screenshot shows what the server really sent
+          var rl = h("button", "splaybtn vlc", "Raw links"); rl.type = "button";
+          rl.onclick = function () {
+            var ov = h("div", "srvroom"), bx = h("div", "note", ""), cl = h("button", "splaybtn", "Close");
+            ov.style.cssText = "position:fixed;inset:0;z-index:99999;background:#0f0f11;overflow:auto;padding:16px";
+            bx.style.cssText = "white-space:pre-wrap;word-break:break-all;font-size:12px;line-height:1.5";
+            var lines = ["S" + CUR.s + "E" + CUR.e + " \u2022 received " + streams.length + " links \u2022 showing " + matchN + " after filters"];
+            streams.forEach(function (x, i) { var sd0 = scoreOf(x); lines.push((i + 1) + ". " + (x.provider || "?") + " | " + (sd0.f || "?") + " | " + (sd0.q || "?") + "p | " + (sd0.gb ? sd0.gb.toFixed(2) + "GB" : "size?") + " | " + String(x.title || x.n || "").slice(0, 50) + "\n   " + String(x.url || "").replace(/^https?:\/\//, "").slice(0, 110) + " | key " + ukey(x.url || "").slice(0, 40)); });
+            bx.textContent = lines.join("\n");
+            cl.onclick = function () { if (ov.parentNode) ov.parentNode.removeChild(ov); };
+            ov.appendChild(cl); ov.appendChild(bx); document.body.appendChild(ov);
+          };
+          an.appendChild(rl); host.appendChild(an);
         }
         var LAB = { g: "Recommended", y: ["Works on most phones", "Works on most phones"], r: "Big file, may not play here" };
         servers.forEach(function (sv) { if (sv.main.sd.dead) sv.dead = true; });
