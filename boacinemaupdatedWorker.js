@@ -1451,7 +1451,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-10.181";
+const APP_VERSION = "2026-12-11.182";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 var OFFHTML='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Boa Cinema</title><style>html,body{margin:0;height:100%;background:#0a0a0a;color:#e4e4e7;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}body{display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}b{display:block;font-size:20px;margin:14px 0 6px}p{margin:0 0 20px;color:#a3a3a8}button{border:0;border-radius:999px;padding:12px 28px;font-weight:800;font-size:15px;background:#e50914;color:#fff}.i{font-size:44px}</style></head><body><div><div class="i">&#128268;</div><b>You are offline</b><p>Boa Cinema needs a connection to open for the first time. Your saved downloads will appear here once the app has opened once.</p><button onclick="location.reload()">Retry</button></div><script>addEventListener("online",function(){location.reload()})</script></body></html>';
@@ -4964,17 +4964,24 @@ async function runBackend(job, env, tmdbId, mediaType, season, episode) {
   // while that is going on the job says "warm" so the app shows "waking up" instead of an empty list. An empty answer from a running backend is NOT retried.
   const url = env.STREAM_BACKEND.replace(/\/+$/, "") + "/api/plugin-streams?type=" + encodeURIComponent(mediaType) + "&id=" + encodeURIComponent(tmdbId) + "&s=" + season + "&e=" + episode + (job.fresh ? "&r=1" : "");
   const budget = Number(env.BACKEND_TIMEOUT_MS) || 45000, t0 = Date.now();
-  let state = "error", n = 0;
+  let state = "error", n = 0, topUps = 0, reqUrl = url;
   for (let a = 0; a < 3; a++) {
     const left = budget - (Date.now() - t0);
     if (left < 3000) break;
     let retry = true;
     try {
-      const r = await fetch(url, { headers: { "x-stream-key": env.STREAM_KEY || "" }, signal: AbortSignal.timeout(a === 0 ? Math.min(left, 40000) : left) });
+      const r = await fetch(reqUrl, { headers: { "x-stream-key": env.STREAM_KEY || "" }, signal: AbortSignal.timeout(a === 0 ? Math.min(left, 40000) : left) });
       if (r.ok) {
         let list = null;
         try { list = await r.json(); } catch (e) { list = null; }
-        if (Array.isArray(list)) { job.warm = false; jobPush(job, list, false, undefined, String(env.HEALTH_RENDER) !== "1"); n = list.length; state = n ? "ok" : "none"; retry = false; }
+        if (Array.isArray(list)) {
+          job.warm = false; jobPush(job, list, false, undefined, String(env.HEALTH_RENDER) !== "1"); n = list.length; state = n ? "ok" : "none"; retry = false;
+          // Render answered early and is still searching: come back for the links that arrive later (the list fills in while the user looks at it). Never loops: 3 extra asks at most.
+          if (r.headers.get("x-boa-partial") === "1" && topUps < 3 && budget - (Date.now() - t0) > 12000) {
+            topUps++; reqUrl = url.replace(/&r=1$/, ""); retry = true; a--;
+            await new Promise((res) => setTimeout(res, 1200));
+          }
+        }
         else { state = "error"; job.warm = true; }
       } else {
         try { r.body && r.body.cancel(); } catch (e) {}
@@ -4983,10 +4990,11 @@ async function runBackend(job, env, tmdbId, mediaType, season, episode) {
         else { state = "error"; job.warm = true; }
       }
     } catch (err) {
-      state = /timed? ?out|timeout|abort/i.test(String((err && err.message) || err)) ? "timeout" : "error";
-      job.warm = true;
+      if (n > 0) { state = "ok"; job.warm = false; retry = false; }          // a later top-up failed, but links are already in: keep them, stop asking
+      else { state = /timed? ?out|timeout|abort/i.test(String((err && err.message) || err)) ? "timeout" : "error"; job.warm = true; }
     }
     if (!retry) break;
+    if (topUps > 0 && state === "ok") continue;      // a top-up round: straight back to Render, no retry pause
     await new Promise((res) => setTimeout(res, 500 + Math.floor(Math.random() * 700)));
   }
   if (state === "ok" || state === "none") job.warm = false;
@@ -5057,7 +5065,9 @@ async function fetchPluginStreams(env, tmdbId, mediaType, season = 1, episode = 
     await Promise.race([job.done, new Promise((r) => { timer = setTimeout(r, Number(env.STREAM_BUDGET_MS) || 10000); })]);
     clearTimeout(timer);
   }
-  return job.bag.slice();
+  const out = job.bag.slice();
+  out.partial = !job.fin;            // still searching: the caller may ask again for the links that arrive later
+  return out;
 }
 
 // Runs ONE provider for the admin "Test provider" button

@@ -408,14 +408,17 @@ if (!onRender) {
           reqUrl.searchParams.get('id') || '',
           reqUrl.searchParams.get('type') || 'movie',
           sNum(reqUrl.searchParams.get('s')),
-          Number(reqUrl.searchParams.get('e')) || 1
+          Number(reqUrl.searchParams.get('e')) || 1,
+          reqUrl.searchParams.get('r') === '1'          // Refresh: carry on with the providers not asked yet (it was never forwarded before)
         );
+        const partial = !!(out && out.partial);          // the lookup is still running: more links will follow, ask again in a moment
         const slim = slimPayload(out);
         const count = Array.isArray(slim) ? slim.length : (slim && Array.isArray(slim.streams) ? slim.streams.length : 0);
         await sendBuf(req, res, 200, {
           'content-type': 'application/json',
-          'cache-control': streamCacheControl(reqUrl, '', count, isPublic && !!key),
+          'cache-control': partial ? 'no-store' : streamCacheControl(reqUrl, '', count, isPublic && !!key),
           'vary': 'x-stream-key',
+          ...(partial ? { 'x-boa-partial': '1' } : {}),
         }, JSON.stringify(slim), { etag: true });
       } catch (e) {
         console.error('plugin-streams failed:', e);
