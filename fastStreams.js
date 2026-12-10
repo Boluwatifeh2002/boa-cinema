@@ -280,6 +280,7 @@ async function search(env, id, type, season, episode, only, key, more) {
         add.push(x);
       }
       all.push(...add);
+      const rr = rep.get(n); if (rr) rr.nw = add.length;     // new distinct links this provider added (the rest were links another provider already gave)
       console.log('[fast] ' + e.name + ': ' + add.length + ' streams in ' + r.ms + 'ms');
     }
   }).then(() => {
@@ -307,6 +308,7 @@ async function search(env, id, type, season, episode, only, key, more) {
         if (r.ok && r.streams.length) {
           let c = 0;
           for (const x of r.streams) { if (c >= PER_PROVIDER) break; if (x.url && seen.has(x.url)) continue; if (x.url) seen.add(x.url); all.push(x); c++; }
+          const rr = rep.get(n); if (rr) rr.nw = c;
         }
       });
       await Promise.race([wave, new Promise((r) => setTimeout(r, Math.max(0, until - Date.now())))]);

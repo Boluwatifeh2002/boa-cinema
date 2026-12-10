@@ -1451,7 +1451,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-10.177";
+const APP_VERSION = "2026-12-10.179";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 var OFFHTML='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Boa Cinema</title><style>html,body{margin:0;height:100%;background:#0a0a0a;color:#e4e4e7;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}body{display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}b{display:block;font-size:20px;margin:14px 0 6px}p{margin:0 0 20px;color:#a3a3a8}button{border:0;border-radius:999px;padding:12px 28px;font-weight:800;font-size:15px;background:#e50914;color:#fff}.i{font-size:44px}</style></head><body><div><div class="i">&#128268;</div><b>You are offline</b><p>Boa Cinema needs a connection to open for the first time. Your saved downloads will appear here once the app has opened once.</p><button onclick="location.reload()">Retry</button></div><script>addEventListener("online",function(){location.reload()})</script></body></html>';
@@ -4798,6 +4798,7 @@ function jobPush(job, list, needUrl, prov, trusted) {
   for (const st of list || []) {
     if (!st || (needUrl && !st.url)) continue;
     if (job.ep && wrongEp(job.ep, st)) continue;
+    if (/^https?:\/\/[^\/]*stremio-status\.com/i.test(String(st.url || ""))) continue;   // an add-on status notice, not a video
     if (!st.url && (st.infoHash || st.fileIdx !== undefined)) continue;  // a bare object with no link (normStremio turns real infoHashes into magnet links first)
     const k = String(st.url || st.title || "");
     if (!k || job.seen.has(k)) continue;
@@ -10082,7 +10083,7 @@ html.supopen #cmsh{background:#0D0809}
         if (!rows.length) return;
         body.appendChild(h("b", null, gr[k] + " (" + rows.length + ")"));
         rows.slice(0, k === "empty" ? 40 : 80).forEach(function (z) {
-          body.appendChild(h("div", "note", z.name + (k === "ok" ? " \u2022 " + z.n + " streams" : "") + " \u2022 " + Math.round(z.ms) + " ms" + (z.err ? " \u2022 " + z.err : "")));
+          body.appendChild(h("div", "note", z.name + (k === "ok" ? " \u2022 " + z.n + " streams" + (typeof z.nw === "number" ? " (" + z.nw + " new)" : "") : "") + " \u2022 " + Math.round(z.ms) + " ms" + (z.err ? " \u2022 " + z.err : "")));
         });
       });
     }).catch(function (e) { body.textContent = "Couldn't load the report: " + ((e && e.message) || "error"); });
@@ -17743,7 +17744,7 @@ $("smclose").onclick = function () {
             var ov = h("div", "srvroom"), bx = h("div", "note", ""), cl = h("button", "splaybtn", "Close");
             ov.style.cssText = "position:fixed;inset:0;z-index:99999;background:#0f0f11;overflow:auto;padding:16px";
             bx.style.cssText = "white-space:pre-wrap;word-break:break-all;font-size:12px;line-height:1.5";
-            var lines = ["S" + CUR.s + "E" + CUR.e + " \u2022 received " + streams.length + " links \u2022 showing " + matchN + " after filters"];
+            var lines = [(CUR.mt === "tv" ? "S" + CUR.s + "E" + CUR.e : "Movie") + " \u2022 received " + streams.length + " links \u2022 showing " + matchN + " after filters"];
             streams.forEach(function (x, i) { var sd0 = scoreOf(x); lines.push((i + 1) + ". " + (x.provider || "?") + " | " + (sd0.f || "?") + " | " + (sd0.q || "?") + "p | " + (sd0.gb ? sd0.gb.toFixed(2) + "GB" : "size?") + " | " + String(x.title || x.n || "").slice(0, 50) + "\n   " + String(x.url || "").replace(/^https?:\/\//, "").slice(0, 110) + " | key " + ukey(x.url || "").slice(0, 40)); });
             bx.textContent = lines.join("\n");
             cl.onclick = function () { if (ov.parentNode) ov.parentNode.removeChild(ov); };
