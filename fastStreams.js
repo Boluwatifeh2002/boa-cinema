@@ -17,7 +17,11 @@ const SCRAPER_TIMEOUT = Number(process.env.SCRAPER_TIMEOUT_MS) || 12000; // each
 const DEADLINE = Number(process.env.SEARCH_DEADLINE_MS) || 25000; // whole search
 const MIN_FOUND = Number(process.env.MIN_FOUND_PROVIDERS) || 3;     // below this many working providers the search waits a bit longer
 const EXTRA_MS = process.env.EXTRA_WAIT_MS ? Number(process.env.EXTRA_WAIT_MS) : 10000;
-const CONCURRENCY = Number(process.env.SCRAPER_CONCURRENCY) || 48;   // more providers asked per run: broken ones no longer hold every slot
+const CONCURRENCY = Number(process.env.SCRAPER_CONCURRENCY) || 24;
+const REST_CONCURRENCY = Number(process.env.SCRAPER_REST_CONCURRENCY) || 16;   // the long tail runs gently so it never starves the providers that actually deliver
+// providers known to deliver are asked FIRST and on their own (a crowded machine made even Vidlink time out when 48 ran together); override with PRIORITY_SCRAPERS=name,name
+const PRIORITY = String(process.env.PRIORITY_SCRAPERS || 'vidlink,plavio,stravo,desiflix,movieblast,uhdmovies,4khdhub,moonvidmody,movix').toLowerCase().split(',').map((x) => x.trim()).filter(Boolean);
+const isPriority = (e) => { const n = String(e.name || e.id || '').toLowerCase(); return PRIORITY.some((p) => n.includes(p)); };
 const RESULT_TTL = 10 * 60 * 1000;
 const EMPTY_TTL = 30 * 1000;
 const CODE_TTL = 30 * 60 * 1000;
@@ -260,7 +264,7 @@ async function search(env, id, type, season, episode, only, key, more) {
   const rep = entry.rep || (entry.rep = new Map());      // what each provider did for this title (admin provider report)
   resultCache.set(key, entry);
 
-  const finished = pool(ord, CONCURRENCY, async (e) => {
+  const work = async (e) => {
     const n = pk(e);
     if (tried.has(n)) return;                    // another run of this title (still going after its deadline) already asked this provider
     tried.add(n);
@@ -270,7 +274,7 @@ async function search(env, id, type, season, episode, only, key, more) {
     rep.set(n, { nm: String(e.name || e.id), st: !r.ok ? 'fail' : r.streams.length ? 'ok' : 'empty', n: r.streams.length, ms: r.ms || 0, err: r.ok ? '' : String(r.error || '').slice(0, 90) });
     const s = statOf(n);
     s.last = Date.now();
-    if (!r.ok) { s.fail++; s.streak++; }
+    if (!r.ok) { s.fail++; if (s.ok === 0) s.streak++; }       // a provider that has delivered before never rests because of one slow or failed run
     else if (r.streams.length) { s.ok++; s.streak = 0; }
     else { s.empty++; s.streak = 0; }
     if (r.ok && r.streams.length) {
@@ -285,9 +289,9 @@ async function search(env, id, type, season, episode, only, key, more) {
       const rr = rep.get(n); if (rr) rr.nw = add.length;     // new distinct links this provider added (the rest were links another provider already gave)
       console.log('[fast] ' + e.name + ': ' + add.length + ' streams in ' + r.ms + 'ms');
     }
-  }).then(() => {
-    entry.t = Date.now();
-  });
+  };
+  const pri = ord.filter(isPriority), tail = ord.filter((e) => !isPriority(e));
+  const finished = (async () => { await pool(pri, CONCURRENCY, work); await pool(tail, REST_CONCURRENCY, work); })().then(() => { entry.t = Date.now(); });
 
   await Promise.race([finished, new Promise((resolve) => setTimeout(resolve, DEADLINE))]);
   // thin result (fewer than MIN_FOUND providers gave links): the rotation keeps running, so wait a little longer for it instead of returning a one-server list
