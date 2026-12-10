@@ -17,7 +17,7 @@ const SCRAPER_TIMEOUT = Number(process.env.SCRAPER_TIMEOUT_MS) || 12000; // each
 const DEADLINE = Number(process.env.SEARCH_DEADLINE_MS) || 25000; // whole search
 const MIN_FOUND = Number(process.env.MIN_FOUND_PROVIDERS) || 3;     // below this many working providers the search waits a bit longer
 const EXTRA_MS = process.env.EXTRA_WAIT_MS ? Number(process.env.EXTRA_WAIT_MS) : 10000;
-const CONCURRENCY = Number(process.env.SCRAPER_CONCURRENCY) || 24;
+const CONCURRENCY = Number(process.env.SCRAPER_CONCURRENCY) || 48;   // more providers asked per run: broken ones no longer hold every slot
 const RESULT_TTL = 10 * 60 * 1000;
 const EMPTY_TTL = 30 * 1000;
 const CODE_TTL = 30 * 60 * 1000;
@@ -264,7 +264,8 @@ async function search(env, id, type, season, episode, only, key, more) {
     const n = pk(e);
     if (tried.has(n)) return;                    // another run of this title (still going after its deadline) already asked this provider
     tried.add(n);
-    const r = await runScraper(e, id, type, season, episode);
+    // a provider that has never given a link here fails fast (9s); one that has worked before keeps the full time
+    const r = await runScraper(e, id, type, season, episode, statOf(n).ok > 0 ? SCRAPER_TIMEOUT : Math.min(SCRAPER_TIMEOUT, 9000));
     done++;
     rep.set(n, { nm: String(e.name || e.id), st: !r.ok ? 'fail' : r.streams.length ? 'ok' : 'empty', n: r.streams.length, ms: r.ms || 0, err: r.ok ? '' : String(r.error || '').slice(0, 90) });
     const s = statOf(n);
