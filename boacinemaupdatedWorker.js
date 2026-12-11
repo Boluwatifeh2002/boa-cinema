@@ -1411,7 +1411,7 @@ function rankStreams(list, ol, native, pw) {
     if (pr === 0 || pr === 1) y.pw = pr; else delete y.pw;
     const vh = x.url ? VERIFIED.get(String(x.url)) : null, vok = vh && vh.v === "good" && Date.now() - vh.at < 1800000;
     if (vok) y.vf = 1; else delete y.vf;
-    return { x: y, i, k: [tier + (hs === "bad" ? 0.5 : 0), pr, lr, vok ? 0 : 1, SH_RANK[hs], i] };
+    return { x: y, i, k: [(x.t1 && hs !== "bad" ? -10 : 0) + tier + (hs === "bad" ? 0.5 : 0), pr, lr, vok ? 0 : 1, SH_RANK[hs], i] };
   });
   rows.sort((a, b) => a.k[0] - b.k[0] || a.k[1] - b.k[1] || a.k[2] - b.k[2] || a.k[3] - b.k[3] || a.k[4] - b.k[4] || a.k[5] - b.k[5]);
   return rows.map((r) => r.x);
@@ -1453,7 +1453,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-11.183";
+const APP_VERSION = "2026-12-11.187";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 var OFFHTML='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Boa Cinema</title><style>html,body{margin:0;height:100%;background:#0a0a0a;color:#e4e4e7;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}body{display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}b{display:block;font-size:20px;margin:14px 0 6px}p{margin:0 0 20px;color:#a3a3a8}button{border:0;border-radius:999px;padding:12px 28px;font-weight:800;font-size:15px;background:#e50914;color:#fff}.i{font-size:44px}</style></head><body><div><div class="i">&#128268;</div><b>You are offline</b><p>Boa Cinema needs a connection to open for the first time. Your saved downloads will appear here once the app has opened once.</p><button onclick="location.reload()">Retry</button></div><script>addEventListener("online",function(){location.reload()})</script></body></html>';
@@ -3162,6 +3162,7 @@ async function authHandle(request, url, env, ctx) {
       const sn = role === "user" ? sanctionNow(u) : "active";
       const out = { name: u.name, email: u.email, role: sn === "suspended" || sn === "blocked" ? "blocked" : role, adm: cnt(env.ADMIN_EMAILS || env.ADMIN_EMAIL) };
       if (role === "admin" && sn === "active" && listHas(env.ADDON_EMAILS, u.email)) out.ao = 1;
+      if (role === "admin" && sn === "active" && listHas(env.OWNER_EMAIL || env.OWNER_EMAILS, u.email)) out.ow = 1;
       if (sn !== "active" || (u.warn_at && (!u.ack_at || u.ack_at < u.warn_at))) {
         out.sn = { status: sn, until: u.until || 0, reason: u.reason ? (MOD_REASONS[u.reason] || u.reason) : "", appeal: !!u.appeal };
         if (u.warn_at && (!u.ack_at || u.ack_at < u.warn_at)) out.sn.warn = String(u.warn_note || "");
@@ -4956,6 +4957,183 @@ async function waitPeer(job, key) {
   return false;
 }
 
+// ============================================================================
+// CUSTOM SOURCE TEMPLATES (Tier 1 servers)
+// The owner keeps a JSON array of URL templates in Cloudflare KV under "config:custom_sources" (edited in the admin "Custom Sources" tab).
+// For every title the enabled templates are filled in, health-probed (2.5 s), and the healthy ones are pushed into the normal stream list
+// flagged t1:1, so rankStreams puts them ahead of every manifest.json plugin link (Tier 2).
+// Nothing here writes to KV from a public route: the 30-minute failure cooldown and the 3-hour ranked-list cache live in memory + the edge
+// Cache API (same pattern as the stream cache and locks above). KV is only written when the owner saves the list in the admin panel.
+// ============================================================================
+const CUSTOM_SRC_KEY = "config:custom_sources";
+const CUSTOM_PROBE_MS = 2500;                 // availability check per template
+const CUSTOM_COOL_MS = 30 * 60 * 1000;        // a failed URL is skipped for 30 minutes
+const CUSTOM_LIST_TTL_MS = 3 * 60 * 60 * 1000; // ranked custom list cache: 3 hours
+const CUSTOM_MAX = 20;
+// Placeholder example (openly licensed Blender short on archive.org). It is OFF by default and limited to one TMDB id, so it can never
+// show up on other titles. The URL is only a sample: the probe marks it down if it is wrong. Replace it with your own / licensed URLs.
+const CUSTOM_SEED = [
+  {
+    id: "sample-blender",
+    label: "Sample (Blender open movie)",
+    type: "both",
+    movieUrlTemplate: "https://archive.org/download/BigBuckBunny_124/Content/big_buck_bunny_720p_surround.mp4?tmdb={tmdbId}",
+    tvUrlTemplate: "https://archive.org/download/BigBuckBunny_124/Content/big_buck_bunny_720p_surround.mp4?tmdb={tmdbId}&s={season}&e={episode}",
+    qualityHint: "720p",
+    enabled: false,
+    onlyIds: "10378",
+  },
+];
+const CUSTOM_LISTS = new Map();               // ranked-list cache (memory): key -> { at, list }
+const CUSTOM_COOL = new Map();                // failure cooldown (memory): url -> until (ms)
+
+// ---- 1. read + validate the config ----
+function customHostOk(u) {
+  try {
+    const x = new URL(u);
+    if (x.protocol !== "https:") return false;
+    const h = x.hostname.toLowerCase();
+    if (!h || h === "localhost" || h.endsWith(".local") || h.endsWith(".internal") || h.indexOf(":") >= 0 || h.indexOf("[") >= 0) return false;
+    if (/^\d+\.\d+\.\d+\.\d+$/.test(h)) return false;       // raw IP addresses are not accepted (keeps the probe away from private networks)
+    return true;
+  } catch (e) { return false; }
+}
+const fillTemplate = (tpl, v) => String(tpl || "").replace(/\{(tmdbId|id|season|episode)\}/g, (m, k) => encodeURIComponent(String(k === "season" ? v.season : k === "episode" ? v.episode : v.tmdbId)));
+function customTplOk(tpl) { return !tpl || customHostOk(fillTemplate(tpl, { tmdbId: 1, season: 1, episode: 1 })); }
+// returns a clean entry, or a string explaining what is wrong
+function cleanCustomSource(x) {
+  if (!x || typeof x !== "object") return "not an object";
+  const t = (v, n) => String(v == null ? "" : v).trim().slice(0, n);
+  const label = t(x.label, 60);
+  if (!label) return "every source needs a label";
+  const mu = t(x.movieUrlTemplate, 600), tu = t(x.tvUrlTemplate, 600);
+  if (!mu && !tu) return label + ": add a movie or TV URL template";
+  if (!customTplOk(mu) || !customTplOk(tu)) return label + ": templates must be https:// links with a real host name (no IP addresses)";
+  return {
+    id: t(x.id, 40).replace(/[^a-zA-Z0-9_-]/g, "-"),
+    label,
+    type: x.type === "movie" || x.type === "tv" ? x.type : "both",
+    movieUrlTemplate: mu,
+    tvUrlTemplate: tu,
+    qualityHint: t(x.qualityHint, 20),
+    enabled: x.enabled === true,
+    onlyIds: t(x.onlyIds, 200).replace(/[^0-9,]/g, ""),
+  };
+}
+// whole array from the admin panel: strict (error text on the first bad entry), unique ids
+function validateCustomSources(arr) {
+  if (!Array.isArray(arr)) return { error: "expected a list" };
+  if (arr.length > CUSTOM_MAX) return { error: "up to " + CUSTOM_MAX + " sources" };
+  const out = [], used = new Set();
+  for (const raw of arr) {
+    const c = cleanCustomSource(raw);
+    if (typeof c === "string") return { error: c };
+    if (!c.id || used.has(c.id)) c.id = "src-" + Math.random().toString(36).slice(2, 8);
+    used.add(c.id);
+    out.push(c);
+  }
+  return { list: out };
+}
+// KV first; if the key was never saved the placeholder example is returned (so the admin panel shows something to start from)
+async function getCustomSources(env) {
+  let raw = null;
+  try { raw = env.BOT_USERS ? await env.BOT_USERS.get(CUSTOM_SRC_KEY) : null; } catch (e) { raw = null; }
+  if (raw == null) return { list: CUSTOM_SEED.map((x) => Object.assign({}, x)), saved: false };
+  let arr = [];
+  try { arr = JSON.parse(raw); } catch (e) { arr = []; }
+  if (!Array.isArray(arr)) arr = [];
+  const list = [];
+  for (const x of arr.slice(0, CUSTOM_MAX)) { const c = cleanCustomSource(x); if (c && typeof c !== "string") { if (!c.id) c.id = "src-" + list.length; list.push(c); } }
+  return { list, saved: true };
+}
+
+// ---- 2. fill the templates for one title ----
+function customCandidates(list, mediaType, tmdbId, season, episode) {
+  const out = [];
+  for (const c of list) {
+    if (c.enabled !== true) continue;                                       // only enabled entries
+    if (c.type !== "both" && c.type !== mediaType) continue;
+    if (c.onlyIds && c.onlyIds.split(",").indexOf(String(tmdbId)) < 0) continue;
+    const tpl = mediaType === "tv" ? c.tvUrlTemplate : c.movieUrlTemplate;
+    if (!tpl) continue;
+    const url = fillTemplate(tpl, { tmdbId, season, episode });
+    if (customHostOk(url)) out.push({ c, url });
+  }
+  return out;
+}
+
+// ---- 3. health probe with failure cooldown ----
+// "ok" answers, "bad" is gone / down / timed out, "unknown" = the host answered but refuses this kind of check (403 / 405 ...): kept, the player decides
+async function customProbe(url, ms) {
+  try {
+    const r = await fetch(url, { method: "GET", headers: { range: "bytes=0-0", "user-agent": "Mozilla/5.0 (compatible; BoaCinema)" }, redirect: "follow", signal: AbortSignal.timeout(ms) });
+    try { if (r.body) await r.body.cancel(); } catch (e) {}
+    if (r.status < 400) return "ok";
+    if (r.status === 404 || r.status === 410 || r.status >= 500) return "bad";
+    return "unknown";
+  } catch (e) { return "bad"; }
+}
+const coolReq = (url) => scReq("custom-cool|" + url);
+async function customCooling(url) {
+  const m = CUSTOM_COOL.get(url);
+  if (m && m > Date.now()) return true;
+  try { if (globalThis.caches && caches.default && (await caches.default.match(coolReq(url)))) return true; } catch (e) {}
+  return false;
+}
+async function customCoolPut(url) {
+  capSet(CUSTOM_COOL, url, Date.now() + CUSTOM_COOL_MS, 300);
+  try { if (globalThis.caches && caches.default) await caches.default.put(coolReq(url), new Response("1", { headers: { "cache-control": "public, max-age=" + Math.round(CUSTOM_COOL_MS / 1000) } })); } catch (e) {}
+}
+async function customCoolDrop(url) {
+  CUSTOM_COOL.delete(url);
+  try { if (globalThis.caches && caches.default) await caches.default.delete(coolReq(url)); } catch (e) {}
+}
+
+// ---- 4. rank + cache ----
+const customHash = (s) => { let h = 5381; for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0; return (h >>> 0).toString(36); };
+// Healthy custom sources, in the order the owner arranged them. Returned objects are normal stream objects plus t1:1 (Tier 1).
+// fresh (Refresh button) ignores the 3-hour cache and the cooldown and checks again.
+async function customStreams(env, tmdbId, mediaType, season, episode, fresh) {
+  const cfg = await getCustomSources(env);
+  const s = mediaType === "tv" ? seasonNum(season) : 0, e = mediaType === "tv" ? Number(episode) || 1 : 0;
+  const cands = customCandidates(cfg.list, mediaType, tmdbId, s, e);
+  if (!cands.length) return [];
+  // the key ends with a fingerprint of the enabled templates: saving a change in the admin panel starts a new cache entry on every server
+  const key = "servers:" + mediaType + ":" + tmdbId + ":" + s + ":" + e + ":" + customHash(JSON.stringify(cands.map((x) => x.url)));
+  if (!fresh) {
+    const mem = CUSTOM_LISTS.get(key);
+    if (mem && Date.now() - mem.at < CUSTOM_LIST_TTL_MS) return mem.list;
+    const eg = await edgeGet(key);
+    if (eg && Date.now() - eg.at < CUSTOM_LIST_TTL_MS && eg.list.length) { capSet(CUSTOM_LISTS, key, { at: eg.at, list: eg.list }, 200); return eg.list; }
+  }
+  const checked = await Promise.all(cands.slice(0, CUSTOM_MAX).map(async (x) => {
+    if (!fresh && (await customCooling(x.url))) return null;              // failed recently: skipped
+    const st = await customProbe(x.url, CUSTOM_PROBE_MS);
+    if (st === "bad") { await customCoolPut(x.url); return null; }
+    if (fresh) await customCoolDrop(x.url);
+    return x;
+  }));
+  const list = checked.filter(Boolean).map((x) => ({
+    url: x.url,
+    provider: x.c.label,
+    name: x.c.label,
+    title: x.c.label + (x.c.qualityHint ? " " + x.c.qualityHint : ""),
+    quality: x.c.qualityHint || "",
+    t1: 1,                      // Tier 1: ranked above every manifest.json plugin link
+    srcId: x.c.id,
+  }));
+  if (list.length) { capSet(CUSTOM_LISTS, key, { at: Date.now(), list }, 200); await edgePut(key, list); }
+  return list;
+}
+// pushes the Tier 1 list into a running stream job (best effort: it never blocks or breaks the normal lookup)
+async function customInto(job, env, tmdbId, mediaType, season, episode) {
+  try {
+    const list = await customStreams(env, tmdbId, mediaType, season, episode, job.fresh);
+    if (list.length) jobPush(job, list, true, undefined, true);
+  } catch (e) {}
+}
+// ---- end custom sources ----
+
 async function runScrapers(job, env, tmdbId, mediaType, season, episode) {
   const perScraper = Math.min(Number(env.SCRAPER_TIMEOUT_MS) || 4000, 4000);
   const per = providerMs(env);
@@ -5071,6 +5249,7 @@ function startJob(env, ctx, key, tmdbId, mediaType, season, episode, follow, fre
       if (follow && (await waitPeer(job, key))) return;      // served from the edge: the backend is not called at all
       await lockPut(key);
     }
+    (job.checks || (job.checks = [])).push(customInto(job, env, tmdbId, mediaType, season, episode));   // Tier 1 custom sources run beside the plugins; the job waits for them
     await run(job, env, tmdbId, mediaType, season, episode);
   };
   job.done = withTimeout(Promise.resolve().then(go), (Number(env.STREAM_JOB_MS) || 42000) + (follow ? 8000 : 0), "job")
@@ -11096,6 +11275,7 @@ html.supopen #cmsh{background:#0D0809}
   function linkRank(e) {
     var sd = e.sd || {}, st = e.st || {}, u = String(st.url || "");
     if (sd.dead || sd.tor) return 3;
+    if (st.t1) return 0;                                   // Tier 1 custom source: always ahead of plugin links
     if ((st.headers && Object.keys(st.headers).length) || /\/embed\/|\.html?($|\?)/i.test(u)) return 2;
     return healthBonus(u) > 0 ? 0 : 1;
   }
@@ -17628,6 +17808,7 @@ $("smclose").onclick = function () {
             if (/hevc|x265|h\.?265|av1|vp9|10.?bit|hdr|dolby|\bdv\b/i.test(t) || /\.webm(\?|$)/i.test(String(x.url || ""))) sc -= 40;
           }
           sc -= 25 * hostPen(x.url);                    // a host that already failed in this session goes down the list
+          if (x.t1) sc += 500;                          // Tier 1 custom source (owner template): Server 1 / Recommended
           if (x.pw === 0) sc += 55; else if (x.pw === 1) sc += 30;   // other viewers just played this server for this exact title / the same series (the Worker drops the flag after a newer failure)
           return { f: f, heavy: heavy, q: q, sc: sc, gb: gb, over: gb > 5 };
         }
@@ -17771,8 +17952,13 @@ $("smclose").onclick = function () {
         (function () {
           var bi = -1, bs = -1e9;
           servers.forEach(function (x, i) { var f0 = x.main.sd.f, k0 = x.main.sd.sc - linkRank(x.main) * 100000; if (x.tier === "y" && (f0 === "hls" || f0 === "mp4") && k0 > bs) { bs = k0; bi = i; } });
-          if (bi > 0) servers.unshift(servers.splice(bi, 1)[0]);
+          if (bi > 0 && !(servers[0] && servers[0].main.st.t1)) servers.unshift(servers.splice(bi, 1)[0]);
         })();
+        // streams clearly in another language than the original / English go to their own "Other languages" section at the end (never removed)
+        function isForeign(x) { return !x.main.sd.tor && typeof x.main.st.lr === "number" && x.main.st.lr >= 2; }
+        if (!APP && !CUR.all && servers.some(function (x) { return !isForeign(x) && !x.main.sd.tor; })) {
+          servers = servers.filter(function (x) { return !isForeign(x); }).concat(servers.filter(isForeign));
+        }
         if (servers.length && servers[0].tier === "y" && servers[0].main.sd.sc >= 100) servers[0].tier = "g";
         servers.forEach(function (sv) { if (sv.tier === "g" || sv.tier === "y") { GREEN_SET[sv.main.st.url] = 1; (sv.alts || []).forEach(function (a) { if (a && a.st && a.st.url) GREEN_SET[a.st.url] = 1; }); } });
         adcWarm();
@@ -17940,13 +18126,18 @@ $("smclose").onclick = function () {
             var d = s0.q ? Math.abs(s0.q - PQ) : 300;
             if (d < bd || (d === bd && best && s0.sc > best.sd.sc)) { bd = d; best = e; }
           });
-          if (best) playStream(best.st, h("div", "note"));
+          if (best) { servers.forEach(function (x, xi) { if (x.main === best) CUR.tryN = xi; }); playStream(best.st, h("div", "note")); }
           else if (firstPlay) firstPlay.click();
         }
         var fromSi = APP ? PREV.length : 0;
         if (APP) { var dsc0 = host.querySelector(".srvdisc"); if (dsc0 && dsc0.parentNode) dsc0.parentNode.removeChild(dsc0); }
         servers.forEach(function (sv, si) {
           if (si < fromSi) return;
+          if (!APP && !CUR.all && isForeign(sv) && (si === 0 || !isForeign(servers[si - 1])) && si > 0) {
+            var olh = h("div", "srvlangh", "Other languages");
+            olh.style.cssText = "margin:16px 4px 6px;font-size:12px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:#a1a1aa";
+            host.appendChild(olh);
+          }
           var card = h("div", "srv");
           var top = h("div", "srvtop");
           var dot = h("i", "srvdot"); dot.style.background = COL[sv.tier]; dot.style.boxShadow = "0 0 10px " + COL[sv.tier];
@@ -17964,7 +18155,7 @@ $("smclose").onclick = function () {
           top.appendChild(dot); top.appendChild(tx);
           var acts = h("div", "srvact" + (sd.tor ? " tor" : "")), dlRow0 = null;
           var pb = h("button", "splaybtn", sd.tor ? "Play" : sv.tier === "r" ? "Try" : "Play");
-          pb.onclick = function () { if (sd.tor) openMagnet(st); else playStream(st, note); };
+          pb.onclick = function () { if (CUR) CUR.tryN = si; if (sd.tor) openMagnet(st); else playStream(st, note); };
           var vb = h("button", sv.tier === "r" ? "splaybtn vlcon" : "splaybtn vlc", "VLC");
           vb.onclick = function () { openVlc(st); };
           acts.appendChild(pb); if (!sd.tor) acts.appendChild(vb);
@@ -18017,6 +18208,18 @@ $("smclose").onclick = function () {
             card.appendChild(more); card.appendChild(box);
           }
           host.appendChild(card);
+          if (!APP && !CUR.all && si === 0 && !sd.tor && servers.length > 1) {
+            var nx = h("button", "retry", "Not working? Try next server \u203A");
+            nx.type = "button"; nx.style.cssText = "display:block;margin:2px auto 10px;";
+            nx.onclick = function () {
+              var from = typeof CUR.tryN === "number" ? CUR.tryN + 1 : 1, j = from;
+              while (j < servers.length && (servers[j].main.sd.tor || servers[j].tier === "r")) j++;
+              if (j >= servers.length) { toast("No more servers. Tap Refresh to look for more."); return; }
+              CUR.tryN = j; toast("Trying Server " + servers[j].n);
+              playStream(servers[j].main.st, note);
+            };
+            host.appendChild(nx);
+          }
           if (!firstPlay && sv.tier !== "r") firstPlay = pb;
           if (!firstPlay0 && !sd.tor) firstPlay0 = pb;
         });
@@ -18769,7 +18972,7 @@ $("smclose").onclick = function () {
   var ADM = { picks: [], custom: false, notice: "", active: null, kv: true, addons: [] };
   function adm(path, body) {
     var headers = { "x-tg-init": (tg && tg.initData) || "" };
-    if (AT && !IS_OWNER) headers.authorization = "Bearer " + AT;
+    if (AT) headers.authorization = "Bearer " + AT;
     var opt = { headers: headers };
     if (body) { opt.method = "POST"; headers["content-type"] = "application/json"; opt.body = JSON.stringify(body); }
     return fetch(path, opt).then(function (r) {
@@ -18794,9 +18997,16 @@ $("smclose").onclick = function () {
         if (!wasW) { dataLoad(); refreshAll(); }
         dlGate();
         if (tab === "me") renderMe();
-        if (qp.get("go") === "admin") openAdmin();
-      }
-    }).catch(function () {});
+        if (ADMIN_PAGE) openAdmin();
+      } else if (ADMIN_PAGE && r && r.addons) { openAdmin(); toast("Signed in as an add-on admin. For the full owner panel, put this account email in OWNER_EMAIL on Render and on the Worker."); }
+      else if (ADMIN_PAGE) adminGate();
+    }).catch(function () { if (ADMIN_PAGE) adminGate(); });
+  }
+  // mysite/admin (or ?go=admin): sign in with your normal Boa account; no Telegram needed
+  var ADMIN_PAGE = qp.get("go") === "admin" || /^\/admin\/?$/.test(location.pathname);
+  function adminGate() {
+    if (!AT || !ACC) { openAuth("login", "Sign in with your admin account to open the admin panel."); return; }
+    toast("This account is not an admin. Ask the owner to add your email.");
   }
   function openAdmin() {
     ADM_TAB = IS_OWNER ? "ov" : "ad";
@@ -18847,7 +19057,7 @@ $("smclose").onclick = function () {
     head.appendChild(h("h1", null, IS_OWNER ? "Owner panel" : "Add-ons & Plugins"));
     box.appendChild(head);
     var tabBar = h("div", "atabs");
-    (IS_OWNER ? [["ov", "Overview"], ["ad", "Add-ons"], ["pl", "Plugins"], ["ads", "Ads"], ["nt", "Notices"], ["live", "Live TV"], ["int", "Integrations"]] : [["ad", "Add-ons"], ["pl", "Plugins"]]).forEach(function (t) {
+    (IS_OWNER ? [["ov", "Overview"], ["ad", "Add-ons"], ["pl", "Plugins"], ["cs", "Custom Sources"], ["ads", "Ads"], ["nt", "Notices"], ["live", "Live TV"], ["int", "Integrations"]] : [["ad", "Add-ons"], ["pl", "Plugins"]]).forEach(function (t) {
       var b = h("button", "atab" + (ADM_TAB === t[0] ? " on" : ""), t[1]);
       b.onclick = function () { ADM_TAB = t[0]; showAdmTab(); };
       b.setAttribute("data-tb", t[0]);
@@ -18999,6 +19209,7 @@ $("smclose").onclick = function () {
     }
     navCard("ad", "Add-ons", "Catalog and subtitle sources");
     navCard("pl", "Plugins", "Stream provider repositories");
+    navCard("cs", "Custom Sources", "Your own URL templates (Tier 1)");
     navCard("ads", "Ads", "");
     navCard("nt", "Notices", "Priority notices and disclaimers");
     navCard("live", "Live TV", "Channels and shows directory");
@@ -19819,6 +20030,104 @@ $("smclose").onclick = function () {
       }));
     }
     drawLv();
+
+    // === CUSTOM SOURCES (Tier 1 URL templates, saved in Cloudflare KV as config:custom_sources) ===
+    var secCs = mkSection("cs", "Custom Sources");
+    var CS = { list: null, saved: false, max: 20 };
+    function csSave(list, msg) {
+      return adm("/api/admin/custom-sources", { sources: list }).then(function (r) {
+        CS.list = r.sources; CS.saved = true; drawCs(); secCs.say(msg || "Saved");
+      }).catch(function (e) { secCs.say("Couldn't save: " + e.message); });
+    }
+    function drawCs(edit) {
+      var B = secCs.body;
+      B.textContent = "";
+      if (CS.list === null) {
+        B.appendChild(h("div", "note", "Loading..."));
+        adm("/api/admin/custom-sources").then(function (r) { CS.list = r.sources || []; CS.saved = !!r.saved; CS.max = r.max || 20; drawCs(); })
+          .catch(function (e) { B.textContent = ""; B.appendChild(h("div", "note", "Couldn't load: " + e.message)); });
+        return;
+      }
+      function inp(ph, val, type) { var i = h("input", "ainp"); i.type = type || "text"; i.placeholder = ph; i.setAttribute("aria-label", ph); i.value = val == null ? "" : String(val); return i; }
+      var info = h("div", "acard");
+      info.appendChild(h("h3", null, "Custom Source Templates"));
+      info.appendChild(h("p", null, "Tier 1 servers: healthy ones are shown first (SERVER 1, 2 ...) and your Plugins come after them as backups. Use {tmdbId}, {season} and {episode} in the links. Only add content you own, that is openly licensed, or that a partner has licensed to you."));
+      if (!CS.saved) info.appendChild(h("p", null, "This is the starter example. It is OFF and limited to one TMDB id. Tap Save list to store it, or edit it first."));
+      B.appendChild(info);
+
+      var isNew = !edit || !edit.id;
+      var cF = h("div", "acard");
+      cF.appendChild(h("h3", null, isNew ? "Add a source" : "Edit source"));
+      var fL = inp("Label shown to viewers", edit && edit.label); fL.maxLength = 60;
+      var fT = h("select", "ainp"); fT.setAttribute("aria-label", "Used for");
+      [["both", "Movies and TV"], ["movie", "Movies only"], ["tv", "TV only"]].forEach(function (o) { var op = h("option", null, o[1]); op.value = o[0]; fT.appendChild(op); });
+      fT.value = (edit && edit.type) || "both";
+      var fM = inp("Movie link, e.g. https://host/file/{tmdbId}.mp4", edit && edit.movieUrlTemplate, "url");
+      var fV = inp("TV link, e.g. https://host/{tmdbId}/{season}/{episode}.mp4", edit && edit.tvUrlTemplate, "url");
+      var fQ = inp("Quality hint, e.g. 720p", edit && edit.qualityHint); fQ.maxLength = 20;
+      var fO = inp("Only these TMDB ids, comma separated (empty = every title)", edit && edit.onlyIds);
+      var on = !!(edit && edit.enabled);
+      var tg = h("button", "abtn alt", ""); tg.type = "button";
+      function paintO() { tg.textContent = "Enabled: " + (on ? "ON" : "OFF"); tg.style.background = on ? "#e50914" : ""; tg.style.color = on ? "#fff" : ""; tg.setAttribute("aria-pressed", on ? "true" : "false"); }
+      paintO(); tg.onclick = function () { on = !on; paintO(); };
+      function itemNow() { return { id: edit && edit.id, label: fL.value, type: fT.value, movieUrlTemplate: fM.value, tvUrlTemplate: fV.value, qualityHint: fQ.value, onlyIds: fO.value, enabled: on }; }
+      var sv = h("button", "abtn", isNew ? "Add source" : "Save changes"); sv.type = "button";
+      sv.onclick = function () {
+        if (!fL.value.trim() || (!fM.value.trim() && !fV.value.trim())) { secCs.say("Couldn't save: add a label and a movie or TV link"); return; }
+        if (isNew && CS.list.length >= CS.max) { secCs.say("Couldn't save: up to " + CS.max + " sources"); return; }
+        var it = itemNow(), next = CS.list.slice();
+        if (isNew) next.push(it); else next = next.map(function (x) { return x.id === edit.id ? it : x; });
+        sv.disabled = true;
+        csSave(next, isNew ? "Added" : "Saved").then(function () { sv.disabled = false; });
+      };
+      [fL, fT, fM, fV, fQ, fO, tg, sv].forEach(function (el) { cF.appendChild(el); });
+      if (!isNew) { var cx = h("button", "abtn alt", "Cancel"); cx.type = "button"; cx.onclick = function () { drawCs(); secCs.clear(); }; cF.appendChild(cx); }
+      B.appendChild(cF);
+
+      var cL = h("div", "acard");
+      cL.appendChild(h("h3", null, "Your sources (" + CS.list.length + ")"));
+      cL.appendChild(h("p", null, "Order matters: the first healthy one becomes SERVER 1."));
+      if (!CS.list.length) cL.appendChild(h("div", "note", "Nothing added yet."));
+      CS.list.forEach(function (n, i) {
+        var row = h("div", "arow" + (i ? "" : " first"));
+        row.style.cssText = "flex-direction:column;align-items:stretch;gap:6px";
+        row.appendChild(h("b", null, (i + 1) + ". " + n.label));
+        var meta = h("span", null, (n.type === "both" ? "Movies + TV" : n.type === "tv" ? "TV" : "Movies") + (n.qualityHint ? " • " + n.qualityHint : "") + (n.onlyIds ? " • ids " + n.onlyIds : "") + " • " + (n.enabled ? "ON" : "OFF"));
+        meta.style.cssText = "font-size:12px;color:#a1a1aa"; row.appendChild(meta);
+        var out = h("div", "note", ""); 
+        var ac = h("div"); ac.style.cssText = "display:flex;gap:8px;flex-wrap:wrap";
+        function mv(d) {
+          var j = i + d; if (j < 0 || j >= CS.list.length) return;
+          var next = CS.list.slice(), t = next[i]; next[i] = next[j]; next[j] = t; csSave(next, "Order saved");
+        }
+        var bu = h("button", "abtn alt", "↑"); bu.type = "button"; bu.setAttribute("aria-label", "Move up"); bu.disabled = i === 0; bu.onclick = function () { mv(-1); };
+        var bd = h("button", "abtn alt", "↓"); bd.type = "button"; bd.setAttribute("aria-label", "Move down"); bd.disabled = i === CS.list.length - 1; bd.onclick = function () { mv(1); };
+        var be = h("button", "abtn alt", "Edit"); be.type = "button"; be.onclick = function () { drawCs(n); secCs.clear(); try { secCs.title.scrollIntoView({ block: "start" }); } catch (e) {} };
+        var bt = h("button", "abtn alt", n.enabled ? "Disable" : "Enable"); bt.type = "button";
+        bt.onclick = function () { bt.disabled = true; csSave(CS.list.map(function (x) { return x.id === n.id ? Object.assign({}, x, { enabled: !x.enabled }) : x; }), n.enabled ? "Disabled" : "Enabled"); };
+        var bs = h("button", "abtn alt", "Test"); bs.type = "button";
+        bs.onclick = function () {
+          var mt = n.type === "tv" || (n.type === "both" && !n.movieUrlTemplate) ? "tv" : "movie";
+          bs.disabled = true; out.textContent = "Testing...";
+          adm("/api/admin/custom-sources", { action: "test", item: n, type: mt }).then(function (r) {
+            bs.disabled = false;
+            out.textContent = r.error ? "Test failed: " + r.error : (r.ok ? (r.state === "ok" ? "Reachable" : "Host answered but refuses this check; the player will decide") : "Not reachable") + " (" + (r.ms || 0) + " ms)  " + (r.url || "");
+            out.style.wordBreak = "break-all";
+          }).catch(function (e) { bs.disabled = false; out.textContent = "Test failed: " + e.message; });
+        };
+        var bx = h("button", "abtn alt", "Delete"); bx.type = "button";
+        bx.onclick = function () {
+          if (!confirm("Delete " + n.label + "?")) return;
+          csSave(CS.list.filter(function (x) { return x.id !== n.id; }), "Deleted");
+        };
+        [bu, bd, be, bt, bs, bx].forEach(function (b) { ac.appendChild(b); });
+        row.appendChild(ac); row.appendChild(out);
+        cL.appendChild(row);
+      });
+      if (!CS.saved) { var sa = h("button", "abtn", "Save list"); sa.type = "button"; sa.onclick = function () { sa.disabled = true; csSave(CS.list, "Saved"); }; cL.appendChild(sa); }
+      B.appendChild(cL);
+    }
+    if (IS_OWNER) drawCs();
 
     var secPl = mkSection("pl", "Plugins");
     function drawPl() {
@@ -20746,6 +21055,17 @@ async function ownerCheck(request, env) {
  if (init === "local-dev") {
   return env.ALLOW_LOCAL_DEV === "1" ? { ok: true, status: 200 } : { ok: false, status: 401 };
 }
+  if (!init) {
+    // /admin page: no Telegram. The owner is a signed-in admin account whose email is in OWNER_EMAIL / OWNER_EMAILS
+    // (behind Render the login was already checked with the Worker, which passes x-boa-owner)
+    try {
+      const sx = await sessionOf(request, env);
+      if (sx && sx.ok && sx.role === "admin") {
+        if (env.AUTH_UPSTREAM === "1" ? request.headers.get("x-boa-owner") === "1" : listHas(env.OWNER_EMAIL || env.OWNER_EMAILS, sx.email)) return { ok: true, status: 200 };
+      }
+    } catch (e) {}
+    return { ok: false, status: 401 };
+  }
   if (!(await verifyInitData(init, env.BOT_TOKEN))) return { ok: false, status: 401 };
   const id = tgUserId(init);
   return { ok: !!id && ownerIds(env).includes(id), status: 403 };
@@ -21077,6 +21397,10 @@ async function adminRoute(request, url, env) {
     if (path === "/api/admin/providers" && !isPost) {
       return json(await providersPayload(env, url.searchParams.get("fresh") === "1"));
     }
+    if (path === "/api/admin/custom-sources" && !isPost) {
+      const c = await getCustomSources(env);
+      return json({ sources: c.list, saved: c.saved, max: CUSTOM_MAX });
+    }
     if (!isPost) return json({ error: "not found" }, 404);
     if (!env.BOT_USERS) return json({ error: "Storage isn't connected (BOT_USERS)" }, 503);
     let body = {};
@@ -21192,6 +21516,27 @@ async function adminRoute(request, url, env) {
       STREAM_CACHE.clear();
       STREAM_EPOCH++;              // new lookups skip older cached lists; lookups already running are not touched
       return json({ plugins });
+    }
+    if (path === "/api/admin/custom-sources") {
+      // owner only (not in ADDON_PATHS). "test" probes one template once; otherwise the whole array is replaced and saved to KV.
+      if (body.action === "test") {
+        const it = cleanCustomSource(Object.assign({}, body.item || {}, { label: (body.item && body.item.label) || "test" }));
+        if (typeof it === "string") return json({ ok: false, error: it });
+        const mt = body.type === "tv" ? "tv" : "movie";
+        const tpl = mt === "tv" ? it.tvUrlTemplate : it.movieUrlTemplate;
+        if (!tpl) return json({ ok: false, error: "No " + (mt === "tv" ? "TV" : "movie") + " template on this entry" });
+        const id = String(body.id || "").replace(/\D/g, "").slice(0, 9) || (it.onlyIds ? it.onlyIds.split(",")[0] : "") || (mt === "tv" ? "1399" : "550");
+        const url = fillTemplate(tpl, { tmdbId: id, season: Number(body.s) || 1, episode: Number(body.e) || 1 });
+        const t0 = Date.now(), st = await customProbe(url, CUSTOM_PROBE_MS);
+        return json({ ok: st !== "bad", state: st, ms: Date.now() - t0, url });
+      }
+      const v = validateCustomSources(body.sources);
+      if (v.error) return json({ error: "Couldn't save: " + v.error }, 400);
+      await env.BOT_USERS.put(CUSTOM_SRC_KEY, JSON.stringify(v.list));
+      CUSTOM_LISTS.clear(); CUSTOM_COOL.clear();
+      STREAM_CACHE.clear();
+      STREAM_EPOCH++;                 // new lookups on this server skip older cached lists
+      return json({ sources: v.list, saved: true, max: CUSTOM_MAX });
     }
     if (path === "/api/admin/picks") {
       if (body.reset) {
@@ -21572,7 +21917,7 @@ export default {
       if (url.pathname === "/privacy" || url.pathname === "/terms" || url.pathname === "/legal" || url.pathname === "/licenses") return legalPage(url.pathname.slice(1));
       if (url.pathname === "/get" || url.pathname === "/download") return getAppPage(env);
       if (url.pathname === "/wall") return wallPage();
-      if (url.pathname === "/" || url.pathname === "/app") return sharePage(request, env, url);
+      if (url.pathname === "/" || url.pathname === "/app" || url.pathname === "/admin" || url.pathname === "/admin/") return sharePage(request, env, url);
       const asset = siteAsset(url.pathname);
       if (asset) return asset;
       if (url.pathname === "/trailer") {

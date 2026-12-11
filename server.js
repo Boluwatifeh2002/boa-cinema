@@ -320,13 +320,16 @@ async function roleFromToken(auth) {
   const tok = m[1];
   const hit = roleMemo.get(tok);
   if (hit && hit.t > Date.now()) return hit;
-  let r = '', ao = false;
+  let r = '', ao = false, ow = false;
   try {
     const x = await fetch(WORKER_BASE + '/api/acct/me', { headers: { authorization: 'Bearer ' + tok }, signal: AbortSignal.timeout(7000) });
-    if (x.ok) { const j = await x.json(); r = (j && j.user && j.user.role) || 'user'; ao = !!(j && j.user && j.user.ao); }
+    if (x.ok) { const j = await x.json(); r = (j && j.user && j.user.role) || 'user'; ao = !!(j && j.user && j.user.ao); ow = !!(j && j.user && j.user.ow);
+      // the owner list may be set on this server only: compare the signed-in email with OWNER_EMAIL / OWNER_EMAILS here too
+      if (!ow && r === 'admin' && j && j.user && j.user.email) ow = String(process.env.OWNER_EMAIL || process.env.OWNER_EMAILS || '').toLowerCase().split(/[\s,;]+/).filter(Boolean).includes(String(j.user.email).toLowerCase());
+    }
   } catch { return hit || { r: '', ao: false }; }   // Worker unreachable: do not cache the miss
   if (roleMemo.size > 500) roleMemo.clear();
-  const out = { r, ao, t: Date.now() + (r ? 60000 : 15000) };
+  const out = { r, ao, ow, t: Date.now() + (r ? 60000 : 15000) };
   roleMemo.set(tok, out);
   return out;
 }
@@ -351,6 +354,7 @@ const server = createServer(async (req, res) => {
     // Attach local dev header so the admin panel unlocks in desktop browsers
     const headers = new Headers(req.headers);
     headers.delete('x-boa-addons');
+    headers.delete('x-boa-owner');
     headers.delete('x-boa-role');   // only this server may set it (after checking the login with the Worker); never trust a client copy
 // Admin bypass only on your own PC. Never on Render or any public host.
 const onRender = !!process.env.RENDER || process.env.NODE_ENV === 'production';
@@ -464,6 +468,7 @@ if (!onRender) {
       const who = await roleFromToken(req.headers['authorization']);
       if (who.r) request.headers.set('x-boa-role', who.r);
       if (who.ao) request.headers.set('x-boa-addons', '1');
+      if (who.ow) request.headers.set('x-boa-owner', '1');
     }
     const response = await worker.fetch(request, env, ctx);
     const ctype = response.headers.get('content-type') || '';
