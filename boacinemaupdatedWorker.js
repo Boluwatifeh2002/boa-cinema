@@ -1453,7 +1453,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-11.187";
+const APP_VERSION = "2026-12-11.188";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 var OFFHTML='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Boa Cinema</title><style>html,body{margin:0;height:100%;background:#0a0a0a;color:#e4e4e7;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}body{display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}b{display:block;font-size:20px;margin:14px 0 6px}p{margin:0 0 20px;color:#a3a3a8}button{border:0;border-radius:999px;padding:12px 28px;font-weight:800;font-size:15px;background:#e50914;color:#fff}.i{font-size:44px}</style></head><body><div><div class="i">&#128268;</div><b>You are offline</b><p>Boa Cinema needs a connection to open for the first time. Your saved downloads will appear here once the app has opened once.</p><button onclick="location.reload()">Retry</button></div><script>addEventListener("online",function(){location.reload()})</script></body></html>';
@@ -20219,6 +20219,8 @@ $("smclose").onclick = function () {
       };
 
       var ipDraw; // defined below
+      var ipSel = {};          // bulk delete: tapped providers
+      var ipBulkPaint = function () {};
 
       var ipCard = function (p) {
         var types = p.supportedTypes || p.types || p.type || "";
@@ -20234,6 +20236,12 @@ $("smclose").onclick = function () {
 
         var top = h("div", null);
         top.style.cssText = "display:flex;align-items:center;gap:12px;";
+
+        var selBox = h("input"); selBox.type = "checkbox"; selBox.setAttribute("aria-label", "Select " + pname);
+        selBox.style.cssText = "width:22px;height:22px;flex:none;accent-color:#e50914;";
+        selBox.checked = !!ipSel[ipKey(p)];
+        selBox.onchange = function () { if (selBox.checked) ipSel[ipKey(p)] = { id: p.repoId, provider: p.id }; else delete ipSel[ipKey(p)]; ipBulkPaint(); };
+        top.appendChild(selBox);
 
         var ico = h("div", null, String(pname).charAt(0).toUpperCase());
         ico.style.cssText = "width:40px;height:40px;border-radius:12px;background:#1e3a5f;color:#60a5fa;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:18px;flex:none;";
@@ -20335,6 +20343,40 @@ $("smclose").onclick = function () {
       ipSearch.placeholder = "Search providers";
       nuvioListWrap.appendChild(ipSearch);
 
+      // ===== bulk delete =====
+      var bkBar = h("div", null);
+      bkBar.style.cssText = "display:flex;flex-wrap:wrap;gap:8px;margin:10px 0;";
+      var bkAll = h("button", "abtn alt", "Select all"), bkNone = h("button", "abtn alt", "Clear"), bkDel = h("button", "abtn red", "Delete selected (0)");
+      [bkAll, bkNone, bkDel].forEach(function (b) { b.type = "button"; b.style.cssText = "margin:0;padding:10px 16px;border-radius:14px;"; bkBar.appendChild(b); });
+      nuvioListWrap.appendChild(bkBar);
+      var bkCount = function () { return Object.keys(ipSel).length; };
+      ipBulkPaint = function () { bkDel.textContent = "Delete selected (" + bkCount() + ")"; bkDel.disabled = !bkCount(); bkNone.disabled = !bkCount(); };
+      var ipMatches = function () {
+        var q = (ipSearch.value || "").toLowerCase();
+        return providers.filter(function (p) {
+          if (ipHidden[ipKey(p)]) return false;
+          var hay = String(p.name || "") + " " + String(p.description || "") + " " + String(p.id || "");
+          return !q || hay.toLowerCase().indexOf(q) !== -1;
+        });
+      };
+      bkAll.onclick = function () { ipMatches().forEach(function (p) { ipSel[ipKey(p)] = { id: p.repoId, provider: p.id }; }); ipDraw(); };
+      bkNone.onclick = function () { ipSel = {}; ipDraw(); };
+      bkDel.onclick = function () {
+        var items = Object.keys(ipSel).map(function (k) { return ipSel[k]; });
+        if (!items.length) return;
+        confirmThen("Delete " + items.length + " provider" + (items.length === 1 ? "" : "s") + "? You can bring them back with Restore deleted.", function () {
+          bkDel.disabled = true; bkDel.textContent = "Deleting...";
+          adm("/api/admin/plugins", { action: "disable-many", items: items }).then(function (res) {
+            ADM.plugins = res.plugins;
+            Object.keys(ipSel).forEach(function (k) { ipHidden[k] = 1; });
+            ipSel = {};
+            ipDraw();
+            toast(items.length + " deleted");
+          }).catch(function (e) { toast("Couldn't delete: " + e.message); ipBulkPaint(); });
+        });
+      };
+      ipBulkPaint();
+
       var ipList = h("div", null);
       nuvioListWrap.appendChild(ipList);
 
@@ -20355,6 +20397,8 @@ $("smclose").onclick = function () {
           return !q || hay.toLowerCase().indexOf(q) !== -1;
         });
         ipHead.textContent = "PROVIDERS (" + vis.length + ")";
+        bkAll.textContent = q ? "Select all " + matches.length + " found" : "Select all " + matches.length;
+        ipBulkPaint();
         ipList.textContent = "";
         matches.slice(0, ipLimit).forEach(function (p) { ipList.appendChild(ipCard(p)); });
         if (!matches.length) {
@@ -20376,6 +20420,7 @@ $("smclose").onclick = function () {
       };
 
       ipSearch.oninput = function () { ipLimit = 12; ipDraw(); };
+      ipBulkPaint();
       ipMore.onclick = function () { ipLimit += 20; ipDraw(); };
       ipRestore.onclick = function () {
         adm("/api/admin/plugins", { action: "restore", id: "" }).then(function (res) {
@@ -21502,6 +21547,23 @@ async function adminRoute(request, url, env) {
           if (p.id !== id) return p;
           const set = new Set((p.disabled || []).map(String));
           set.add(String(body.provider || ""));
+          return { ...p, disabled: [...set] };
+        });
+      } else if (act === "disable-many") {
+        // bulk delete: body.items = [{ id: repoId, provider: providerId }, ...] in ONE save (KV allows about one write per second per key)
+        const by = new Map();
+        for (const it of (Array.isArray(body.items) ? body.items : []).slice(0, 2000)) {
+          if (!it) continue;
+          const rid = String(it.id || ""), pv = String(it.provider || "");
+          if (!rid || !pv) continue;
+          if (!by.has(rid)) by.set(rid, new Set());
+          by.get(rid).add(pv);
+        }
+        plugins = plugins.map((p) => {
+          const add = by.get(p.id);
+          if (!add) return p;
+          const set = new Set((p.disabled || []).map(String));
+          add.forEach((x) => set.add(x));
           return { ...p, disabled: [...set] };
         });
       } else if (act === "restore") {
