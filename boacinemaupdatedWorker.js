@@ -973,6 +973,7 @@ async function probeHandle(url, env) {
   if (st === 404 || st === 410) return out({ ...base, ok: false, kind: "gone", reason: "The file no longer exists on the host (HTTP " + st + ")." });
   if (st === 429) return out({ ...base, ok: false, kind: "ratelimit", reason: "The host is rate-limiting requests (HTTP 429). Wait a minute or switch server." });
   if (st >= 500) return out({ ...base, ok: false, kind: "hosterr", reason: "The host had a server error (HTTP " + st + ")." });
+  if (st === 426) return out({ ...base, ok: false, kind: "protocol", reason: "The host answered HTTP 426 (Upgrade Required): it only serves this link to its own player or another protocol, not to a plain browser request. Use Open in VLC, Copy Link or another server." });
   if (st >= 400) return out({ ...base, ok: false, kind: "http", reason: "The host answered HTTP " + st + "." });
   if (/text\/html/.test(ct) || /^\s*<(!doctype|html|head|body)/i.test(txt)) return out({ ...base, ok: false, kind: "html", reason: "This link opens a web page, not a video file (it may need a browser, a login or an embedded player)." });
   if (/^#EXTM3U/.test(txt) || /mpegurl/.test(ct)) {
@@ -1454,7 +1455,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-12.198";
+const APP_VERSION = "2026-12-12.199";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 var OFFHTML='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Boa Cinema</title><style>html,body{margin:0;height:100%;background:#0a0a0a;color:#e4e4e7;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}body{display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}b{display:block;font-size:20px;margin:14px 0 6px}p{margin:0 0 20px;color:#a3a3a8}button{border:0;border-radius:999px;padding:12px 28px;font-weight:800;font-size:15px;background:#e50914;color:#fff}.i{font-size:44px}</style></head><body><div><div class="i">&#128268;</div><b>You are offline</b><p>Boa Cinema needs a connection to open for the first time. Your saved downloads will appear here once the app has opened once.</p><button onclick="location.reload()">Retry</button></div><script>addEventListener("online",function(){location.reload()})</script></body></html>';
@@ -5098,14 +5099,18 @@ async function customReadJson(r) {
   return JSON.parse(new TextDecoder().decode(all));
 }
 function customJsonItems(j, c) {
-  const arr = Array.isArray(j) ? j : j && Array.isArray(j.streams) ? j.streams : [];
+  const pick = (o) => (o && typeof o === "object" ? (Array.isArray(o.streams) ? o.streams : Array.isArray(o.sources) ? o.sources : Array.isArray(o.results) ? o.results : null) : null);
+  const arr = Array.isArray(j) ? j : pick(j) || (j && (Array.isArray(j.data) ? j.data : pick(j.data))) || [];
   const out = [], seen = new Set();
-  for (const raw of arr) {
+  for (const raw0 of arr) {
     if (out.length >= CUSTOM_JSON_MAX_ITEMS) break;
-    const x = typeof raw === "string" ? { url: raw } : raw;
-    if (!x || typeof x !== "object" || !customHostOk(String(x.url || ""))) continue;
+    const raw = typeof raw0 === "string" ? { url: raw0 } : raw0;
+    if (!raw || typeof raw !== "object") continue;
+    const u0 = String(raw.url || raw.file || raw.link || raw.src || raw.stream_url || raw.streamUrl || "");
+    const x = Object.assign({}, raw, { url: u0 });
+    if (!customHostOk(u0)) continue;
     if (seen.has(x.url)) continue;
-    const q = x.quality != null ? String(x.quality).slice(0, 20) : "";
+    const q = x.quality != null ? String(x.quality).slice(0, 20) : x.resolution != null ? String(x.resolution).slice(0, 20) : "";
     const head = String(x.title || x.label || x.name || c.label).split("\n")[0].trim();
     const n = normStremio({ name: c.label }, Object.assign({}, x, { title: q && head.indexOf(q) < 0 ? head + " " + q : head }));
     if (!n || n.torrent || !customHostOk(n.url)) continue;
@@ -5116,15 +5121,34 @@ function customJsonItems(j, c) {
   }
   return out;
 }
+// A JSON source may be asleep (Render cold start) or slow: it gets a longer budget than a plain file check and one retry. "unavailable" (timeout / network / 429 / 5xx)
+// is NOT the same as "this title is not hosted": it is never remembered for 30 minutes, only for a minute.
+const CUSTOM_JSON_MS = 12000;
 async function customFetchList(url, ms, c) {
-  try {
-    const r = await fetch(url, { method: "GET", headers: { accept: "application/json", "user-agent": "Mozilla/5.0 (compatible; BoaCinema)" }, redirect: "follow", signal: AbortSignal.timeout(ms) });
-    if (r.status >= 400) { try { if (r.body) await r.body.cancel(); } catch (e) {} return { items: [], error: "HTTP " + r.status }; }
-    const j = await customReadJson(r);
-    if (j == null) return { items: [], error: "answer is bigger than 256 KB" };
-    const items = customJsonItems(j, c);
-    return { items, error: items.length ? "" : "no usable https stream links in the answer" };
-  } catch (e) { return { items: [], error: "no answer, or not valid JSON" }; }
+  const t0 = Date.now();
+  let last = "no answer, or not valid JSON", unavailable = true;
+  for (let a = 0; a < 2; a++) {
+    const left = ms - (Date.now() - t0);
+    if (left < 1500) break;
+    try {
+      const r = await fetch(url, { method: "GET", headers: { accept: "application/json", "user-agent": "Mozilla/5.0 (compatible; BoaCinema)" }, redirect: "follow", signal: AbortSignal.timeout(left) });
+      if (r.status >= 400) {
+        try { if (r.body) await r.body.cancel(); } catch (e) {}
+        last = "HTTP " + r.status;
+        if (r.status === 429 || r.status >= 500) { unavailable = true; await new Promise((z) => setTimeout(z, 700)); continue; }
+        return { items: [], error: last, unavailable: false };          // 404 / 410 / 403 ...: the source answered, this title is not there
+      }
+      const j = await customReadJson(r);
+      if (j == null) return { items: [], error: "answer is bigger than 256 KB", unavailable: false };
+      const items = customJsonItems(j, c);
+      return { items, error: items.length ? "" : "no usable https stream links in the answer", unavailable: false };
+    } catch (e) {
+      last = (e && e.name === "TimeoutError") ? "no answer in time (the source may be waking up)" : "no answer, or not valid JSON";
+      unavailable = !(e instanceof SyntaxError);
+      if (e instanceof SyntaxError) return { items: [], error: "the answer is not valid JSON", unavailable: false };
+    }
+  }
+  return { items: [], error: last, unavailable };
 }
 const coolReq = (url) => scReq("custom-cool|" + url);
 async function customCooling(url) {
@@ -5133,9 +5157,10 @@ async function customCooling(url) {
   try { if (globalThis.caches && caches.default && (await caches.default.match(coolReq(url)))) return true; } catch (e) {}
   return false;
 }
-async function customCoolPut(url) {
-  capSet(CUSTOM_COOL, url, Date.now() + CUSTOM_COOL_MS, 300);
-  try { if (globalThis.caches && caches.default) await caches.default.put(coolReq(url), new Response("1", { headers: { "cache-control": "public, max-age=" + Math.round(CUSTOM_COOL_MS / 1000) } })); } catch (e) {}
+async function customCoolPut(url, ms) {
+  const keep = ms || CUSTOM_COOL_MS;
+  capSet(CUSTOM_COOL, url, Date.now() + keep, 300);
+  try { if (globalThis.caches && caches.default) await caches.default.put(coolReq(url), new Response("1", { headers: { "cache-control": "public, max-age=" + Math.round(keep / 1000) } })); } catch (e) {}
 }
 async function customCoolDrop(url) {
   CUSTOM_COOL.delete(url);
@@ -5163,8 +5188,8 @@ async function customStreams(env, tmdbId, mediaType, season, episode, fresh) {
   const checked = await Promise.all(cands.slice(0, CUSTOM_MAX).map(async (x) => {
     if (!fresh && (await customCooling(x.url))) return null;              // failed recently: skipped
     if (x.c.json) {                                                       // JSON list source: one answer gives several servers
-      const jr = await customFetchList(x.url, CUSTOM_PROBE_MS, x.c);
-      if (!jr.items.length) { await customCoolPut(x.url); return null; }
+      const jr = await customFetchList(x.url, CUSTOM_JSON_MS, x.c);
+      if (!jr.items.length) { await customCoolPut(x.url, jr.unavailable ? 60000 : 0); return null; }
       if (fresh) await customCoolDrop(x.url);
       return jr.items;
     }
@@ -21957,7 +21982,7 @@ async function adminRoute(request, url, env) {
         const url = fillTemplate(tpl, { tmdbId: id, season: Number(body.s) || 1, episode: Number(body.e) || 1 });
         const t0 = Date.now();
         if (it.json) {
-          const jr = await customFetchList(url, CUSTOM_PROBE_MS, it);
+          const jr = await customFetchList(url, CUSTOM_JSON_MS, it);
           return json({ ok: jr.items.length > 0, state: jr.items.length ? "ok" : "bad", ms: Date.now() - t0, url, count: jr.items.length, error2: jr.error, sample: jr.items.slice(0, 3).map((q) => (q.title || "") + (q.quality ? " [" + q.quality + "]" : "")) });
         }
         const st = await customProbe(url, CUSTOM_PROBE_MS);
