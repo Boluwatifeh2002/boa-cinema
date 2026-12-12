@@ -1454,7 +1454,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-12.196";
+const APP_VERSION = "2026-12-12.198";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 var OFFHTML='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Boa Cinema</title><style>html,body{margin:0;height:100%;background:#0a0a0a;color:#e4e4e7;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}body{display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}b{display:block;font-size:20px;margin:14px 0 6px}p{margin:0 0 20px;color:#a3a3a8}button{border:0;border-radius:999px;padding:12px 28px;font-weight:800;font-size:15px;background:#e50914;color:#fff}.i{font-size:44px}</style></head><body><div><div class="i">&#128268;</div><b>You are offline</b><p>Boa Cinema needs a connection to open for the first time. Your saved downloads will appear here once the app has opened once.</p><button onclick="location.reload()">Retry</button></div><script>addEventListener("online",function(){location.reload()})</script></body></html>';
@@ -5437,7 +5437,7 @@ async function providersPayload(env, fresh) {
       const dis = new Set((repo.disabled || []).map(String));
       if (repo.kind === "stremio") {
         const base = repo.base || manifestBase(repo.url);
-        repos[idx] = { id: repo.id, name: repo.name || "Stremio add-on", version: repo.version || "", url: repo.url, providerCount: 1, kind: "stremio", forced: !!repo.forced };
+        repos[idx] = { id: repo.id, enabled: repo.enabled !== false, name: repo.name || "Stremio add-on", version: repo.version || "", url: repo.url, providerCount: 1, kind: "stremio", forced: !!repo.forced };
         providers[idx] = [{ id: "stremio", name: repo.name || "Stremio add-on", description: "Stremio stream endpoint", version: repo.version || "", types: "movie | tv", repoId: repo.id, repoName: repo.name, url: base + "/manifest.json", kind: "stremio", enabled: !dis.has("stremio") }];
         return;
       }
@@ -5445,7 +5445,7 @@ async function providersPayload(env, fresh) {
         const m = await loadManifest(repo.url, 8000, fresh);
         const items = scraperList(m, repo.url);
         const rname = m.name || repo.name || "Repository";
-        repos[idx] = { id: repo.id, name: rname, version: m.version || "1.0.0", url: repo.url, providerCount: items.length, kind: "nuvio", forced: !!repo.forced };
+        repos[idx] = { id: repo.id, enabled: repo.enabled !== false, name: rname, version: m.version || "1.0.0", url: repo.url, providerCount: items.length, kind: "nuvio", forced: !!repo.forced };
         providers[idx] = items.map((p) => {
           const t = p.supportedTypes || p.types;
           const pid = String(p.id || p.name || "");
@@ -5462,7 +5462,7 @@ async function providersPayload(env, fresh) {
           };
         });
       } catch (e) {
-        repos[idx] = { id: repo.id, name: repo.name || "Repository", version: "", url: repo.url, providerCount: 0, error: "Couldn't load the manifest" };
+        repos[idx] = { id: repo.id, enabled: repo.enabled !== false, name: repo.name || "Repository", version: "", url: repo.url, providerCount: 0, error: "Couldn't load the manifest" };
         providers[idx] = [];
       }
     })
@@ -6152,11 +6152,11 @@ body:has(#profiles.open) #nav{display:none}
 /* ---- admin panel: professional layout (admin only) ---- */
 #admin .ahead{flex-wrap:wrap;gap:10px 14px;margin-bottom:14px}
 #admin .abrand{flex:1 1 180px;min-width:0}
-#admin .abrand small{display:block;font-size:11px;font-weight:800;letter-spacing:1.6px;color:#e50914;margin:0 0 2px}
+#admin .abrand small{display:block;font-size:11px;font-weight:800;letter-spacing:1.6px;color:var(--a-acc);margin:0 0 2px}
 #admin .ahead h1{font-size:22px;line-height:1.15}
 #admin .aacct{display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:1 1 100%;order:3}
-#admin .arole{font-size:11px;font-weight:800;letter-spacing:.6px;text-transform:uppercase;color:#fff;background:#e50914;border-radius:999px;padding:4px 10px}
-#admin .aemail{font-size:13px;color:var(--muted);min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1 1 120px}
+#admin .arole{font-size:11px;font-weight:800;letter-spacing:.6px;text-transform:uppercase;color:var(--a-acct);background:var(--a-acc);border-radius:999px;padding:4px 10px}
+#admin .aemail{font-size:13px;color:var(--muted);min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1 1 calc(100% - 110px)}
 #admin .aacct .abtn.mini{padding:8px 14px;font-size:13px;border-radius:999px}
 #admin .atabs{padding:0 0 12px;margin:0 -16px;padding-left:16px;padding-right:16px;border-bottom:1px solid var(--line);margin-bottom:14px;-webkit-mask-image:linear-gradient(90deg,#000 90%,transparent);mask-image:linear-gradient(90deg,#000 90%,transparent)}
 #admin .atab{display:inline-flex;align-items:center;gap:8px;white-space:nowrap;min-height:44px}
@@ -6171,11 +6171,11 @@ body:has(#profiles.open) #nav{display:none}
 #admin .asechead h2{font-size:22px;letter-spacing:-.3px}
 #admin .abtn{min-height:44px}
 #admin .abtn.mini{min-height:36px}
-#admin .ainp:focus,#admin textarea.ainp:focus{outline:2px solid #e50914;outline-offset:1px;border-color:#e50914}
+#admin .ainp:focus,#admin textarea.ainp:focus{outline:2px solid var(--a-acc);outline-offset:1px;border-color:var(--a-acc)}
 #admin .ncard{transition:background .15s,border-color .15s}
-@media (hover:hover){#admin .ncard:hover{background:#1f1f23;border-color:#e50914}#admin .atab:hover{background:#2a2a2e}#admin .atab.on:hover{background:#fff}}
+@media (hover:hover){#admin .ncard:hover{border-color:var(--a-acc)}#admin .atab:hover{filter:brightness(1.25)}}
 @media (min-width:900px){
-  html #admin{max-width:none;margin:0;width:auto;background:#0a0a0b;padding-left:max(28px,calc((100vw - 1180px)/2));padding-right:max(28px,calc((100vw - 1180px)/2));padding-top:28px;padding-bottom:80px}
+  html #admin{max-width:none;margin:0;width:auto;background:var(--bg);padding-left:max(28px,calc((100vw - 1180px)/2));padding-right:max(28px,calc((100vw - 1180px)/2));padding-top:28px;padding-bottom:80px}
   #admin.open{display:grid;grid-template-columns:240px minmax(0,1fr);column-gap:36px;align-content:start;grid-auto-rows:min-content}
   #admin>*{grid-column:2}
   #admin>.atabs{grid-column:1;grid-row:1/span 60;position:sticky;top:0;align-self:start;display:flex;flex-direction:column;gap:4px;overflow:visible;margin:0;padding:0;border:0;-webkit-mask-image:none;mask-image:none;background:transparent}
@@ -6185,12 +6185,63 @@ body:has(#profiles.open) #nav{display:none}
   #admin .aacct{flex:0 1 auto;order:0;flex-wrap:nowrap}
   #admin .aemail{flex:0 1 220px}
   #admin .atab{flex:none;width:100%;justify-content:flex-start;border-radius:12px;background:transparent;border:0;padding:12px 14px;font-size:15px;color:#d4d4d8}
-  #admin .atab.on,#admin .atab[aria-current=page]{background:rgba(229,9,20,.14);color:#fff;box-shadow:inset 3px 0 0 #e50914}
-  #admin .atab.on:hover{background:rgba(229,9,20,.2)}
+  #admin .atab.on,#admin .atab[aria-current=page]{background:var(--a-accsoft);color:var(--a-text);box-shadow:inset 3px 0 0 var(--a-acc)}
   #admin .atic{width:20px;height:20px}#admin .atic svg{width:20px;height:20px}
   #admin .asback{display:none}
   #admin .stats{grid-template-columns:repeat(4,1fr)}
   #admin .ncards{grid-template-columns:repeat(2,1fr)}
+  #admin .thgrid{grid-template-columns:repeat(3,1fr)}
+}
+/* header buttons */
+#admin .aacct .abtn.mini{display:inline-flex;align-items:center;justify-content:center;gap:7px;flex:1 1 40%;white-space:nowrap;height:38px;min-height:38px;padding:0 16px;margin:0;font-size:13px;font-weight:700;border-radius:999px;background:transparent;color:var(--a-text);border:1px solid var(--line);transition:border-color .15s,background .15s}
+#admin .aacct .abtn.mini svg{width:16px;height:16px;flex:none}
+#admin .aacct .abtn.avsite:hover{border-color:var(--a-acc);background:var(--a-accsoft)}
+#admin .aacct .abtn.asout{background:rgba(239,68,68,.1);border-color:rgba(239,68,68,.4);color:#ff8a93}
+#admin .aacct .abtn.asout:hover{background:rgba(239,68,68,.2);border-color:#ef4444}
+/* appearance templates: every admin color comes from these variables (default = Midnight, same look as before) */
+#admin{--a-acc:#e50914;--a-accsoft:rgba(229,9,20,.14);--a-acct:#fff;--a-inp:#111;--a-btn:#2a2a2d;--a-chip:#1c1c1f;--a-text:#fff;--a-text2:#d4d4d8;--a-pri:#fff;--a-prit:#000;--a-stat1:#1c1c20;--a-stat2:#141416;color:var(--a-text)}
+#admin.th-ocean{--bg:#0a1220;--card:#111b2e;--line:#22304a;--muted:#8fa0bd;--a-acc:#3b82f6;--a-accsoft:rgba(59,130,246,.18);--a-inp:#0b1424;--a-btn:#1b2942;--a-chip:#142036;--a-text2:#cbd5e1;--a-stat1:#15233a;--a-stat2:#0f1a2d}
+#admin.th-emerald{--bg:#08110d;--card:#101c16;--line:#1f3a2c;--muted:#8fb3a0;--a-acc:#10b981;--a-accsoft:rgba(16,185,129,.16);--a-acct:#04120b;--a-inp:#0a140f;--a-btn:#1a2e23;--a-chip:#13231a;--a-text2:#cfe6da;--a-stat1:#14261c;--a-stat2:#0e1a14}
+#admin.th-violet{--bg:#0d0a16;--card:#17122a;--line:#2c2347;--muted:#a39bc4;--a-acc:#8b5cf6;--a-accsoft:rgba(139,92,246,.2);--a-inp:#0f0b1c;--a-btn:#261e42;--a-chip:#1c1632;--a-text2:#ddd6fe;--a-stat1:#1d1736;--a-stat2:#140f26}
+#admin.th-gold{--bg:#0c0c0d;--card:#18181a;--line:#2e2e32;--muted:#a1a1aa;--a-acc:#f59e0b;--a-accsoft:rgba(245,158,11,.16);--a-acct:#1a1000;--a-inp:#111113;--a-btn:#27272a;--a-chip:#1f1f22}
+#admin.th-contrast{--bg:#000;--card:#0d0d0d;--line:#6b6b6b;--muted:#d4d4d4;--a-acc:#facc15;--a-accsoft:rgba(250,204,21,.2);--a-acct:#000;--a-inp:#000;--a-btn:#1f1f1f;--a-chip:#141414;--a-text2:#fff;--a-stat1:#0d0d0d;--a-stat2:#000}
+#admin{background:var(--bg)}
+#admin .ainp{background:var(--a-inp);color:var(--a-text)}
+#admin .abtn{background:var(--a-pri);color:var(--a-prit)}
+#admin .abtn.alt{background:var(--a-btn);color:var(--a-text)}
+#admin .abtn.red{background:#3a1216;color:#ff8a93}
+#admin .atab{background:var(--a-chip);color:var(--a-text2);border:1px solid var(--line)}
+#admin .atab.on,#admin .atab[aria-current=page]{background:var(--a-pri);color:var(--a-prit);box-shadow:0 0 0 2px var(--a-acc)}
+#admin .stat{background:linear-gradient(160deg,var(--a-stat1),var(--a-stat2));border-color:var(--line)}
+#admin .stat svg{color:var(--a-acc)}
+#admin .ncard{color:var(--a-text)}
+#admin .ncard i{color:var(--a-acc)}
+#admin .asechead h2,#admin .acard h3{color:var(--a-text)}
+#admin .thgrid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin:0 0 4px}
+#admin .thcard{display:block;text-align:left;background:var(--a-inp);border:2px solid var(--line);border-radius:16px;padding:10px;color:var(--a-text);font:inherit;transition:border-color .15s,box-shadow .15s}
+#admin .thcard.on{border-color:var(--a-acc);box-shadow:0 0 0 3px var(--a-accsoft)}
+#admin .thcard b{display:block;font-size:15px}
+#admin .thcard span{display:block;margin-top:2px;font-size:12px;line-height:1.35;color:var(--muted)}
+#admin .thsw{position:relative;height:62px;border-radius:10px;margin:0 0 10px;overflow:hidden;border:1px solid rgba(255,255,255,.12)}
+#admin .thsw i{position:absolute;display:block}
+#admin .thsw i:nth-child(1){left:10px;right:10px;top:10px;height:24px;border-radius:8px}
+#admin .thsw i:nth-child(2){left:10px;width:46%;bottom:9px;height:9px;border-radius:99px}
+#admin .thseg{display:flex;gap:8px;margin:0 0 10px}
+#admin .thseg .abtn{flex:1;margin:0}
+#admin .thseg .abtn.on{box-shadow:0 0 0 2px var(--a-acc)}
+/* spacing: compact */
+#admin.dn-compact .acard{padding:12px;margin-bottom:10px;border-radius:14px}
+#admin.dn-compact .arow{padding:7px 0}
+#admin.dn-compact .abtn{min-height:38px;padding:8px 16px}
+#admin.dn-compact .abtn.mini{min-height:32px}
+#admin.dn-compact .ainp{padding:9px 12px;margin-bottom:8px}
+#admin.dn-compact .stat{padding:10px}
+#admin.dn-compact .ncard{padding:10px 36px 10px 14px}
+#admin.dn-compact .asechead{padding-bottom:8px;margin-bottom:10px}
+@media (min-width:900px){
+  #admin .atab{background:transparent;border:0}
+  #admin .aacct .abtn.mini{flex:none}
+  #admin .atab.on,#admin .atab[aria-current=page]{background:var(--a-accsoft);color:var(--a-text);box-shadow:inset 3px 0 0 var(--a-acc)}
 }
 .sbanner{margin:0 0 12px;padding:12px 14px;border-radius:14px;background:#14291c;border:1px solid #16a34a;color:#d1fae5;font-size:14px;line-height:1.4}
 .sbanner.warn{background:#2b2108;border-color:#f59e0b;color:#fde68a}
@@ -19174,8 +19225,9 @@ $("smclose").onclick = function () {
     toast("This account is not an admin. Ask the owner to add your email.");
   }
   function openAdmin() {
+    applyAdmLook();
     ADM_TAB = IS_OWNER ? "ov" : "ad";
-    try { var lt = localStorage.getItem("boa_admtab"); if (lt && (IS_OWNER ? /^(ov|ad|pl|cs|ads|nt|live|int)$/ : /^(ad|pl)$/).test(lt)) ADM_TAB = lt; } catch (e) {}
+    try { var lt = localStorage.getItem("boa_admtab"); if (lt && (IS_OWNER ? /^(ov|ad|pl|cs|ads|nt|live|int|look)$/ : /^(ad|pl|look)$/).test(lt)) ADM_TAB = lt; } catch (e) {}
     if (ADMIN_PAGE) { try { document.title = "Boa Cinema Admin"; } catch (e) {} }
     // the intro "Boa" wordmark / header brand never float over the owner panel
     document.documentElement.classList.add("adm-on");
@@ -19206,8 +19258,27 @@ $("smclose").onclick = function () {
     ads: "M3 11v2a1 1 0 0 0 1 1h3l7 4V6L7 10H4a1 1 0 0 0-1 1zM18 8a5 5 0 0 1 0 8",
     nt: "M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0",
     live: "M3 7h18v12H3zM8 3l4 4 4-4",
-    int: "M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"
+    int: "M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6",
+    look: "M12 3a9 9 0 1 0 0 18c1.1 0 2-.9 2-2 0-.5-.2-.9-.5-1.3-.3-.4-.5-.8-.5-1.2 0-1.1.9-2 2-2h2.3A3.2 3.2 0 0 0 21 11c0-4.4-4-8-9-8zM7.5 11.5h.01M10.5 7.5h.01M15 7.5h.01"
   };
+  // ---- Appearance templates (this device only; admin panel only) ----
+  var ADM_THEMES = [
+    { id: "midnight", name: "Midnight", desc: "Black with Boa red. The default.", bg: "#0a0a0b", card: "#1a1a1d", acc: "#e50914" },
+    { id: "ocean", name: "Ocean", desc: "Deep navy with a clear blue accent.", bg: "#0a1220", card: "#111b2e", acc: "#3b82f6" },
+    { id: "emerald", name: "Emerald", desc: "Calm dark green, easy on the eyes.", bg: "#08110d", card: "#101c16", acc: "#10b981" },
+    { id: "violet", name: "Violet", desc: "Rich purple, modern and soft.", bg: "#0d0a16", card: "#17122a", acc: "#8b5cf6" },
+    { id: "gold", name: "Graphite Gold", desc: "Charcoal with a premium gold accent.", bg: "#0c0c0d", card: "#18181a", acc: "#f59e0b" },
+    { id: "contrast", name: "High contrast", desc: "Pure black, bright lines, easiest to read.", bg: "#000000", card: "#0d0d0d", acc: "#facc15" }
+  ];
+  function admThemeGet() { var t = ""; try { t = localStorage.getItem("boa_admth") || ""; } catch (e) {} for (var i = 0; i < ADM_THEMES.length; i++) if (ADM_THEMES[i].id === t) return t; return "midnight"; }
+  function admDensGet() { var d = ""; try { d = localStorage.getItem("boa_admdn") || ""; } catch (e) {} return d === "compact" ? "compact" : "comfortable"; }
+  function applyAdmLook() {
+    var b = $("admin"); if (!b) return;
+    ADM_THEMES.forEach(function (x) { b.classList.remove("th-" + x.id); });
+    b.classList.remove("dn-compact");
+    b.classList.add("th-" + admThemeGet());
+    if (admDensGet() === "compact") b.classList.add("dn-compact");
+  }
   function renderAdmin(reload) {
     var box = $("admin");
     box.textContent = "";
@@ -19238,14 +19309,15 @@ $("smclose").onclick = function () {
     var who = h("div", "aacct");
     who.appendChild(h("span", "arole", IS_OWNER ? "Owner" : "Add-ons admin"));
     if (ACC && ACC.email) who.appendChild(h("span", "aemail", String(ACC.email)));
-    var vsite = h("button", "abtn alt mini", "View site"); vsite.type = "button";
+    var vsite = h("button", "abtn alt mini avsite"); vsite.type = "button";
+    vsite.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3h7v7M21 3l-9 9M10 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5"/></svg><span>View site</span>';
     vsite.onclick = function () { if (ADMIN_PAGE) { try { location.href = "/"; } catch (e) { closeAdmin(); } } else closeAdmin(); };
     who.appendChild(vsite);
-    if (ACC) { var sout = h("button", "abtn alt mini", "Sign out"); sout.type = "button"; sout.onclick = function () { acctDrop(false); }; who.appendChild(sout); }
+    if (ACC) { var sout = h("button", "abtn alt mini asout"); sout.type = "button"; sout.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></svg><span>Sign out</span>'; sout.onclick = function () { acctDrop(false); }; who.appendChild(sout); }
     head.appendChild(who);
     box.appendChild(head);
     var tabBar = h("div", "atabs");
-    (IS_OWNER ? [["ov", "Overview"], ["ad", "Add-ons"], ["pl", "Plugins"], ["cs", "Custom Sources"], ["ads", "Ads"], ["nt", "Notices"], ["live", "Live TV"], ["int", "Integrations"]] : [["ad", "Add-ons"], ["pl", "Plugins"]]).forEach(function (t) {
+    (IS_OWNER ? [["ov", "Overview"], ["ad", "Add-ons"], ["pl", "Plugins"], ["cs", "Custom Sources"], ["ads", "Ads"], ["nt", "Notices"], ["live", "Live TV"], ["int", "Integrations"], ["look", "Appearance"]] : [["ad", "Add-ons"], ["pl", "Plugins"], ["look", "Appearance"]]).forEach(function (t) {
       var b = h("button", "atab" + (ADM_TAB === t[0] ? " on" : ""));
       var ic = h("i", "atic"); ic.setAttribute("aria-hidden", "true");
       ic.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="' + (ADM_ICON[t[0]] || ADM_ICON.ov) + '"/></svg>';
@@ -19333,7 +19405,7 @@ $("smclose").onclick = function () {
       ["M12 6v6l4 2M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20", "lastVisit", "Last Visit", "most recent"]
     ].forEach(function (c) {
       var card = h("div", "stat");
-      card.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="#e50914" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="' + c[0] + '"/></svg>';
+      card.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="' + c[0] + '"/></svg>';
       var val = h("b", null, "");
       card.appendChild(val);
       card.appendChild(h("span", null, c[2]));
@@ -19354,14 +19426,14 @@ $("smclose").onclick = function () {
       var W = 320, H = 90, mx = Math.max.apply(null, vals.concat([1]));
       var step = W / Math.max(1, vals.length - 1);
       var pts = vals.map(function (v, i) { return (i * step).toFixed(1) + "," + (H - 8 - (v / mx) * (H - 20)).toFixed(1); });
-      return '<svg viewBox="0 0 ' + W + " " + H + '" preserveAspectRatio="none" style="width:100%;height:90px;display:block"><defs><linearGradient id="ag" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#e50914" stop-opacity=".45"/><stop offset="1" stop-color="#e50914" stop-opacity="0"/></linearGradient></defs><polygon points="0,' + H + " " + pts.join(" ") + " " + W + "," + H + '" fill="url(#ag)"/><polyline points="' + pts.join(" ") + '" fill="none" stroke="#e50914" stroke-width="2" stroke-linejoin="round"/></svg>';
+      return '<svg viewBox="0 0 ' + W + " " + H + '" preserveAspectRatio="none" style="width:100%;height:90px;display:block;color:var(--a-acc,#e50914)"><defs><linearGradient id="ag" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="currentColor" stop-opacity=".45"/><stop offset="1" stop-color="currentColor" stop-opacity="0"/></linearGradient></defs><polygon points="0,' + H + " " + pts.join(" ") + " " + W + "," + H + '" fill="url(#ag)"/><polyline points="' + pts.join(" ") + '" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>';
     }
     function barsSvg(vals) {
       var W = 320, H = 90, mx = Math.max.apply(null, vals.concat([1])), bw = W / vals.length;
-      var out = '<svg viewBox="0 0 ' + W + " " + H + '" preserveAspectRatio="none" style="width:100%;height:90px;display:block">';
+      var out = '<svg viewBox="0 0 ' + W + " " + H + '" preserveAspectRatio="none" style="width:100%;height:90px;display:block;color:var(--a-acc,#e50914)">';
       vals.forEach(function (v, i) {
         var bh = Math.max(2, (v / mx) * (H - 22));
-        out += '<rect x="' + (i * bw + 6).toFixed(1) + '" y="' + (H - 6 - bh).toFixed(1) + '" width="' + (bw - 12).toFixed(1) + '" height="' + bh.toFixed(1) + '" rx="5" fill="#e50914" fill-opacity="' + (i === vals.length - 1 ? "1" : ".55") + '"/>';
+        out += '<rect x="' + (i * bw + 6).toFixed(1) + '" y="' + (H - 6 - bh).toFixed(1) + '" width="' + (bw - 12).toFixed(1) + '" height="' + bh.toFixed(1) + '" rx="5" fill="currentColor" fill-opacity="' + (i === vals.length - 1 ? "1" : ".55") + '"/>';
       });
       return out + "</svg>";
     }
@@ -19438,7 +19510,7 @@ $("smclose").onclick = function () {
     c2.appendChild(ni);
     var priB = h("button", "abtn alt", "");
     var priOn = !!ADM.noticePri;
-    function paintPri() { priB.textContent = "Priority: " + (priOn ? "ON (cannot be dismissed)" : "OFF"); priB.style.background = priOn ? "#e50914" : ""; priB.style.color = priOn ? "#fff" : ""; }
+    function paintPri() { priB.textContent = "Priority: " + (priOn ? "ON (cannot be dismissed)" : "OFF"); priB.style.background = priOn ? "var(--a-acc,#e50914)" : ""; priB.style.color = priOn ? "#fff" : ""; }
     paintPri();
     priB.onclick = function () { priOn = !priOn; paintPri(); };
     c2.appendChild(priB);
@@ -20086,7 +20158,7 @@ $("smclose").onclick = function () {
       function paintP() { pb.forEach(function (x) { x[1].className = x[0] === pri ? "on" : ""; x[1].setAttribute("aria-pressed", x[0] === pri ? "true" : "false"); }); }
       paintP();
       var tg2 = h("button", "abtn alt", ""); tg2.type = "button";
-      function paintO() { tg2.textContent = "Show on home page: " + (on ? "ON" : "OFF"); tg2.style.background = on ? "#e50914" : ""; tg2.style.color = on ? "#fff" : ""; tg2.setAttribute("aria-pressed", on ? "true" : "false"); }
+      function paintO() { tg2.textContent = "Show on home page: " + (on ? "ON" : "OFF"); tg2.style.background = on ? "var(--a-acc,#e50914)" : ""; tg2.style.color = on ? "#fff" : ""; tg2.setAttribute("aria-pressed", on ? "true" : "false"); }
       paintO(); tg2.onclick = function () { on = !on; paintO(); };
       var sv = h("button", "abtn", edit && edit.id ? "Save changes" : "Add notice"); sv.type = "button";
       sv.onclick = function () {
@@ -20160,7 +20232,7 @@ $("smclose").onclick = function () {
       var fO = inp("Order (0 = first)", edit && edit.order, "number");
       var on = !edit || edit.on !== false;
       var tg = h("button", "abtn alt", ""); tg.type = "button";
-      function paintO() { tg.textContent = "Visible on Live TV page: " + (on ? "ON" : "OFF"); tg.style.background = on ? "#e50914" : ""; tg.style.color = on ? "#fff" : ""; tg.setAttribute("aria-pressed", on ? "true" : "false"); }
+      function paintO() { tg.textContent = "Visible on Live TV page: " + (on ? "ON" : "OFF"); tg.style.background = on ? "var(--a-acc,#e50914)" : ""; tg.style.color = on ? "#fff" : ""; tg.setAttribute("aria-pressed", on ? "true" : "false"); }
       paintO(); tg.onclick = function () { on = !on; paintO(); };
       var sv = h("button", "abtn", edit && edit.id ? "Save changes" : "Add to Live TV"); sv.type = "button";
       sv.onclick = function () {
@@ -20264,7 +20336,7 @@ $("smclose").onclick = function () {
       paintJ(); jt.onclick = function () { jn = !jn; paintJ(); };
       var on = !!(edit && edit.enabled);
       var tg = h("button", "abtn alt", ""); tg.type = "button";
-      function paintO() { tg.textContent = "Enabled: " + (on ? "ON" : "OFF"); tg.style.background = on ? "#e50914" : ""; tg.style.color = on ? "#fff" : ""; tg.setAttribute("aria-pressed", on ? "true" : "false"); }
+      function paintO() { tg.textContent = "Enabled: " + (on ? "ON" : "OFF"); tg.style.background = on ? "var(--a-acc,#e50914)" : ""; tg.style.color = on ? "#fff" : ""; tg.setAttribute("aria-pressed", on ? "true" : "false"); }
       paintO(); tg.onclick = function () { on = !on; paintO(); };
       function itemNow() { return { id: edit && edit.id, label: fL.value, type: fT.value, movieUrlTemplate: fM.value, tvUrlTemplate: fV.value, qualityHint: fQ.value, onlyIds: fO.value, json: jn, enabled: on }; }
       var sv = h("button", "abtn", isNew ? "Add source" : "Save changes"); sv.type = "button";
@@ -20326,6 +20398,43 @@ $("smclose").onclick = function () {
     }
     if (IS_OWNER) drawCs();
 
+    var secLk = mkSection("look", "Appearance");
+    (function () {
+      var B = secLk.body;
+      function draw() {
+        B.textContent = "";
+        var c = h("div", "acard");
+        c.appendChild(h("h3", null, "Theme"));
+        c.appendChild(h("p", null, "Pick a look for this admin panel. It is saved on this device only and never changes the public site."));
+        var g = h("div", "thgrid");
+        ADM_THEMES.forEach(function (t) {
+          var on = admThemeGet() === t.id;
+          var b = h("button", "thcard" + (on ? " on" : "")); b.type = "button"; b.setAttribute("aria-pressed", on ? "true" : "false");
+          var sw = h("div", "thsw"); sw.style.background = t.bg;
+          var i1 = h("i"), i2 = h("i"); i1.style.background = t.card; i2.style.background = t.acc; sw.appendChild(i1); sw.appendChild(i2);
+          b.appendChild(sw); b.appendChild(h("b", null, t.name + (on ? "  \u2713" : ""))); b.appendChild(h("span", null, t.desc));
+          b.onclick = function () { try { localStorage.setItem("boa_admth", t.id); } catch (e) {} applyAdmLook(); draw(); secLk.say("Theme: " + t.name); };
+          g.appendChild(b);
+        });
+        c.appendChild(g); B.appendChild(c);
+        var d = h("div", "acard");
+        d.appendChild(h("h3", null, "Spacing"));
+        d.appendChild(h("p", null, "Compact fits more on the screen. Comfortable has bigger touch targets."));
+        var row = h("div", "thseg");
+        [["comfortable", "Comfortable"], ["compact", "Compact"]].forEach(function (o) {
+          var b = h("button", "abtn alt" + (admDensGet() === o[0] ? " on" : ""), o[1]); b.type = "button";
+          b.onclick = function () { try { localStorage.setItem("boa_admdn", o[0]); } catch (e) {} applyAdmLook(); draw(); secLk.say("Spacing: " + o[1]); };
+          row.appendChild(b);
+        });
+        d.appendChild(row);
+        var rs = h("button", "abtn alt", "Reset to default"); rs.type = "button";
+        rs.onclick = function () { try { localStorage.removeItem("boa_admth"); localStorage.removeItem("boa_admdn"); } catch (e) {} applyAdmLook(); draw(); secLk.say("Appearance reset"); };
+        d.appendChild(rs);
+        B.appendChild(d);
+      }
+      draw();
+    })();
+
     var secPl = mkSection("pl", "Plugins");
     function drawPl() {
       var put = function (t, el) { secPl.body.appendChild(el); }, toast = function (m) { secPl.say(m); };
@@ -20343,6 +20452,23 @@ $("smclose").onclick = function () {
       var repos = data.repos || [];
       var providers = data.providers || [];
 
+      // master switch: pause every repository to test Custom Sources on their own
+      if (repos.length) {
+        var allOff = repos.every(function (r) { return r.enabled === false; });
+        var mCard = h("div", "arow");
+        mCard.style.cssText = "flex-direction:column;align-items:stretch;gap:8px;padding:14px;background:#18181b;border:1px solid " + (allOff ? "#f59e0b" : "#27272a") + ";border-radius:12px;margin-bottom:10px;";
+        mCard.appendChild(h("b", null, allOff ? "All plugin providers are PAUSED" : "Plugin providers are ON"));
+        mCard.appendChild(h("div", "note", allOff ? "Only your Custom Sources are used right now. Open a movie to test them alone, then resume." : "Pause them all to test your Custom Sources on their own. Your settings below are kept."));
+        var mBtn = h("button", "abtn" + (allOff ? "" : " alt"), allOff ? "Resume all providers" : "Pause all providers"); mBtn.type = "button"; mBtn.style.margin = "0";
+        mBtn.onclick = function () {
+          mBtn.disabled = true;
+          adm("/api/admin/plugins", { action: "repos-enabled", enabled: allOff }).then(function (res) {
+            ADM.plugins = res.plugins; drawPl(); toast(allOff ? "Providers resumed" : "Providers paused. Open a movie and tap Refresh to test.");
+          }).catch(function (e) { mBtn.disabled = false; toast("Couldn't change: " + e.message); });
+        };
+        mCard.appendChild(mBtn);
+        nuvioListWrap.appendChild(mCard);
+      }
       // 1. Render Repositories Cards
       repos.forEach(function(repo) {
         var card = h("div", "arow");
@@ -20364,7 +20490,18 @@ $("smclose").onclick = function () {
             }).catch(function (e) { toast("Couldn't remove: " + e.message); });
           });
         };
-        topRow.appendChild(rmBtn);
+        var rOff = repo.enabled === false;
+        var rtBtn = h("button", "abtn alt", rOff ? "Turn on" : "Turn off"); rtBtn.type = "button";
+        rtBtn.onclick = function () {
+          rtBtn.disabled = true;
+          adm("/api/admin/plugins", { action: "repo-enabled", id: repo.id, enabled: rOff }).then(function (res) {
+            ADM.plugins = res.plugins; drawPl(); toast((repo.name || "Repository") + (rOff ? " turned on" : " turned off"));
+          }).catch(function (e) { rtBtn.disabled = false; toast("Couldn't change: " + e.message); });
+        };
+        var rGrp = h("div"); rGrp.style.cssText = "display:flex;gap:8px;align-items:center;flex:none";
+        rGrp.appendChild(rtBtn); rGrp.appendChild(rmBtn);
+        topRow.appendChild(rGrp);
+        if (rOff) card.style.opacity = ".65";
         card.appendChild(topRow);
 
         var verEl = h("div", null, "Version " + (repo.version || "1.0.0"));
@@ -20427,6 +20564,7 @@ $("smclose").onclick = function () {
         var repoLabel = p.repoName || repoNames[p.repoId] || repoNames[p.repo] || "";
         if (!repoLabel && typeof p.repo === "string") repoLabel = p.repo;
         var pname = p.name || p.title || p.id || "Provider";
+        var isOff = !!ipHidden[ipKey(p)];
 
         var row = h("div", null);
         row.style.cssText = "display:flex;flex-direction:column;align-items:stretch;gap:10px;padding:14px;background:#18181b;border:1px solid #27272a;border-radius:16px;margin-bottom:12px;";
@@ -20435,7 +20573,7 @@ $("smclose").onclick = function () {
         top.style.cssText = "display:flex;align-items:center;gap:12px;";
 
         var selBox = h("input"); selBox.type = "checkbox"; selBox.setAttribute("aria-label", "Select " + pname);
-        selBox.style.cssText = "width:22px;height:22px;flex:none;accent-color:#e50914;";
+        selBox.style.cssText = "width:22px;height:22px;flex:none;accent-color:var(--a-acc,#e50914);";
         selBox.checked = !!ipSel[ipKey(p)];
         selBox.onchange = function () { if (selBox.checked) ipSel[ipKey(p)] = { id: p.repoId, provider: p.id }; else delete ipSel[ipKey(p)]; ipBulkPaint(); };
         top.appendChild(selBox);
@@ -20459,6 +20597,10 @@ $("smclose").onclick = function () {
 
         var chips = h("div", null);
         chips.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;";
+        var stChip = ipChip(isOff ? "OFF" : "ON");
+        stChip.style.background = isOff ? "#3a1216" : "#14291c"; stChip.style.color = isOff ? "#ff8a93" : "#86efac";
+        chips.appendChild(stChip);
+        if (isOff) row.style.opacity = ".6";
         if (types) chips.appendChild(ipChip(types));
         if (ver) chips.appendChild(ipChip(ver));
         row.appendChild(chips);
@@ -20500,24 +20642,18 @@ $("smclose").onclick = function () {
         };
         btns.appendChild(tb);
 
-        var del = h("button", "abtn red", "Delete");
-        del.style.cssText = "margin:0;padding:12px 18px;border-radius:14px;";
-        var armed = false;
-        del.onclick = function () {
-          if (!armed) {
-            armed = true;
-            del.textContent = "Tap again to delete";
-            setTimeout(function () { armed = false; del.textContent = "Delete"; }, 3000);
-            return;
-          }
-          adm("/api/admin/plugins", { action: "disable", id: p.repoId, provider: p.id }).then(function (res) {
+        var tgl = h("button", "abtn alt", isOff ? "Turn on" : "Turn off"); tgl.type = "button";
+        tgl.style.cssText = "margin:0;padding:12px 18px;border-radius:14px;min-width:96px;" + (isOff ? "background:#16a34a;color:#fff;" : "background:#3a1216;color:#ff8a93;");
+        tgl.onclick = function () {
+          tgl.disabled = true;
+          adm("/api/admin/plugins", { action: isOff ? "enable" : "disable", id: p.repoId, provider: p.id }).then(function (res) {
             ADM.plugins = res.plugins;
-            ipHidden[ipKey(p)] = 1;
+            if (isOff) delete ipHidden[ipKey(p)]; else ipHidden[ipKey(p)] = 1;
             ipDraw();
-            toast(pname + " deleted");
-          }).catch(function (e) { toast("Couldn't delete: " + e.message); });
+            toast(pname + (isOff ? " turned on" : " turned off") + ". Open a title and tap Refresh to test.");
+          }).catch(function (e) { tgl.disabled = false; toast("Couldn't change: " + e.message); });
         };
-        btns.appendChild(del);
+        btns.appendChild(tgl);
 
         row.appendChild(btns);
         return row;
@@ -20534,7 +20670,7 @@ $("smclose").onclick = function () {
       ipBar.appendChild(ipRefresh);
       nuvioListWrap.appendChild(ipBar);
 
-      nuvioListWrap.appendChild(h("div", "note", "Found in the repositories you installed. For development only. Your licensed providers are listed separately below."));
+      nuvioListWrap.appendChild(h("div", "note", "Found in the repositories you installed. Turn a provider off to stop it being used, and back on any time. Your licensed providers are listed separately below."));
 
       var ipSearch = h("input", "ainp");
       ipSearch.placeholder = "Search providers";
@@ -20543,35 +20679,37 @@ $("smclose").onclick = function () {
       // ===== bulk delete =====
       var bkBar = h("div", null);
       bkBar.style.cssText = "display:flex;flex-wrap:wrap;gap:8px;margin:10px 0;";
-      var bkAll = h("button", "abtn alt", "Select all"), bkNone = h("button", "abtn alt", "Clear"), bkDel = h("button", "abtn red", "Delete selected (0)");
-      [bkAll, bkNone, bkDel].forEach(function (b) { b.type = "button"; b.style.cssText = "margin:0;padding:10px 16px;border-radius:14px;"; bkBar.appendChild(b); });
+      var bkAll = h("button", "abtn alt", "Select all"), bkNone = h("button", "abtn alt", "Clear"), bkDel = h("button", "abtn red", "Turn off selected (0)"), bkOn = h("button", "abtn alt", "Turn on selected (0)");
+      [bkAll, bkNone, bkDel, bkOn].forEach(function (b) { b.type = "button"; b.style.cssText = "margin:0;padding:10px 16px;border-radius:14px;"; bkBar.appendChild(b); });
       nuvioListWrap.appendChild(bkBar);
       var bkCount = function () { return Object.keys(ipSel).length; };
-      ipBulkPaint = function () { bkDel.textContent = "Delete selected (" + bkCount() + ")"; bkDel.disabled = !bkCount(); bkNone.disabled = !bkCount(); };
+      ipBulkPaint = function () { bkDel.textContent = "Turn off selected (" + bkCount() + ")"; bkOn.textContent = "Turn on selected (" + bkCount() + ")"; bkDel.disabled = !bkCount(); bkOn.disabled = !bkCount(); bkNone.disabled = !bkCount(); };
       var ipMatches = function () {
         var q = (ipSearch.value || "").toLowerCase();
         return providers.filter(function (p) {
-          if (ipHidden[ipKey(p)]) return false;
           var hay = String(p.name || "") + " " + String(p.description || "") + " " + String(p.id || "");
           return !q || hay.toLowerCase().indexOf(q) !== -1;
         });
       };
       bkAll.onclick = function () { ipMatches().forEach(function (p) { ipSel[ipKey(p)] = { id: p.repoId, provider: p.id }; }); ipDraw(); };
       bkNone.onclick = function () { ipSel = {}; ipDraw(); };
-      bkDel.onclick = function () {
+      function bkRun(turnOn) {
         var items = Object.keys(ipSel).map(function (k) { return ipSel[k]; });
         if (!items.length) return;
-        confirmThen("Delete " + items.length + " provider" + (items.length === 1 ? "" : "s") + "? You can bring them back with Restore deleted.", function () {
-          bkDel.disabled = true; bkDel.textContent = "Deleting...";
-          adm("/api/admin/plugins", { action: "disable-many", items: items }).then(function (res) {
+        var go = function () {
+          bkDel.disabled = true; bkOn.disabled = true;
+          adm("/api/admin/plugins", { action: "set-many", items: items, enabled: turnOn }).then(function (res) {
             ADM.plugins = res.plugins;
-            Object.keys(ipSel).forEach(function (k) { ipHidden[k] = 1; });
+            Object.keys(ipSel).forEach(function (k) { if (turnOn) delete ipHidden[k]; else ipHidden[k] = 1; });
             ipSel = {};
             ipDraw();
-            toast(items.length + " deleted");
-          }).catch(function (e) { toast("Couldn't delete: " + e.message); ipBulkPaint(); });
-        });
-      };
+            toast(items.length + (turnOn ? " turned on" : " turned off") + ". Open a title and tap Refresh to test.");
+          }).catch(function (e) { toast("Couldn't change: " + e.message); ipBulkPaint(); });
+        };
+        if (turnOn) go(); else confirmThen("Turn off " + items.length + " provider" + (items.length === 1 ? "" : "s") + "? You can turn them back on any time.", go);
+      }
+      bkDel.onclick = function () { bkRun(false); };
+      bkOn.onclick = function () { bkRun(true); };
       ipBulkPaint();
 
       var ipList = h("div", null);
@@ -20581,19 +20719,20 @@ $("smclose").onclick = function () {
       ipMore.style.cssText = "width:100%;margin:4px 0 12px;padding:12px 16px;border-radius:14px;";
       nuvioListWrap.appendChild(ipMore);
 
-      var ipRestore = h("button", "abtn", "Restore deleted");
+      var ipRestore = h("button", "abtn", "Turn all on");
       ipRestore.style.cssText = "width:100%;margin:0 0 12px;padding:10px 16px;border-radius:14px;background:#27272a;color:#e4e4e7;";
       nuvioListWrap.appendChild(ipRestore);
 
       var ipLimit = 12;
       ipDraw = function () {
         var q = (ipSearch.value || "").toLowerCase();
-        var vis = providers.filter(function (p) { return !ipHidden[ipKey(p)]; });
+        var vis = providers.slice();
         var matches = vis.filter(function (p) {
           var hay = String(p.name || "") + " " + String(p.description || "") + " " + String(p.id || "");
           return !q || hay.toLowerCase().indexOf(q) !== -1;
         });
-        ipHead.textContent = "PROVIDERS (" + vis.length + ")";
+        var offN = providers.filter(function (p) { return ipHidden[ipKey(p)]; }).length;
+        ipHead.textContent = "PROVIDERS (" + vis.length + ")  \u2022  " + (vis.length - offN) + " on";
         bkAll.textContent = q ? "Select all " + matches.length + " found" : "Select all " + matches.length;
         ipBulkPaint();
         ipList.textContent = "";
@@ -20607,10 +20746,10 @@ $("smclose").onclick = function () {
         } else {
           ipMore.style.display = "none";
         }
-        var hiddenN = providers.length - vis.length;
+        var hiddenN = offN;
         if (hiddenN > 0) {
           ipRestore.style.display = "";
-          ipRestore.textContent = "Restore deleted (" + hiddenN + ")";
+          ipRestore.textContent = "Turn all on (" + hiddenN + " off)";
         } else {
           ipRestore.style.display = "none";
         }
@@ -20624,7 +20763,7 @@ $("smclose").onclick = function () {
           ADM.plugins = res.plugins;
           ipHidden = {};
           ipDraw();
-          toast("Deleted providers restored");
+          toast("All providers turned on");
         }).catch(function (e) { toast("Couldn't restore: " + e.message); });
       };
       ipRefresh.onclick = function () {
@@ -21763,6 +21902,35 @@ async function adminRoute(request, url, env) {
           add.forEach((x) => set.add(x));
           return { ...p, disabled: [...set] };
         });
+      } else if (act === "enable") {
+        // turn ONE provider back on
+        const id = String(body.id || ""), pv = String(body.provider || "");
+        plugins = plugins.map((p) => (p.id === id ? { ...p, disabled: (p.disabled || []).map(String).filter((x) => x !== pv) } : p));
+      } else if (act === "set-many") {
+        // many providers on or off in ONE save: body.items = [{ id: repoId, provider: providerId }], body.enabled = true | false
+        const by = new Map();
+        for (const it of (Array.isArray(body.items) ? body.items : []).slice(0, 2000)) {
+          if (!it) continue;
+          const rid = String(it.id || ""), pv = String(it.provider || "");
+          if (!rid || !pv) continue;
+          if (!by.has(rid)) by.set(rid, new Set());
+          by.get(rid).add(pv);
+        }
+        const turnOn = body.enabled === true;
+        plugins = plugins.map((p) => {
+          const ch = by.get(p.id);
+          if (!ch) return p;
+          const set = new Set((p.disabled || []).map(String));
+          ch.forEach((x) => { if (turnOn) set.delete(x); else set.add(x); });
+          return { ...p, disabled: [...set] };
+        });
+      } else if (act === "repo-enabled") {
+        // a whole repository on / off (its providers keep their own settings)
+        const id = String(body.id || "");
+        plugins = plugins.map((p) => (p.id === id ? { ...p, enabled: body.enabled === true } : p));
+      } else if (act === "repos-enabled") {
+        // master switch: every repository on / off (Custom Sources are not affected)
+        plugins = plugins.map((p) => ({ ...p, enabled: body.enabled === true }));
       } else if (act === "restore") {
         const id = String(body.id || "");
         plugins = plugins.map((p) => (!id || p.id === id ? { ...p, disabled: [] } : p));
@@ -21774,6 +21942,7 @@ async function adminRoute(request, url, env) {
       SCRIPT_CACHE.clear();
       STREAM_CACHE.clear();
       STREAM_EPOCH++;              // new lookups skip older cached lists; lookups already running are not touched
+      try { if (globalThis.__fastBust) globalThis.__fastBust(); } catch (e) {}      // Render's own result cache must not keep answering with providers that were just switched off
       return json({ plugins });
     }
     if (path === "/api/admin/custom-sources") {

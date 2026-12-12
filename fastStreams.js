@@ -50,6 +50,8 @@ function pruneResults() {
   while (compiled.size > 600) compiled.delete(compiled.keys().next().value);
   for (const [k, v] of manifestCache) if (now - v.t > 2 * 60 * 60 * 1000) manifestCache.delete(k);
 }
+// the admin panel changed which providers are on: forget cached answers so the next lookup uses the new setting at once
+globalThis.__fastBust = () => { resultCache.clear(); manifestCache.clear(); };
 // called by the memory watch in server.js when the process gets close to the limit
 globalThis.__trimCaches = () => {
   while (resultCache.size > 20) resultCache.delete(resultCache.keys().next().value);
@@ -140,8 +142,10 @@ async function loadScrapers(env) {
         const text = await cached(manifestCache, mUrl, MANIFEST_TTL, () => fetchText(mUrl));
         const manifest = JSON.parse(text);
         const base = mUrl.substring(0, mUrl.lastIndexOf('/') + 1);
+        const off = new Set(((repo && repo.disabled) || []).map(String));      // providers switched off in the admin Plugins page
         for (const s of manifest.scrapers || []) {
           if (s.enabled === false) continue;
+          if (off.has(String(s.id || s.name || ''))) continue;
           const url = s.url || (s.filename ? base + s.filename : '');
           if (!url) continue;
           out.push({
