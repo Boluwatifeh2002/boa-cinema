@@ -121,7 +121,9 @@ export async function handleExtras(req, res, env, fullUrl) {
   const p = u.pathname;
 
   if (p === '/health') {
-    send(res, 200, 'ok', 'text/plain');
+    // /health?mem=1&key=<STREAM_KEY> shows this server's memory (rss / heap / cache sizes); plain /health stays "ok"
+    if (u.searchParams.get('mem') === '1' && keyOk(req, u) && typeof globalThis.__memStats === 'function') send(res, 200, globalThis.__memStats());
+    else send(res, 200, 'ok', 'text/plain');
     return true;
   }
 

@@ -22,6 +22,11 @@ const REST_CONCURRENCY = Number(process.env.SCRAPER_REST_CONCURRENCY) || 16;   /
 // providers known to deliver are asked FIRST and on their own (a crowded machine made even Vidlink time out when 48 ran together); override with PRIORITY_SCRAPERS=name,name
 const PRIORITY = String(process.env.PRIORITY_SCRAPERS || 'vidlink,plavio,stravo,desiflix,movieblast,uhdmovies,4khdhub,moonvidmody,movix').toLowerCase().split(',').map((x) => x.trim()).filter(Boolean);
 const isPriority = (e) => { const n = String(e.name || e.id || '').toLowerCase(); return PRIORITY.some((p) => n.includes(p)); };
+const TEXT_MAX = 3 * 1024 * 1024;                 // largest manifest / provider script accepted
+const RESULT_KEEP = Number(process.env.RESULT_CACHE_MAX) || 80;   // finished lookups kept in memory (each holds the links + the provider report)
+const MAX_LOOKUPS = Number(process.env.MAX_LOOKUPS) || 4;          // whole provider searches running at the same time
+const MAX_QUEUE = Number(process.env.MAX_LOOKUP_QUEUE) || 12;      // more than this waiting: the extra callers get what is already known
+const FETCH_CAP_MS = 25000;                      // a provider request that nobody aborted is cut after this
 const RESULT_TTL = 10 * 60 * 1000;
 const EMPTY_TTL = 30 * 1000;
 const CODE_TTL = 30 * 60 * 1000;
@@ -37,6 +42,30 @@ const quiet = { log() {}, info() {}, debug() {}, warn() {}, error() {} };
 const scraperConsole = process.env.SCRAPER_LOGS === '0' ? quiet : console;   // on by default: silent scraper failures are what we are hunting
 
 const manifestCache = new Map();
+// finished lookups: oldest dropped past RESULT_KEEP, and anything untouched for 30 minutes
+function pruneResults() {
+  const now = Date.now();
+  for (const [k, v] of resultCache) if (now - v.t > 30 * 60 * 1000) resultCache.delete(k);
+  while (resultCache.size > RESULT_KEEP) resultCache.delete(resultCache.keys().next().value);
+  while (compiled.size > 600) compiled.delete(compiled.keys().next().value);
+  for (const [k, v] of manifestCache) if (now - v.t > 2 * 60 * 60 * 1000) manifestCache.delete(k);
+}
+// called by the memory watch in server.js when the process gets close to the limit
+globalThis.__trimCaches = () => {
+  while (resultCache.size > 20) resultCache.delete(resultCache.keys().next().value);
+  manifestCache.clear();
+};
+// at most MAX_LOOKUPS provider searches at once; a few wait their turn; beyond that callers are answered from what is already known
+let lookupsNow = 0;
+const lookupWait = [];
+async function gate(fn, fallback) {
+  if (lookupsNow >= MAX_LOOKUPS) {
+    if (lookupWait.length >= MAX_QUEUE) return fallback();
+    await new Promise((resolve) => lookupWait.push(resolve));     // the finishing lookup hands its slot over (lookupsNow stays the same)
+  } else lookupsNow++;
+  try { return await fn(); }
+  finally { const nx = lookupWait.shift(); if (nx) nx(); else lookupsNow--; }
+}
 const compiled = new Map();
 const resultCache = new Map();
 const inflight = new Map();
@@ -58,7 +87,18 @@ async function fetchText(url, ms = 12000) {
   try {
     const r = await fetch(url, { signal: ctl.signal });
     if (!r.ok) throw new Error('HTTP ' + r.status);
-    return await r.text();
+    // manifests and provider scripts are small: never hold more than TEXT_MAX of a page in memory
+    if (!r.body) return await r.text();
+    const rd = r.body.getReader(), parts = [];
+    let n = 0;
+    for (;;) {
+      const { done, value } = await rd.read();
+      if (done) break;
+      n += value.length;
+      if (n > TEXT_MAX) { try { await rd.cancel(); } catch {} throw new Error('response too large'); }
+      parts.push(value);
+    }
+    return Buffer.concat(parts).toString('utf8');
   } finally {
     clearTimeout(timer);
   }
@@ -128,7 +168,7 @@ function getScraperFn(entry) {
     const where = (i) => String(typeof i === 'string' ? i : (i && i.url) || i).slice(0, 160);
     // every failed or non-OK request inside the scraper is logged instead of vanishing
     const loggedFetch = (input, init) =>
-      globalThis.fetch(input, init).then(
+      globalThis.fetch(input, init && init.signal ? init : Object.assign({}, init || {}, { signal: AbortSignal.timeout(FETCH_CAP_MS) })).then(
         (r) => { if (!r.ok) console.warn(tag, 'fetch ' + r.status, where(input)); return r; },
         (e) => { console.warn(tag, 'fetch failed:', (e && e.message) || e, where(input)); throw e; }
       );
@@ -263,6 +303,7 @@ async function search(env, id, type, season, episode, only, key, more) {
   entry.all = every.length; entry.sup = supAll;
   const rep = entry.rep || (entry.rep = new Map());      // what each provider did for this title (admin provider report)
   resultCache.set(key, entry);
+  pruneResults();
 
   const work = async (e) => {
     const n = pk(e);
@@ -336,7 +377,7 @@ export async function fastStreams(env, tmdbId, mediaType, season = 1, episode = 
 
   const ik = more ? key + '|more' : key;
   if (inflight.has(ik)) return (await inflight.get(ik)).slice();
-  const p = search(env, tmdbId, type, season, episode, only, key, more && !!hit).finally(() => inflight.delete(ik));
+  const p = gate(() => search(env, tmdbId, type, season, episode, only, key, more && !!hit), () => (hit ? hit.list.slice() : [])).finally(() => inflight.delete(ik));
   inflight.set(ik, p);
   return (await p).slice();
 }

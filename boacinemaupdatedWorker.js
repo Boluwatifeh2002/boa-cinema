@@ -1148,6 +1148,7 @@ function shPrune(now) {
   for (const [k, r] of SH) if (now - r.last > SH_TTL) SH.delete(k);
   for (const [k, t] of SH_DEAD) if (now - t > 6 * 3600000) SH_DEAD.delete(k);
   while (SH_DEAD.size > 300) SH_DEAD.delete(SH_DEAD.keys().next().value);
+  while (SH.size > 3000) SH.delete(SH.keys().next().value);        // memory cap: oldest entries go first
 }
 function shCompute(r, now) {
   r.f = r.f.filter((t) => now - t < SH_TTL);
@@ -1453,7 +1454,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-11.188";
+const APP_VERSION = "2026-12-12.196";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 var OFFHTML='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Boa Cinema</title><style>html,body{margin:0;height:100%;background:#0a0a0a;color:#e4e4e7;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}body{display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}b{display:block;font-size:20px;margin:14px 0 6px}p{margin:0 0 20px;color:#a3a3a8}button{border:0;border-radius:999px;padding:12px 28px;font-weight:800;font-size:15px;background:#e50914;color:#fff}.i{font-size:44px}</style></head><body><div><div class="i">&#128268;</div><b>You are offline</b><p>Boa Cinema needs a connection to open for the first time. Your saved downloads will appear here once the app has opened once.</p><button onclick="location.reload()">Retry</button></div><script>addEventListener("online",function(){location.reload()})</script></body></html>';
@@ -4970,20 +4971,21 @@ const CUSTOM_PROBE_MS = 2500;                 // availability check per template
 const CUSTOM_COOL_MS = 30 * 60 * 1000;        // a failed URL is skipped for 30 minutes
 const CUSTOM_LIST_TTL_MS = 3 * 60 * 60 * 1000; // ranked custom list cache: 3 hours
 const CUSTOM_MAX = 20;
-// Placeholder example (openly licensed Blender short on archive.org). It is OFF by default and limited to one TMDB id, so it can never
+// Placeholder example (openly licensed Blender short, hosted by the Blender Foundation). It is OFF by default and limited to one TMDB id, so it can never
 // show up on other titles. The URL is only a sample: the probe marks it down if it is wrong. Replace it with your own / licensed URLs.
 const CUSTOM_SEED = [
   {
     id: "sample-blender",
     label: "Sample (Blender open movie)",
     type: "both",
-    movieUrlTemplate: "https://archive.org/download/BigBuckBunny_124/Content/big_buck_bunny_720p_surround.mp4?tmdb={tmdbId}",
-    tvUrlTemplate: "https://archive.org/download/BigBuckBunny_124/Content/big_buck_bunny_720p_surround.mp4?tmdb={tmdbId}&s={season}&e={episode}",
-    qualityHint: "720p",
+    movieUrlTemplate: "https://download.blender.org/demo/movies/BBB/bbb_sunflower_1080p_30fps_normal.mp4?tmdb={tmdbId}",
+    tvUrlTemplate: "https://download.blender.org/demo/movies/BBB/bbb_sunflower_1080p_30fps_normal.mp4?tmdb={tmdbId}&s={season}&e={episode}",
+    qualityHint: "1080p",
     enabled: false,
     onlyIds: "10378",
   },
 ];
+let CUSTOM_MEM = null;                         // last list saved on this server: used when the storage does not hand the list back (so it still works until a restart)
 const CUSTOM_LISTS = new Map();               // ranked-list cache (memory): key -> { at, list }
 const CUSTOM_COOL = new Map();                // failure cooldown (memory): url -> until (ms)
 
@@ -5018,6 +5020,7 @@ function cleanCustomSource(x) {
     qualityHint: t(x.qualityHint, 20),
     enabled: x.enabled === true,
     onlyIds: t(x.onlyIds, 200).replace(/[^0-9,]/g, ""),
+    json: x.json === true,                     // the link answers with a JSON list of streams instead of being a video file
   };
 }
 // whole array from the admin panel: strict (error text on the first bad entry), unique ids
@@ -5035,9 +5038,12 @@ function validateCustomSources(arr) {
   return { list: out };
 }
 // KV first; if the key was never saved the placeholder example is returned (so the admin panel shows something to start from)
-async function getCustomSources(env) {
+// the storage wrapper keeps a 5-minute read cache and remembers writes; truth=true goes to the real storage underneath so the admin panel can tell whether it really kept the list
+const rawKv = (env) => { try { const p = Object.getPrototypeOf(env); return (p && p.BOT_USERS) || env.BOT_USERS; } catch (e) { return env.BOT_USERS; } };
+async function getCustomSources(env, truth) {
   let raw = null;
-  try { raw = env.BOT_USERS ? await env.BOT_USERS.get(CUSTOM_SRC_KEY) : null; } catch (e) { raw = null; }
+  try { const kv = truth ? rawKv(env) : env.BOT_USERS; raw = kv ? await kv.get(CUSTOM_SRC_KEY) : null; } catch (e) { raw = null; }
+  if (raw == null && CUSTOM_MEM) return { list: CUSTOM_MEM.map((x) => Object.assign({}, x)), saved: true, mem: true };
   if (raw == null) return { list: CUSTOM_SEED.map((x) => Object.assign({}, x)), saved: false };
   let arr = [];
   try { arr = JSON.parse(raw); } catch (e) { arr = []; }
@@ -5073,6 +5079,53 @@ async function customProbe(url, ms) {
     return "unknown";
   } catch (e) { return "bad"; }
 }
+// ---- 3b. JSON list sources: the link answers { "streams": [ { "url", "title"/"name", "quality" } ] } (or a bare list) ----
+// Read at most 256 KB, https links only, no raw IPs, at most 10 per title. 404 / 410 / 5xx / timeout / bad JSON / nothing usable = "not hosted" (30-minute cooldown, like a dead file link).
+const CUSTOM_JSON_MAX_BYTES = 256 * 1024, CUSTOM_JSON_MAX_ITEMS = 10;
+async function customReadJson(r) {
+  const rd = r.body && r.body.getReader ? r.body.getReader() : null;
+  if (!rd) { const t = await r.text(); return t.length > CUSTOM_JSON_MAX_BYTES ? null : JSON.parse(t); }
+  const parts = []; let got = 0;
+  for (;;) {
+    const { done, value } = await rd.read();
+    if (done) break;
+    got += value.length;
+    if (got > CUSTOM_JSON_MAX_BYTES) { try { await rd.cancel(); } catch (e) {} return null; }
+    parts.push(value);
+  }
+  const all = new Uint8Array(got); let o = 0;
+  for (const v of parts) { all.set(v, o); o += v.length; }
+  return JSON.parse(new TextDecoder().decode(all));
+}
+function customJsonItems(j, c) {
+  const arr = Array.isArray(j) ? j : j && Array.isArray(j.streams) ? j.streams : [];
+  const out = [], seen = new Set();
+  for (const raw of arr) {
+    if (out.length >= CUSTOM_JSON_MAX_ITEMS) break;
+    const x = typeof raw === "string" ? { url: raw } : raw;
+    if (!x || typeof x !== "object" || !customHostOk(String(x.url || ""))) continue;
+    if (seen.has(x.url)) continue;
+    const q = x.quality != null ? String(x.quality).slice(0, 20) : "";
+    const head = String(x.title || x.label || x.name || c.label).split("\n")[0].trim();
+    const n = normStremio({ name: c.label }, Object.assign({}, x, { title: q && head.indexOf(q) < 0 ? head + " " + q : head }));
+    if (!n || n.torrent || !customHostOk(n.url)) continue;
+    seen.add(x.url);
+    n.provider = c.label; n.name = c.label; n.t1 = 1; n.srcId = c.id;
+    n.quality = q || n.quality || c.qualityHint || "";
+    out.push(n);
+  }
+  return out;
+}
+async function customFetchList(url, ms, c) {
+  try {
+    const r = await fetch(url, { method: "GET", headers: { accept: "application/json", "user-agent": "Mozilla/5.0 (compatible; BoaCinema)" }, redirect: "follow", signal: AbortSignal.timeout(ms) });
+    if (r.status >= 400) { try { if (r.body) await r.body.cancel(); } catch (e) {} return { items: [], error: "HTTP " + r.status }; }
+    const j = await customReadJson(r);
+    if (j == null) return { items: [], error: "answer is bigger than 256 KB" };
+    const items = customJsonItems(j, c);
+    return { items, error: items.length ? "" : "no usable https stream links in the answer" };
+  } catch (e) { return { items: [], error: "no answer, or not valid JSON" }; }
+}
 const coolReq = (url) => scReq("custom-cool|" + url);
 async function customCooling(url) {
   const m = CUSTOM_COOL.get(url);
@@ -5097,23 +5150,30 @@ async function customStreams(env, tmdbId, mediaType, season, episode, fresh) {
   const cfg = await getCustomSources(env);
   const s = mediaType === "tv" ? seasonNum(season) : 0, e = mediaType === "tv" ? Number(episode) || 1 : 0;
   const cands = customCandidates(cfg.list, mediaType, tmdbId, s, e);
-  if (!cands.length) return [];
+  const done = (l, why) => { l.why = why; return l; };      // why = what the admin line shows when the list is empty
+  if (!cands.length) return done([], !cfg.saved ? "not saved in storage" : !cfg.list.some((c) => c.enabled === true) ? "none enabled" : "no match for this title");
   // the key ends with a fingerprint of the enabled templates: saving a change in the admin panel starts a new cache entry on every server
   const key = "servers:" + mediaType + ":" + tmdbId + ":" + s + ":" + e + ":" + customHash(JSON.stringify(cands.map((x) => x.url)));
   if (!fresh) {
     const mem = CUSTOM_LISTS.get(key);
-    if (mem && Date.now() - mem.at < CUSTOM_LIST_TTL_MS) return mem.list;
+    if (mem && Date.now() - mem.at < CUSTOM_LIST_TTL_MS) return done(mem.list, "");
     const eg = await edgeGet(key);
-    if (eg && Date.now() - eg.at < CUSTOM_LIST_TTL_MS && eg.list.length) { capSet(CUSTOM_LISTS, key, { at: eg.at, list: eg.list }, 200); return eg.list; }
+    if (eg && Date.now() - eg.at < CUSTOM_LIST_TTL_MS && eg.list.length) { capSet(CUSTOM_LISTS, key, { at: eg.at, list: eg.list }, 200); return done(eg.list, ""); }
   }
   const checked = await Promise.all(cands.slice(0, CUSTOM_MAX).map(async (x) => {
     if (!fresh && (await customCooling(x.url))) return null;              // failed recently: skipped
+    if (x.c.json) {                                                       // JSON list source: one answer gives several servers
+      const jr = await customFetchList(x.url, CUSTOM_PROBE_MS, x.c);
+      if (!jr.items.length) { await customCoolPut(x.url); return null; }
+      if (fresh) await customCoolDrop(x.url);
+      return jr.items;
+    }
     const st = await customProbe(x.url, CUSTOM_PROBE_MS);
     if (st === "bad") { await customCoolPut(x.url); return null; }
     if (fresh) await customCoolDrop(x.url);
     return x;
   }));
-  const list = checked.filter(Boolean).map((x) => ({
+  const list = checked.filter(Boolean).flatMap((x) => Array.isArray(x) ? x : [{
     url: x.url,
     provider: x.c.label,
     name: x.c.label,
@@ -5121,16 +5181,30 @@ async function customStreams(env, tmdbId, mediaType, season, episode, fresh) {
     quality: x.c.qualityHint || "",
     t1: 1,                      // Tier 1: ranked above every manifest.json plugin link
     srcId: x.c.id,
-  }));
+  }]);
   if (list.length) { capSet(CUSTOM_LISTS, key, { at: Date.now(), list }, 200); await edgePut(key, list); }
-  return list;
+  return done(list, list.length ? "" : "all down or cooling");
 }
 // pushes the Tier 1 list into a running stream job (best effort: it never blocks or breaks the normal lookup)
 async function customInto(job, env, tmdbId, mediaType, season, episode) {
   try {
+    // instant start: the owner's own links for this title go to the player at once (no wait for the 2.5 s check). The check still runs right after and
+    // fills the cooldown / 3-hour list, so a link that is really down is skipped the next time.
+    try {
+      const cfg0 = await getCustomSources(env);
+      const s0 = mediaType === "tv" ? seasonNum(season) : 0, e0 = mediaType === "tv" ? Number(episode) || 1 : 0;
+      const quick = [];
+      for (const x of customCandidates(cfg0.list, mediaType, tmdbId, s0, e0).slice(0, CUSTOM_MAX)) {
+        if (!x.c.onlyIds || x.c.json) continue;         // a template for ALL titles is checked first (below): a title the source does not host must never start
+        if (!job.fresh && (await customCooling(x.url))) continue;
+        quick.push({ url: x.url, provider: x.c.label, name: x.c.label, title: x.c.label + (x.c.qualityHint ? " " + x.c.qualityHint : ""), quality: x.c.qualityHint || "", t1: 1, srcId: x.c.id });
+      }
+      if (quick.length) jobPush(job, quick, true, undefined, true);
+    } catch (e) {}
     const list = await customStreams(env, tmdbId, mediaType, season, episode, job.fresh);
+    jobDiag(job, "Custom sources", list.length ? "ok" : (list.why || "none"), list.length);
     if (list.length) jobPush(job, list, true, undefined, true);
-  } catch (e) {}
+  } catch (e) { jobDiag(job, "Custom sources", "error", 0); }
 }
 // ---- end custom sources ----
 
@@ -5240,16 +5314,18 @@ async function runBackend(job, env, tmdbId, mediaType, season, episode) {
 function startJob(env, ctx, key, tmdbId, mediaType, season, episode, follow, fresh) {
   const job = newJob();
   job.env = env; job.fresh = !!fresh;
+  job.cust = new Promise((r) => { job.custDone = r; });      // settles when the custom-source check for this title is finished
   if (mediaType === "tv") job.ep = { s: seasonNum(season), e: Number(episode) || 1 };
   job.src = env.STREAM_BACKEND ? "render" : globalThis.__fastStreams ? "fast" : "worker";
   STREAM_JOBS.set(key, job);
+  while (STREAM_JOBS.size > 150) STREAM_JOBS.delete(STREAM_JOBS.keys().next().value);   // memory cap: finished lookups never pile up
   const run = env.STREAM_BACKEND ? runBackend : globalThis.__fastStreams ? runFast : runScrapers;
   const go = async () => {
     if (env.STREAM_BACKEND) {
       if (follow && (await waitPeer(job, key))) return;      // served from the edge: the backend is not called at all
       await lockPut(key);
     }
-    (job.checks || (job.checks = [])).push(customInto(job, env, tmdbId, mediaType, season, episode));   // Tier 1 custom sources run beside the plugins; the job waits for them
+    (job.checks || (job.checks = [])).push(customInto(job, env, tmdbId, mediaType, season, episode).finally(() => { if (job.custDone) job.custDone(); }));   // Tier 1 custom sources run beside the plugins; the job waits for them
     await run(job, env, tmdbId, mediaType, season, episode);
   };
   job.done = withTimeout(Promise.resolve().then(go), (Number(env.STREAM_JOB_MS) || 42000) + (follow ? 8000 : 0), "job")
@@ -5257,6 +5333,7 @@ function startJob(env, ctx, key, tmdbId, mediaType, season, episode, follow, fre
     .then(async () => {
       while (job.checks && job.checks.length) await Promise.allSettled(job.checks.splice(0));   // health checks finish (<= 2.5 s each, in parallel) before the list is final
       job.fin = true;
+      if (job.custDone) job.custDone();
       jobWake(job);
       const mine = STREAM_JOBS.get(key) === job;       // a newer Refresh All may have replaced this job: then it must not delete or overwrite anything
       if (mine) STREAM_JOBS.delete(key);
@@ -5460,6 +5537,8 @@ async function handleApi(url, env, request, ctx) {
           const tReq = Date.now();
           const since = Number(url.searchParams.get("n")) || 0;
           const job = await streamsFor(env, ctx, id, media, s, e, fresh, joinJob);
+          // first answer for a title: give the custom-source check (a few hundred ms, 2.5 s at most) a chance, so the owner's source is Server 1 and starts first
+          if (!since && !job.fin && job.cust) { let ct; await Promise.race([job.cust, new Promise((r) => { ct = setTimeout(r, 2600); })]); clearTimeout(ct); }
           await jobWait(job, since, 2500);
           const ol = await originalLang(env, media, id);
           await shWarm(env);
@@ -6069,6 +6148,50 @@ body:has(#profiles.open) #nav{display:none}
 .asechead{display:flex;align-items:center;gap:10px;margin:0 0 12px}
 .asechead h2{margin:0;font-size:20px;outline:0}
 .asback{flex:none;width:auto;margin:0;padding:10px 14px}
+
+/* ---- admin panel: professional layout (admin only) ---- */
+#admin .ahead{flex-wrap:wrap;gap:10px 14px;margin-bottom:14px}
+#admin .abrand{flex:1 1 180px;min-width:0}
+#admin .abrand small{display:block;font-size:11px;font-weight:800;letter-spacing:1.6px;color:#e50914;margin:0 0 2px}
+#admin .ahead h1{font-size:22px;line-height:1.15}
+#admin .aacct{display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:1 1 100%;order:3}
+#admin .arole{font-size:11px;font-weight:800;letter-spacing:.6px;text-transform:uppercase;color:#fff;background:#e50914;border-radius:999px;padding:4px 10px}
+#admin .aemail{font-size:13px;color:var(--muted);min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1 1 120px}
+#admin .aacct .abtn.mini{padding:8px 14px;font-size:13px;border-radius:999px}
+#admin .atabs{padding:0 0 12px;margin:0 -16px;padding-left:16px;padding-right:16px;border-bottom:1px solid var(--line);margin-bottom:14px;-webkit-mask-image:linear-gradient(90deg,#000 90%,transparent);mask-image:linear-gradient(90deg,#000 90%,transparent)}
+#admin .atab{display:inline-flex;align-items:center;gap:8px;white-space:nowrap;min-height:44px}
+#admin .atic{display:inline-flex;width:18px;height:18px;flex:none}
+#admin .atic svg{width:18px;height:18px}
+#admin .stats{padding-left:0;padding-right:0}
+#admin .livecard{margin-left:0;margin-right:0}
+#admin .acard{border:1px solid var(--line)}
+#admin .note:empty{display:none}
+#admin .acard h3{font-size:17px;letter-spacing:-.2px}
+#admin .asechead{padding-bottom:12px;margin-bottom:14px;border-bottom:1px solid var(--line)}
+#admin .asechead h2{font-size:22px;letter-spacing:-.3px}
+#admin .abtn{min-height:44px}
+#admin .abtn.mini{min-height:36px}
+#admin .ainp:focus,#admin textarea.ainp:focus{outline:2px solid #e50914;outline-offset:1px;border-color:#e50914}
+#admin .ncard{transition:background .15s,border-color .15s}
+@media (hover:hover){#admin .ncard:hover{background:#1f1f23;border-color:#e50914}#admin .atab:hover{background:#2a2a2e}#admin .atab.on:hover{background:#fff}}
+@media (min-width:900px){
+  html #admin{max-width:none;margin:0;width:auto;background:#0a0a0b;padding-left:max(28px,calc((100vw - 1180px)/2));padding-right:max(28px,calc((100vw - 1180px)/2));padding-top:28px;padding-bottom:80px}
+  #admin.open{display:grid;grid-template-columns:240px minmax(0,1fr);column-gap:36px;align-content:start;grid-auto-rows:min-content}
+  #admin>*{grid-column:2}
+  #admin>.atabs{grid-column:1;grid-row:1/span 60;position:sticky;top:0;align-self:start;display:flex;flex-direction:column;gap:4px;overflow:visible;margin:0;padding:0;border:0;-webkit-mask-image:none;mask-image:none;background:transparent}
+  #admin .ahead{margin-bottom:22px;padding-bottom:18px;border-bottom:1px solid var(--line);flex-wrap:nowrap;align-items:center}
+  #admin .ahead .ib{display:none}
+  #admin .ahead h1{font-size:28px}
+  #admin .aacct{flex:0 1 auto;order:0;flex-wrap:nowrap}
+  #admin .aemail{flex:0 1 220px}
+  #admin .atab{flex:none;width:100%;justify-content:flex-start;border-radius:12px;background:transparent;border:0;padding:12px 14px;font-size:15px;color:#d4d4d8}
+  #admin .atab.on,#admin .atab[aria-current=page]{background:rgba(229,9,20,.14);color:#fff;box-shadow:inset 3px 0 0 #e50914}
+  #admin .atab.on:hover{background:rgba(229,9,20,.2)}
+  #admin .atic{width:20px;height:20px}#admin .atic svg{width:20px;height:20px}
+  #admin .asback{display:none}
+  #admin .stats{grid-template-columns:repeat(4,1fr)}
+  #admin .ncards{grid-template-columns:repeat(2,1fr)}
+}
 .sbanner{margin:0 0 12px;padding:12px 14px;border-radius:14px;background:#14291c;border:1px solid #16a34a;color:#d1fae5;font-size:14px;line-height:1.4}
 .sbanner.warn{background:#2b2108;border-color:#f59e0b;color:#fde68a}
 .sbanner.err{background:#2a1215;border-color:#e50914;color:#fecaca}
@@ -13757,6 +13880,24 @@ html.supopen #cmsh{background:#0D0809}
     v.addEventListener("waiting", function () { netPos = v.currentTime || netPos; if (!netT && !adActive) netWatch(); });
     ["playing", "canplay"].forEach(function (n) { v.addEventListener(n, function () { clearTimeout(netT); netT = null; netTry = 0; }); });
     window.addEventListener("online", function () { if (!closed && !adActive && !v.paused && v.readyState < 3) { netTry = 0; netNudge(); netWatch(); } });
+    // a movie / episode that sits buffering for 25 s with no progress (and the phone is online) moves to the next server at the same spot, twice at most
+    var vodT = null, vodFo = 0, vodPos = 0;
+    function vodClear() { clearTimeout(vodT); vodT = null; }
+    if (!isLive) {
+      v.addEventListener("waiting", function () {
+        if (vodT || adActive || closed || v.seeking) return;
+        vodPos = v.currentTime || 0;
+        vodT = setTimeout(function () {
+          vodT = null;
+          if (closed || adActive || v.paused || v.seeking || v.readyState >= 3) return;
+          if (navigator.onLine === false || Math.abs((v.currentTime || 0) - vodPos) > 0.5) return;
+          if (vodFo >= 2 || ((ctx && ctx.servers) || []).length < 2) return;
+          vodFo++; why = "Buffering for too long."; if (fatalFn) fatalFn();
+        }, 25000);
+      });
+      ["playing", "canplay", "pause", "seeking"].forEach(function (n) { v.addEventListener(n, vodClear); });
+      v.addEventListener("timeupdate", function () { if (vodT && Math.abs((v.currentTime || 0) - vodPos) > 0.5) vodClear(); });
+    }
     // a live feed that stalls for 20s moves to the next backup by itself (a single feed just gets a reload nudge)
     var liveT = null;
     function liveClear() { clearTimeout(liveT); liveT = null; }
@@ -17743,7 +17884,15 @@ $("smclose").onclick = function () {
         bar.appendChild(dropRow("Max quality", [["any", "Any quality"], ["380", "380p"], ["480", "480p"], ["720", "720p HD"], ["1080", "1080p Full HD"], ["2160", "4K Ultra HD"], ["4320", "8K"]], function () { return TIER; }, function (v) { TIER = v; lsSet("boa_tier", v); }));
         var torBox = h("div", "gdrop gtor");
         bar.appendChild(torBox);
-        list.appendChild(bar); list.appendChild(host);
+        // filters and the torrent list are tucked away; the button says when a filter is active
+        var fOn = TIER !== "any" || MAXG !== "auto";
+        var fbt = h("button", "srvmore", "");
+        fbt.type = "button"; fbt.style.cssText = "display:block;margin:2px 0 10px";
+        bar.style.display = "none";
+        function fPaint() { var o = bar.style.display !== "none"; fbt.textContent = (o ? "Hide filters \u25B4" : "Filters & torrents \u25BE") + (fOn && !o ? "  (filter on)" : ""); }
+        fbt.onclick = function () { bar.style.display = bar.style.display === "none" ? "" : "none"; fPaint(); };
+        fPaint();
+        list.appendChild(fbt); list.appendChild(bar); list.appendChild(host);
         var PREV = [];
         function playerOpen() { var pl = $("player"); return !!pl && /(^|\s)open(\s|$)/.test(pl.className); }
         function ukey(u) {
@@ -17996,7 +18145,7 @@ $("smclose").onclick = function () {
           return;
         }
         var matchN = pool.filter(function (e) { return !e.sd.tor; }).length;
-        if (!APP && (CUR.all || matchN > servers.length || TIER !== "any" || MAXG !== "auto")) {
+        if (!APP && (CUR.all || matchN > servers.length)) {
           var fn0 = h("div", "note fnote", CUR.all ? "Showing all " + matchN + " streams for this selection" : "Showing " + servers.length + " of " + matchN + " streams for this selection");
           if (CUR.all || matchN > servers.length) {
             var sa = h("button", "retry", CUR.all ? "Show fewer" : "Show all streams");
@@ -18126,6 +18275,9 @@ $("smclose").onclick = function () {
             var d = s0.q ? Math.abs(s0.q - PQ) : 300;
             if (d < bd || (d === bd && best && s0.sc > best.sd.sc)) { bd = d; best = e; }
           });
+          var t1b = null;      // the owner's own (custom) source always starts first, whatever its quality
+          pool.forEach(function (e) { if (!t1b && e.st && e.st.t1 && !e.sd.tor && !e.sd.dead && e.sd.f !== "embed") t1b = e; });
+          if (t1b) best = t1b;
           if (best) { servers.forEach(function (x, xi) { if (x.main === best) CUR.tryN = xi; }); playStream(best.st, h("div", "note")); }
           else if (firstPlay) firstPlay.click();
         }
@@ -18144,21 +18296,34 @@ $("smclose").onclick = function () {
           try { var tl = { g: "Plays in app", y: "May not load", r: "Best in VLC" }[sv.tier] || ""; dot.setAttribute("aria-label", tl); dot.title = tl; dot.setAttribute("role", "img"); } catch (e0) {}
           CUR.servers[si].dot = dot;                     // the player recolours it red while this server is failing
           var tx = h("div", "srvtx");
-          tx.appendChild(h("b", null, "SERVER " + sv.n + " · " + sv.label + (sv.last ? " · Last used" : "")));
+          var cleanT = !sv.main.sd.tor;     // plain title: SERVER N (+ Recommended on the first good one); the colour dot and details hold the rest
+          tx.appendChild(h("b", null, "SERVER " + sv.n + (cleanT ? (si === 0 && sv.tier !== "r" ? " \u00b7 Recommended" : sv.tier === "r" ? " \u00b7 " + sv.label : "") : " \u00b7 " + sv.label) + (sv.last ? " \u00b7 Last used" : "")));
           var st = sv.main.st, sd = sv.main.sd;
-          tx.appendChild(h("span", null, (sd.q ? sd.q + "p • " : "") + fmtName(sd) + (st.lt ? " • " + st.lt : "") + (sd.tor && sd.seed ? " • " + sd.seed + " seeders" : "") + " • " + (st.provider || "Plugin") + (sd.f === "embed" ? " • opens inline" : "")));
-          tx.appendChild(lnkChips(st, { f: sd.f, gb: sd.gb, heavy: sd.heavy, tor: sd.tor, dead: !!sd.dead }));
+          var lineEl = (h("span", null, (sd.q ? sd.q + "p • " : "") + fmtName(sd) + (st.lt ? " • " + st.lt : "") + (sd.tor && sd.seed ? " • " + sd.seed + " seeders" : "") + " • " + (st.provider || "Plugin") + (sd.f === "embed" ? " • opens inline" : "")));
+          var chipEl = (lnkChips(st, { f: sd.f, gb: sd.gb, heavy: sd.heavy, tor: sd.tor, dead: !!sd.dead }));
+          var det = null;
+          if (!sd.tor) {
+            // main view: only the quality; provider, format, size, audio and VLC wait behind Details
+            if (sd.q) tx.appendChild(h("span", null, sd.q + "p"));
+            det = h("div", "srvdet"); det.style.cssText = "display:none;margin-top:8px;padding-top:8px;border-top:1px solid rgba(255,255,255,.08)";
+            det.appendChild(lineEl); det.appendChild(chipEl);
+          } else { tx.appendChild(lineEl); tx.appendChild(chipEl); }
           var vrf = hlFresh(st.url);
           if (vrf && vrf.pv === true && !sd.tor) { var vt = h("span", "vrfok", "\u2713 Tested, starts fast"); tx.appendChild(vt); }
           var note = h("div", "note", "");
           tx.appendChild(note);
+          if (det) {
+            var dtb = h("button", "srvmore", "Details \u25BE"); dtb.type = "button"; dtb.style.marginTop = "6px";
+            dtb.onclick = function () { var o = det.style.display === "none"; det.style.display = o ? "block" : "none"; dtb.textContent = o ? "Hide details \u25B4" : "Details \u25BE"; };
+            tx.appendChild(dtb); tx.appendChild(det);
+          }
           top.appendChild(dot); top.appendChild(tx);
           var acts = h("div", "srvact" + (sd.tor ? " tor" : "")), dlRow0 = null;
           var pb = h("button", "splaybtn", sd.tor ? "Play" : sv.tier === "r" ? "Try" : "Play");
           pb.onclick = function () { if (CUR) CUR.tryN = si; if (sd.tor) openMagnet(st); else playStream(st, note); };
           var vb = h("button", sv.tier === "r" ? "splaybtn vlcon" : "splaybtn vlc", "VLC");
           vb.onclick = function () { openVlc(st); };
-          acts.appendChild(pb); if (!sd.tor) acts.appendChild(vb);
+          acts.appendChild(pb); if (!sd.tor) { if (det) { vb.style.marginTop = "8px"; det.appendChild(vb); } else acts.appendChild(vb); }
           if (sd.tor) {
             var ab0 = h("button", "splaybtn vlc", "Open app");
             ab0.onclick = function () { location.href = st.url; setTimeout(function () { if (!document.hidden) toast("No torrent app found. Use Odyssey or Copy."); }, 1500); };
@@ -18205,7 +18370,7 @@ $("smclose").onclick = function () {
               }
               more.textContent = (open ? "Hide links (" : "More links (") + sv.alts.length + ")";
             };
-            card.appendChild(more); card.appendChild(box);
+            (det || card).appendChild(more); (det || card).appendChild(box);
           }
           host.appendChild(card);
           if (!APP && !CUR.all && si === 0 && !sd.tor && servers.length > 1) {
@@ -19010,6 +19175,8 @@ $("smclose").onclick = function () {
   }
   function openAdmin() {
     ADM_TAB = IS_OWNER ? "ov" : "ad";
+    try { var lt = localStorage.getItem("boa_admtab"); if (lt && (IS_OWNER ? /^(ov|ad|pl|cs|ads|nt|live|int)$/ : /^(ad|pl)$/).test(lt)) ADM_TAB = lt; } catch (e) {}
+    if (ADMIN_PAGE) { try { document.title = "Boa Cinema Admin"; } catch (e) {} }
     // the intro "Boa" wordmark / header brand never float over the owner panel
     document.documentElement.classList.add("adm-on");
     try { document.documentElement.className = document.documentElement.className.replace(/\s*splashlock/g, ""); if (window.__boaUnlock) window.__boaUnlock(); } catch (e) {}
@@ -19031,6 +19198,16 @@ $("smclose").onclick = function () {
     }).catch(function (e) { toast("Couldn't save: " + e.message); });
   }
   var ADM_TAB = "ov";
+  var ADM_ICON = {
+    ov: "M3 11l9-8 9 8M5 10v10h14V10",
+    ad: "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z",
+    pl: "M9 2v6M15 2v6M6 8h12v4a6 6 0 0 1-12 0zM12 18v4",
+    cs: "M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-1 1M14 11a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l1-1",
+    ads: "M3 11v2a1 1 0 0 0 1 1h3l7 4V6L7 10H4a1 1 0 0 0-1 1zM18 8a5 5 0 0 1 0 8",
+    nt: "M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0",
+    live: "M3 7h18v12H3zM8 3l4 4 4-4",
+    int: "M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"
+  };
   function renderAdmin(reload) {
     var box = $("admin");
     box.textContent = "";
@@ -19054,12 +19231,26 @@ $("smclose").onclick = function () {
     back.setAttribute("aria-label", "Close");
     back.onclick = closeAdmin;
     head.appendChild(back);
-    head.appendChild(h("h1", null, IS_OWNER ? "Owner panel" : "Add-ons & Plugins"));
+    var brand = h("div", "abrand");
+    brand.appendChild(h("small", null, "BOA CINEMA \u2022 ADMIN"));
+    brand.appendChild(h("h1", null, IS_OWNER ? "Owner panel" : "Add-ons & Plugins"));
+    head.appendChild(brand);
+    var who = h("div", "aacct");
+    who.appendChild(h("span", "arole", IS_OWNER ? "Owner" : "Add-ons admin"));
+    if (ACC && ACC.email) who.appendChild(h("span", "aemail", String(ACC.email)));
+    var vsite = h("button", "abtn alt mini", "View site"); vsite.type = "button";
+    vsite.onclick = function () { if (ADMIN_PAGE) { try { location.href = "/"; } catch (e) { closeAdmin(); } } else closeAdmin(); };
+    who.appendChild(vsite);
+    if (ACC) { var sout = h("button", "abtn alt mini", "Sign out"); sout.type = "button"; sout.onclick = function () { acctDrop(false); }; who.appendChild(sout); }
+    head.appendChild(who);
     box.appendChild(head);
     var tabBar = h("div", "atabs");
     (IS_OWNER ? [["ov", "Overview"], ["ad", "Add-ons"], ["pl", "Plugins"], ["cs", "Custom Sources"], ["ads", "Ads"], ["nt", "Notices"], ["live", "Live TV"], ["int", "Integrations"]] : [["ad", "Add-ons"], ["pl", "Plugins"]]).forEach(function (t) {
-      var b = h("button", "atab" + (ADM_TAB === t[0] ? " on" : ""), t[1]);
-      b.onclick = function () { ADM_TAB = t[0]; showAdmTab(); };
+      var b = h("button", "atab" + (ADM_TAB === t[0] ? " on" : ""));
+      var ic = h("i", "atic"); ic.setAttribute("aria-hidden", "true");
+      ic.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="' + (ADM_ICON[t[0]] || ADM_ICON.ov) + '"/></svg>';
+      b.appendChild(ic); b.appendChild(h("span", null, t[1]));
+      b.onclick = function () { ADM_TAB = t[0]; try { localStorage.setItem("boa_admtab", t[0]); } catch (e) {} showAdmTab(); };
       b.setAttribute("data-tb", t[0]);
       b.setAttribute("aria-label", "Open " + t[1]);
       if (ADM_TAB === t[0]) b.setAttribute("aria-current", "page");
@@ -19073,7 +19264,7 @@ $("smclose").onclick = function () {
       var wrap = h("div", "asec"), head = h("div", "asechead");
       var bk = h("button", "abtn alt asback", "← Overview");
       bk.setAttribute("aria-label", "Back to Overview");
-      bk.onclick = function () { if (!IS_OWNER) { closeAdmin(); return; } ADM_TAB = "ov"; showAdmTab(); };
+      bk.onclick = function () { if (!IS_OWNER) { closeAdmin(); return; } ADM_TAB = "ov"; try { localStorage.setItem("boa_admtab", "ov"); } catch (e) {} showAdmTab(); };
       if (!IS_OWNER) bk.textContent = "← Close";
       var ttl = h("h2", null, title); ttl.setAttribute("tabindex", "-1");
       head.appendChild(bk); head.appendChild(ttl);
@@ -19203,7 +19394,7 @@ $("smclose").onclick = function () {
     function navCard(tab, title, subtxt) {
       var b = h("button", "ncard", ""), sm = h("span", null, ""), sb = h("em", null, subtxt);
       b.appendChild(h("b", null, title)); b.appendChild(sm); b.appendChild(sb); b.appendChild(h("i", null, "›"));
-      b.onclick = function () { ADM_TAB = tab; showAdmTab(); };
+      b.onclick = function () { ADM_TAB = tab; try { localStorage.setItem("boa_admtab", tab); } catch (e) {} showAdmTab(); };
       navWrap.appendChild(b);
       NAV[tab] = { b: b, sm: sm, sb: sb, title: title };
     }
@@ -20036,7 +20227,7 @@ $("smclose").onclick = function () {
     var CS = { list: null, saved: false, max: 20 };
     function csSave(list, msg) {
       return adm("/api/admin/custom-sources", { sources: list }).then(function (r) {
-        CS.list = r.sources; CS.saved = true; drawCs(); secCs.say(msg || "Saved");
+        CS.list = r.sources; CS.saved = true; CS.mem = r.kept === false; drawCs(); secCs.say(r.kept === false ? "Saved on this server, but its storage did not keep it. It works until the server restarts." : (msg || "Saved"));
       }).catch(function (e) { secCs.say("Couldn't save: " + e.message); });
     }
     function drawCs(edit) {
@@ -20044,7 +20235,7 @@ $("smclose").onclick = function () {
       B.textContent = "";
       if (CS.list === null) {
         B.appendChild(h("div", "note", "Loading..."));
-        adm("/api/admin/custom-sources").then(function (r) { CS.list = r.sources || []; CS.saved = !!r.saved; CS.max = r.max || 20; drawCs(); })
+        adm("/api/admin/custom-sources").then(function (r) { CS.list = r.sources || []; CS.saved = !!r.saved; CS.mem = !!r.mem; CS.max = r.max || 20; drawCs(); })
           .catch(function (e) { B.textContent = ""; B.appendChild(h("div", "note", "Couldn't load: " + e.message)); });
         return;
       }
@@ -20052,6 +20243,7 @@ $("smclose").onclick = function () {
       var info = h("div", "acard");
       info.appendChild(h("h3", null, "Custom Source Templates"));
       info.appendChild(h("p", null, "Tier 1 servers: healthy ones are shown first (SERVER 1, 2 ...) and your Plugins come after them as backups. Use {tmdbId}, {season} and {episode} in the links. Only add content you own, that is openly licensed, or that a partner has licensed to you."));
+      if (CS.mem) info.appendChild(h("p", null, "Warning: this server's storage is not returning the saved list, so it only lives in memory and will be lost on a restart."));
       if (!CS.saved) info.appendChild(h("p", null, "This is the starter example. It is OFF and limited to one TMDB id. Tap Save list to store it, or edit it first."));
       B.appendChild(info);
 
@@ -20066,11 +20258,15 @@ $("smclose").onclick = function () {
       var fV = inp("TV link, e.g. https://host/{tmdbId}/{season}/{episode}.mp4", edit && edit.tvUrlTemplate, "url");
       var fQ = inp("Quality hint, e.g. 720p", edit && edit.qualityHint); fQ.maxLength = 20;
       var fO = inp("Only these TMDB ids, comma separated (empty = every title)", edit && edit.onlyIds);
+      var jn = !!(edit && edit.json);
+      var jt = h("button", "abtn alt", ""); jt.type = "button";
+      function paintJ() { jt.textContent = "Link returns a JSON list of streams: " + (jn ? "YES" : "NO (direct video file)"); jt.setAttribute("aria-pressed", jn ? "true" : "false"); }
+      paintJ(); jt.onclick = function () { jn = !jn; paintJ(); };
       var on = !!(edit && edit.enabled);
       var tg = h("button", "abtn alt", ""); tg.type = "button";
       function paintO() { tg.textContent = "Enabled: " + (on ? "ON" : "OFF"); tg.style.background = on ? "#e50914" : ""; tg.style.color = on ? "#fff" : ""; tg.setAttribute("aria-pressed", on ? "true" : "false"); }
       paintO(); tg.onclick = function () { on = !on; paintO(); };
-      function itemNow() { return { id: edit && edit.id, label: fL.value, type: fT.value, movieUrlTemplate: fM.value, tvUrlTemplate: fV.value, qualityHint: fQ.value, onlyIds: fO.value, enabled: on }; }
+      function itemNow() { return { id: edit && edit.id, label: fL.value, type: fT.value, movieUrlTemplate: fM.value, tvUrlTemplate: fV.value, qualityHint: fQ.value, onlyIds: fO.value, json: jn, enabled: on }; }
       var sv = h("button", "abtn", isNew ? "Add source" : "Save changes"); sv.type = "button";
       sv.onclick = function () {
         if (!fL.value.trim() || (!fM.value.trim() && !fV.value.trim())) { secCs.say("Couldn't save: add a label and a movie or TV link"); return; }
@@ -20080,9 +20276,9 @@ $("smclose").onclick = function () {
         sv.disabled = true;
         csSave(next, isNew ? "Added" : "Saved").then(function () { sv.disabled = false; });
       };
-      [fL, fT, fM, fV, fQ, fO, tg, sv].forEach(function (el) { cF.appendChild(el); });
+      [fL, fT, fM, fV, fQ, fO, jt, tg, sv].forEach(function (el) { cF.appendChild(el); });
       if (!isNew) { var cx = h("button", "abtn alt", "Cancel"); cx.type = "button"; cx.onclick = function () { drawCs(); secCs.clear(); }; cF.appendChild(cx); }
-      B.appendChild(cF);
+      if (edit) B.appendChild(cF);          // editing: the form is on top; otherwise your list comes first and "Add a source" sits below it
 
       var cL = h("div", "acard");
       cL.appendChild(h("h3", null, "Your sources (" + CS.list.length + ")"));
@@ -20092,7 +20288,7 @@ $("smclose").onclick = function () {
         var row = h("div", "arow" + (i ? "" : " first"));
         row.style.cssText = "flex-direction:column;align-items:stretch;gap:6px";
         row.appendChild(h("b", null, (i + 1) + ". " + n.label));
-        var meta = h("span", null, (n.type === "both" ? "Movies + TV" : n.type === "tv" ? "TV" : "Movies") + (n.qualityHint ? " • " + n.qualityHint : "") + (n.onlyIds ? " • ids " + n.onlyIds : "") + " • " + (n.enabled ? "ON" : "OFF"));
+        var meta = h("span", null, (n.type === "both" ? "Movies + TV" : n.type === "tv" ? "TV" : "Movies") + (n.json ? " • JSON list" : "") + (n.qualityHint ? " • " + n.qualityHint : "") + (n.onlyIds ? " • ids " + n.onlyIds : "") + " • " + (n.enabled ? "ON" : "OFF"));
         meta.style.cssText = "font-size:12px;color:#a1a1aa"; row.appendChild(meta);
         var out = h("div", "note", ""); 
         var ac = h("div"); ac.style.cssText = "display:flex;gap:8px;flex-wrap:wrap";
@@ -20111,7 +20307,7 @@ $("smclose").onclick = function () {
           bs.disabled = true; out.textContent = "Testing...";
           adm("/api/admin/custom-sources", { action: "test", item: n, type: mt }).then(function (r) {
             bs.disabled = false;
-            out.textContent = r.error ? "Test failed: " + r.error : (r.ok ? (r.state === "ok" ? "Reachable" : "Host answered but refuses this check; the player will decide") : "Not reachable") + " (" + (r.ms || 0) + " ms)  " + (r.url || "");
+            out.textContent = r.error ? "Test failed: " + r.error : (r.count != null ? (r.ok ? "Works: " + r.count + " stream link" + (r.count === 1 ? "" : "s") + (r.sample && r.sample.length ? " (" + r.sample.join("; ") + ")" : "") : "No streams: " + (r.error2 || "empty answer")) : r.ok ? (r.state === "ok" ? "Reachable" : "Host answered but refuses this check; the player will decide") : "Not reachable") + " (" + (r.ms || 0) + " ms)  " + (r.url || "");
             out.style.wordBreak = "break-all";
           }).catch(function (e) { bs.disabled = false; out.textContent = "Test failed: " + e.message; });
         };
@@ -20126,6 +20322,7 @@ $("smclose").onclick = function () {
       });
       if (!CS.saved) { var sa = h("button", "abtn", "Save list"); sa.type = "button"; sa.onclick = function () { sa.disabled = true; csSave(CS.list, "Saved"); }; cL.appendChild(sa); }
       B.appendChild(cL);
+      if (!edit) B.appendChild(cF);
     }
     if (IS_OWNER) drawCs();
 
@@ -21443,8 +21640,8 @@ async function adminRoute(request, url, env) {
       return json(await providersPayload(env, url.searchParams.get("fresh") === "1"));
     }
     if (path === "/api/admin/custom-sources" && !isPost) {
-      const c = await getCustomSources(env);
-      return json({ sources: c.list, saved: c.saved, max: CUSTOM_MAX });
+      const c = await getCustomSources(env, true);
+      return json({ sources: c.list, saved: c.saved, mem: !!c.mem, max: CUSTOM_MAX });
     }
     if (!isPost) return json({ error: "not found" }, 404);
     if (!env.BOT_USERS) return json({ error: "Storage isn't connected (BOT_USERS)" }, 503);
@@ -21589,16 +21786,24 @@ async function adminRoute(request, url, env) {
         if (!tpl) return json({ ok: false, error: "No " + (mt === "tv" ? "TV" : "movie") + " template on this entry" });
         const id = String(body.id || "").replace(/\D/g, "").slice(0, 9) || (it.onlyIds ? it.onlyIds.split(",")[0] : "") || (mt === "tv" ? "1399" : "550");
         const url = fillTemplate(tpl, { tmdbId: id, season: Number(body.s) || 1, episode: Number(body.e) || 1 });
-        const t0 = Date.now(), st = await customProbe(url, CUSTOM_PROBE_MS);
+        const t0 = Date.now();
+        if (it.json) {
+          const jr = await customFetchList(url, CUSTOM_PROBE_MS, it);
+          return json({ ok: jr.items.length > 0, state: jr.items.length ? "ok" : "bad", ms: Date.now() - t0, url, count: jr.items.length, error2: jr.error, sample: jr.items.slice(0, 3).map((q) => (q.title || "") + (q.quality ? " [" + q.quality + "]" : "")) });
+        }
+        const st = await customProbe(url, CUSTOM_PROBE_MS);
         return json({ ok: st !== "bad", state: st, ms: Date.now() - t0, url });
       }
       const v = validateCustomSources(body.sources);
       if (v.error) return json({ error: "Couldn't save: " + v.error }, 400);
       await env.BOT_USERS.put(CUSTOM_SRC_KEY, JSON.stringify(v.list));
+      CUSTOM_MEM = v.list.map((x) => Object.assign({}, x));
+      let kept = true;
+      try { kept = (await rawKv(env).get(CUSTOM_SRC_KEY)) != null; } catch (e) { kept = false; }
       CUSTOM_LISTS.clear(); CUSTOM_COOL.clear();
       STREAM_CACHE.clear();
       STREAM_EPOCH++;                 // new lookups on this server skip older cached lists
-      return json({ sources: v.list, saved: true, max: CUSTOM_MAX });
+      return json({ sources: v.list, saved: true, kept, max: CUSTOM_MAX });
     }
     if (path === "/api/admin/picks") {
       if (body.reset) {

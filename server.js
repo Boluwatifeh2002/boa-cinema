@@ -124,21 +124,57 @@ const CONFIG = {
   OWNER_ID: process.env.OWNER_ID
 };
 
-// Polyfill Cloudflare's 'caches' API for Node.js environments
+// Polyfill Cloudflare's 'caches' API for Node.js environments.
+// Memory-safe: entries keep plain bytes (never a live Response), honour max-age (default 5 min), and the store is capped by entry count and by total size.
+// match() returns a fresh Response every time, so a cached answer can be read again and again.
+const MEMCACHE_MAX_ENTRIES = Number(process.env.MEMCACHE_MAX_ENTRIES) || 300;
+const MEMCACHE_MAX_BYTES = (Number(process.env.MEMCACHE_MAX_MB) || 16) * 1024 * 1024;
+const MEMCACHE_ENTRY_MAX = 512 * 1024;       // a bigger body is simply not cached
+const memoryCache = new Map();               // url -> { status, headers, body, exp, size }
+let memoryCacheBytes = 0;
+function memCacheDrop(k) {
+  const e = memoryCache.get(k);
+  if (e) { memoryCacheBytes -= e.size; memoryCache.delete(k); }
+}
+function memCachePurge() { memoryCache.clear(); memoryCacheBytes = 0; }
 if (typeof globalThis.caches === 'undefined') {
-  const memoryCache = new Map();
+  const keyOf = (req) => (typeof req === 'string' ? req : req && req.url);
   const cacheStore = {
-    match: async (req) => memoryCache.get(typeof req === 'string' ? req : req?.url),
-    put: async (req, res) => {
-      if (res) memoryCache.set(typeof req === 'string' ? req : req?.url, res.clone());
+    match: async (req) => {
+      const k = keyOf(req), e = memoryCache.get(k);
+      if (!e) return undefined;
+      if (e.exp <= Date.now()) { memCacheDrop(k); return undefined; }
+      memoryCache.delete(k); memoryCache.set(k, e);           // most recently used goes last
+      return new Response(e.body.length ? e.body : null, { status: e.status, headers: e.headers });
     },
-    delete: async (req) => memoryCache.delete(typeof req === 'string' ? req : req?.url)
+    put: async (req, res) => {
+      const k = keyOf(req);
+      if (!res || !k) return;
+      const len = Number(res.headers.get('content-length')) || 0;
+      if (len > MEMCACHE_ENTRY_MAX) return;
+      let body;
+      try { body = Buffer.from(await res.clone().arrayBuffer()); } catch { return; }
+      if (body.length > MEMCACHE_ENTRY_MAX) return;
+      const cc = String(res.headers.get('cache-control') || '');
+      const m = /(?:s-maxage|max-age)=(\d+)/i.exec(cc);
+      const ttl = /no-store|no-cache|private/i.test(cc) ? 0 : (m ? Number(m[1]) * 1000 : 300000);
+      if (ttl <= 0) return;
+      const headers = {};
+      for (const [hk, hv] of res.headers.entries()) headers[hk] = hv;
+      memCacheDrop(k);
+      const size = body.length + k.length + 200;
+      memoryCache.set(k, { status: res.status, headers, body, exp: Date.now() + ttl, size });
+      memoryCacheBytes += size;
+      while ((memoryCache.size > MEMCACHE_MAX_ENTRIES || memoryCacheBytes > MEMCACHE_MAX_BYTES) && memoryCache.size) memCacheDrop(memoryCache.keys().next().value);
+    },
+    delete: async (req) => { const k = keyOf(req), had = memoryCache.has(k); memCacheDrop(k); return had; }
   };
   globalThis.caches = {
     default: cacheStore,
     open: async () => cacheStore
   };
 }
+setInterval(() => { const n = Date.now(); for (const [k, e] of memoryCache) if (e.exp <= n) memCacheDrop(k); }, 60000).unref();
 
 import worker from './boacinemaupdatedWorker.js';
 
@@ -309,6 +345,7 @@ async function sendBuf(req, res, status, hdrs, buf, opts = {}) {
 }
 
 const PORT = process.env.PORT || 8787;
+const MAX_BODY = (Number(process.env.MAX_BODY_MB) || 4) * 1024 * 1024;   // request bodies are small JSON; a bigger one is refused instead of held in memory
 
 // ---- accounts: this server never touches D1, it asks the Worker who the caller is ----
 const WORKER_BASE = (process.env.WORKER_URL || 'https://silent-block-5183.adesanyaalexandra.workers.dev').replace(/\/+$/, '');
@@ -345,8 +382,19 @@ const server = createServer(async (req, res) => {
     let body = null;
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       const chunks = [];
-      for await (const chunk of req) {
-        chunks.push(chunk);
+      let got = 0, tooBig = Number(req.headers['content-length']) > MAX_BODY;
+      if (!tooBig) {
+        for await (const chunk of req) {
+          got += chunk.length;
+          if (got > MAX_BODY) { tooBig = true; break; }
+          chunks.push(chunk);
+        }
+      }
+      if (tooBig) {
+        res.statusCode = 413; res.setHeader('content-type', 'application/json'); res.setHeader('connection', 'close');
+        res.end('{"error":"Request too large"}');
+        try { req.destroy(); } catch {}
+        return;
       }
       body = Buffer.concat(chunks);
     }
@@ -502,11 +550,25 @@ if (!onRender) {
     }
 
     // Other text responses (app page, scripts, JSON, playlists): compress when the client supports it.
+    // The body is read in pieces: up to MAX_BUFFER it is compressed and sent, anything bigger is streamed on without being held in memory.
     const clen = Number(hdrs['content-length']) || 0;
+    let reader = null, firstChunks = null;
     if (response.body && COMPRESSIBLE.test(ctype) && !hdrs['content-encoding'] && response.status !== 206 && response.status !== 204 && response.status !== 304 && req.method !== 'HEAD' && clen <= MAX_BUFFER && pickEncoding(req)) {
-      const buf = Buffer.from(await response.arrayBuffer());
-      await sendBuf(req, res, response.status, hdrs, buf);
-      return;
+      reader = response.body.getReader();
+      res.on('close', () => { reader.cancel().catch(() => {}); });
+      const got = [];
+      let n = 0, finished = false;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) { finished = true; break; }
+        got.push(value); n += value.length;
+        if (n > MAX_BUFFER) break;
+      }
+      if (finished) {
+        await sendBuf(req, res, response.status, hdrs, Buffer.concat(got));
+        return;
+      }
+      firstChunks = got;
     }
 
     res.statusCode = response.status;
@@ -517,8 +579,14 @@ if (!onRender) {
     if (!response.body) {
       res.end();
     } else {
-      const reader = response.body.getReader();
-      res.on('close', () => { reader.cancel().catch(() => {}); });
+      if (!reader) {
+        reader = response.body.getReader();
+        res.on('close', () => { reader.cancel().catch(() => {}); });
+      }
+      for (const c of firstChunks || []) {
+        if (res.destroyed) break;
+        if (!res.write(c)) await new Promise((r) => res.once('drain', r).once('close', r));
+      }
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
@@ -535,6 +603,22 @@ if (!onRender) {
     res.end('Internal Server Error');
   }
 });
+
+// ---- memory watch: one line every 5 minutes in the Render log; above the soft limit the in-memory caches are emptied ----
+const MEM_SOFT = (Number(process.env.MEM_SOFT_MB) || 400) * 1024 * 1024;     // Render Starter/Free = 512 MB: act well before the kill
+let memTick = 0;
+function memCheck() {
+  const m = process.memoryUsage();
+  if (m.rss > MEM_SOFT) {
+    memCachePurge(); ZCACHE.clear(); roleMemo.clear();
+    try { if (typeof globalThis.__trimCaches === 'function') globalThis.__trimCaches(); } catch {}
+    try { if (typeof globalThis.gc === 'function') globalThis.gc(); } catch {}
+    console.warn('[mem] over soft limit: caches emptied. rss=' + Math.round(m.rss / 1048576) + 'MB');
+  }
+  if (++memTick % 5 === 1) console.log('[mem] rss=' + Math.round(m.rss / 1048576) + 'MB heap=' + Math.round(m.heapUsed / 1048576) + 'MB ext=' + Math.round(m.external / 1048576) + 'MB cache=' + memoryCache.size + '/' + Math.round(memoryCacheBytes / 1024) + 'KB');
+}
+setInterval(memCheck, 60000).unref();
+globalThis.__memStats = () => { const m = process.memoryUsage(); return { rssMB: Math.round(m.rss / 1048576), heapMB: Math.round(m.heapUsed / 1048576), extMB: Math.round(m.external / 1048576), cache: memoryCache.size, uptimeS: Math.round(process.uptime()) }; };
 
 server.listen(PORT, () => {
   console.log(`Server running at http://localhost:${PORT}`);
