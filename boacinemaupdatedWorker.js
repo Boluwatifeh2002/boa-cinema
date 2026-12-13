@@ -1455,7 +1455,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-13.202";
+const APP_VERSION = "2026-12-13.203";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 var OFFHTML='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Boa Cinema</title><style>html,body{margin:0;height:100%;background:#0a0a0a;color:#e4e4e7;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}body{display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}b{display:block;font-size:20px;margin:14px 0 6px}p{margin:0 0 20px;color:#a3a3a8}button{border:0;border-radius:999px;padding:12px 28px;font-weight:800;font-size:15px;background:#e50914;color:#fff}.i{font-size:44px}</style></head><body><div><div class="i">&#128268;</div><b>You are offline</b><p>Boa Cinema needs a connection to open for the first time. Your saved downloads will appear here once the app has opened once.</p><button onclick="location.reload()">Retry</button></div><script>addEventListener("online",function(){location.reload()})</script></body></html>';
@@ -13426,14 +13426,15 @@ html.supopen #cmsh{background:#0D0809}
           if (closed || adActive) return;
           if (v.duration > 0 && v.readyState >= 2) return;
           var now = Date.now(), be = bufEnd(), flowing = v.readyState >= 1 || be > 0 || (v.duration > 0 && isFinite(v.duration));
-          if (be > lastEnd) { lastEnd = be; lastGrow = now; }
+          if (be > lastEnd + 0.25) { lastEnd = be; lastGrow = now; }
           if (flowing) {
-            if (now - t0 < 30000 && now - lastGrow < 12000) { tick(); return; }
+            if (now - t0 < 20000 && now - lastGrow < 8000) { tick(); return; }
             why = why || "The stream connected but stopped sending data.";
           } else {
             if (now - t0 < conn) { tick(); return; }
             why = why || "No data after " + Math.round(conn / 1000) + " seconds. The host is too slow or is blocking this link.";
           }
+          try { if (url) hostSlow(url); } catch (e) {}
           if (fatalFn) fatalFn();
         }, 1000);
       })();
@@ -13503,8 +13504,9 @@ html.supopen #cmsh{background:#0D0809}
           }
         }
         // 1) the remaining web-friendly servers in rank order (SERVER 2-7)
-        for (var i = 0; i < L.length; i++) {
+        for (var pass = 0; pass < 2; pass++) for (var i = 0; i < L.length; i++) {
           if (tried[i] || L[i].tier === "r" || L[i].tor || triedU[L[i].st.url] || failedU[L[i].st.url] || L[i].urls.indexOf(url) > -1) continue;
+          if (pass === 0 && hostIsSlow(L[i].st.url)) continue;      // servers that were slow earlier in this session go last
           switchTo(i, true);
           return;
         }
