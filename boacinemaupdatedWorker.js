@@ -1455,7 +1455,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-12.199";
+const APP_VERSION = "2026-12-13.202";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 var OFFHTML='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Boa Cinema</title><style>html,body{margin:0;height:100%;background:#0a0a0a;color:#e4e4e7;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}body{display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}b{display:block;font-size:20px;margin:14px 0 6px}p{margin:0 0 20px;color:#a3a3a8}button{border:0;border-radius:999px;padding:12px 28px;font-weight:800;font-size:15px;background:#e50914;color:#fff}.i{font-size:44px}</style></head><body><div><div class="i">&#128268;</div><b>You are offline</b><p>Boa Cinema needs a connection to open for the first time. Your saved downloads will appear here once the app has opened once.</p><button onclick="location.reload()">Retry</button></div><script>addEventListener("online",function(){location.reload()})</script></body></html>';
@@ -7994,6 +7994,135 @@ html.supopen #cmsh{background:#0D0809}
 /* v.161: seek feedback is one clean line under the top bar, no box, never on the seek buttons */
 #player .pfx,#player .pfx.l,#player .pfx.r{top:calc(var(--ptop-h,56px) + 14px)!important;bottom:auto!important;left:50%!important;right:auto!important;transform:translateX(-50%)!important;padding:0!important;gap:6px!important;background:none!important;border:0!important;box-shadow:none!important;-webkit-backdrop-filter:none!important;backdrop-filter:none!important;font-size:20px!important;font-weight:700!important;color:#fff!important;text-shadow:0 1px 4px #000,0 0 10px #000;white-space:nowrap!important;flex-direction:row!important;border-radius:0!important}
 #player .pfx svg{width:22px;height:22px;filter:drop-shadow(0 1px 4px #000)}
+/* v.200 server screen redesign: tiles, sheet, TV panel. Scoped to #streammodal / #srvsheet / #srvback only. */
+#streammodal,#streammodal *,#srvsheet,#srvsheet *{font-family:system-ui,Roboto,"Segoe UI",sans-serif!important;letter-spacing:normal!important}
+#streammodal{background:linear-gradient(160deg,#33080d 0%,#0f171e 48%,#07304a 100%)!important;color:#f5f3f4}
+#streammodal .note,#streammodal .fetchnote,#streammodal .tierbar .fetchnote{color:#a9b7c4}
+#streammodal :focus-visible,#srvsheet :focus-visible{outline:3px solid #00a8e1!important;outline-offset:2px!important}
+#streammodal .shead .rfbtn,#streammodal .shead .ib{min-height:44px}
+#streammodal .shead .rfbtn{font-size:15px;background:#1f3344;color:#f5f3f4;border:1px solid #35506a}
+#streammodal #smpriv{background:#152330;border:1px solid #27394a;color:#f5f3f4}
+#streammodal #smpriv .prtx small{color:#a9b7c4}
+#streammodal .gdrop{background:#152330;border:1px solid #27394a}
+#streammodal .gdlist{background:#0f171e}
+#streammodal .gdo{color:#a9b7c4;min-height:44px}
+#streammodal .gdo.on{color:#f5f3f4;background:#1f3344;box-shadow:inset 0 0 0 1px #00a8e1}
+#streammodal .gdhead{min-height:48px}
+#streammodal .srvmore,#streammodal .fnote .retry,#streammodal .srvhost>.retry{min-height:44px;font-size:15px;background:#1f3344;border:1px solid #35506a;color:#f5f3f4;border-radius:12px;padding:0 16px}
+#streammodal .srvhost{display:grid!important;grid-template-columns:1fr 1fr;gap:10px;align-items:stretch}
+#streammodal .srvhost>.srvf,#streammodal .srvhost>.retry,#streammodal .srvhost>.srvlangh,#streammodal .srvhost>.fnote,#streammodal .srvhost>.srvdisc,#streammodal .srvhost>.note{grid-column:1/-1}
+#streammodal .srvhost>.retry{margin:0!important;justify-self:stretch;text-align:center}
+#streammodal .srvhost>.srvlangh{margin:12px 2px 0!important;color:#a9b7c4!important;font-size:13px!important;font-weight:700!important;text-transform:uppercase}
+#streammodal .srvhost>.srvdisc{color:#a9b7c4;font-size:13px;text-align:center;padding:8px 0}
+#streammodal .srvhost>.srvt{display:flex!important;flex-direction:column;gap:10px;margin:0!important;padding:12px 14px!important;min-width:0;min-height:68px;justify-content:center;border-radius:14px!important;background:#152330!important;border:1px solid #27394a!important;box-shadow:none!important;color:#f5f3f4;cursor:pointer}
+#streammodal .srvhost>.srvt.sel{border-color:#00a8e1!important}
+#streammodal .srvfm{display:flex;align-items:center;gap:12px;min-width:0}
+#streammodal .srvfm{align-items:flex-start}
+#streammodal .srvfm .srvdot{flex:none;width:12px;height:12px;border-radius:50%;box-shadow:none!important;margin:5px 0 0}
+#streammodal .srvf .srvfm .srvdot{margin-top:8px}
+#streammodal .srvtx2{display:flex;flex-direction:column;gap:2px;min-width:0}
+#streammodal .srvtx2 b{font-size:16px;font-weight:700;color:#f5f3f4;white-space:nowrap}
+#streammodal .srvtx2 span{font-size:14px;color:#a9b7c4;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#streammodal .srvtx2 .srvtag{font-style:normal;font-size:13px;font-weight:600;color:#e8b04b}
+#streammodal .srvhost>.srvf{cursor:default;padding:16px!important;gap:12px;background:linear-gradient(135deg,#46101a,#0c3a58)!important;border:1px solid #35506a!important}
+#streammodal .srvf .srvfl{font-size:13px;font-weight:700;color:#a9b7c4;text-transform:uppercase}
+#streammodal .srvf .srvfm{cursor:pointer}
+#streammodal .srvf .srvtx2 b{font-size:20px}
+#streammodal .srvf .srvfa{display:flex;gap:10px}
+#streammodal .srvf .srvfa .splaybtn{flex:1 1 auto;min-height:48px;height:48px;border-radius:12px;border:0;box-shadow:none;background:linear-gradient(90deg,#e50914,#0073b1)!important;color:#fff;font-size:17px;font-weight:700}
+#streammodal .srvf .note{padding:0;font-size:14px}
+#streammodal .srvf .note:empty{display:none}
+#streammodal .ssbtn,#srvsheet .ssbtn{min-height:48px;height:48px;padding:0 18px;border-radius:12px;border:1px solid #35506a;background:#1f3344;color:#f5f3f4;font-size:16px;font-weight:600}
+#srvsheet .ssbtn:disabled{opacity:.4}
+#srvback{display:none;position:fixed;inset:0;z-index:96;background:rgba(0,0,0,.62)}
+#srvback.on{display:block}
+#srvsheet{display:none;position:fixed;left:0;right:0;bottom:0;z-index:97;max-height:88vh;max-height:88dvh;overflow-y:auto;box-sizing:border-box;padding:8px 16px calc(var(--sab,0px) + 16px);border-radius:20px 20px 0 0;border:1px solid #35506a;border-bottom:0;background:linear-gradient(170deg,#2a0d16,#0f171e 45%,#0a2b41);color:#f5f3f4;-webkit-overflow-scrolling:touch}
+#srvsheet.on{display:block}
+#srvsheet .ssgrab{width:44px;height:5px;border-radius:3px;background:#35506a;margin:4px auto 12px}
+#srvsheet .sshd{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px}
+#srvsheet .sstt b{display:block;font-size:22px;font-weight:700}
+#srvsheet .sstt span{display:block;font-size:15px;color:#a9b7c4;margin-top:2px}
+#srvsheet .ssx{flex:none;width:48px;height:48px;border-radius:50%;border:0;background:#1f3344;color:#f5f3f4;font-size:28px;line-height:1}
+#srvsheet .ssb{display:block}
+#srvsheet .note{padding:0 0 10px;font-size:14px;color:#a9b7c4;line-height:1.4}
+#srvsheet .note:empty{display:none}
+#srvsheet .vrfok{display:inline-block;margin:0 0 10px;font-size:13px;color:#4cc38a}
+#srvsheet .srvact{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:0 0 12px}
+#srvsheet .srvact>.splaybtn:last-child:nth-child(even){grid-column:1/-1}
+#srvsheet .srvact>.splaybtn:first-child{grid-column:1/-1}
+#srvsheet .splaybtn{min-height:48px;height:auto;width:auto;margin:0;padding:10px 14px;border-radius:12px;border:1px solid #35506a;background:#1f3344;color:#f5f3f4;font-size:16px;font-weight:600;box-shadow:none;white-space:normal;flex:none}
+#srvsheet .srvact>.splaybtn:first-child{background:linear-gradient(90deg,#e50914,#0073b1);border:0;color:#fff;font-weight:700;font-size:17px}
+#srvsheet .splaybtn.vlc,#srvsheet .splaybtn.vlcon{color:#e8b04b;border-color:#e8b04b;background:#1f3344}
+#srvsheet .splaybtn.dlb.off{opacity:.45}
+#srvsheet .splaybtn.dlb::before{content:none}
+#srvsheet .srvdlrow{margin:0 0 12px}
+#srvsheet .srvdlrow .splaybtn{width:100%}
+#srvsheet .srvmore{display:block;width:100%;min-height:48px;margin:0 0 10px;padding:0 16px;border-radius:12px;border:1px solid #35506a;background:#1f3344;color:#f5f3f4;font-size:16px;font-weight:600;text-align:center}
+#srvsheet .srvalts{margin:0 0 10px;padding:0;border:0}
+#srvsheet .srvalt{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 8px;padding:10px 12px;border-radius:12px;background:#152330;border:1px solid #27394a}
+#srvsheet .srvalt span{flex:1 1 100%;font-size:14px;color:#a9b7c4}
+#srvsheet .srvalt .splaybtn{min-height:44px;padding:8px 16px;font-size:15px}
+#srvsheet .srvdet{margin:0 0 10px!important;padding:0!important;border:0!important}
+#srvsheet .srvdet span{display:block;font-size:14px;color:#a9b7c4}
+#srvsheet .lchips{margin:8px 0 0}
+#srvsheet .lchip{font-size:13px;color:#f5f3f4;background:#152330;border:1px solid #27394a}
+#srvsheet .srvhint{margin:0 0 10px;padding:10px 12px;border:1px solid #e8b04b;border-radius:12px;background:transparent;color:#e8b04b;font-size:14px;line-height:1.4}
+#srvsheet .ssnav{display:flex;gap:10px;margin-top:6px}
+#srvsheet .ssnav .ssbtn{flex:1 1 0}
+#srvsheet .sscn{display:block;width:100%;margin-top:10px;background:transparent}
+@media (min-width:1000px){
+  #streammodal.open{flex-direction:row!important;flex-wrap:wrap;align-items:flex-start;align-content:flex-start;gap:12px;padding:5vh calc(5vw + min(400px,32vw) + 24px) 5vh 5vw!important}
+  #streammodal .shead{flex:0 0 100%;margin:0}
+  #streammodal #smpriv{order:1;flex:0 0 auto;margin:0!important;padding:8px 14px!important}
+  #streammodal #smpriv .prtx small{display:none}
+  #streammodal #smpriv .ipst{margin:0 0 0 8px!important;display:inline-flex}
+  #streammodal #smpriv label{gap:10px}
+  #streammodal #smpriv{display:flex!important;align-items:center}
+  #streammodal #smsubs{order:1;flex:0 0 auto}
+  #streammodal #smsubs:empty{display:none}
+  #streammodal #smplayer{order:2;flex:0 0 100%}
+  #streammodal #smlist{display:contents}
+  #streammodal #smlist>.note.center{order:3;flex:0 0 100%}
+  #streammodal:not(.qwait) #smlist>.tierbar{order:1;display:flex!important;flex:1 1 auto;flex-wrap:wrap;align-items:center;gap:10px;margin:0}
+  #streammodal #smlist>.tierbar .fetchnote{display:none}
+  #streammodal #smlist>.tierbar .gdrop{flex:0 1 220px;min-width:170px;overflow:visible;margin:0}
+  #streammodal #smlist>.tierbar .gdrop .gdlist{position:absolute;top:calc(100% + 6px);left:0;min-width:100%;z-index:6;border:1px solid #35506a;border-radius:12px;box-shadow:0 12px 30px rgba(0,0,0,.5)}
+  #streammodal #smlist>.tierbar .gdrop.gtor{flex:0 1 240px}
+  #streammodal #smlist>.srvmore{display:none!important}
+  #streammodal #smlist>.srvhost{order:3;flex:0 0 100%;grid-template-columns:repeat(3,1fr)}
+  #streammodal :focus-visible,#srvsheet :focus-visible{outline-width:4px!important}
+  #srvback,#srvback.on{display:none}
+  #srvsheet{left:auto;right:5vw;top:5vh;bottom:5vh;width:min(400px,32vw);max-height:none;border-radius:18px;border:1px solid #35506a;padding:18px}
+  #srvsheet.on{display:block}
+  #srvsheet .ssgrab,#srvsheet .ssx,#srvsheet .sscn{display:none}
+  #streammodal .srvtx2 span,#streammodal .fnote,#streammodal .srvtx2 .srvtag,#streammodal .srvhost>.srvdisc,#srvsheet .note,#srvsheet .srvhint,#srvsheet .srvdet span,#srvsheet .sstt span,#srvsheet .srvalt span,#srvsheet .lchip{font-size:16px}
+}
+/* v.200 player: one font, visible focus ring; black backdrop and larger controls on big screens */
+#player,#player *{font-family:system-ui,Roboto,"Segoe UI",sans-serif!important;letter-spacing:normal!important}
+#player :focus-visible{outline:3px solid #00a8e1!important;outline-offset:2px!important}
+#player .ptnext{display:none;position:absolute;left:50%;top:calc(50% + 78px);transform:translateX(-50%);z-index:9;min-height:48px;padding:0 22px;border-radius:24px;border:1px solid #4a4a50;background:#1b1b1e;color:#fff;font-size:16px;font-weight:600;box-shadow:none}
+#player .ptnext.on{display:block}
+@media (min-width:1000px){
+  #player{background:#000!important}
+  #player .pamb{display:none!important}
+  #player *{text-shadow:none!important}
+  #player .pbtn,#player .ptxt,#player .pcb,#player .ptnext,#player .sthumb{box-shadow:none!important}
+  #player .pbtn svg,#player .pcb svg{filter:none!important}
+  #player .ptop{padding-left:5vw!important;padding-right:5vw!important;padding-top:3vh!important;height:auto!important;align-items:center}
+  #player .ptitle{font-size:22px!important;font-weight:700}
+  #player .pright{gap:12px!important;align-items:center}
+  #player .ptop .pbtn,#player .prow .pbtn:not(.pcdup){width:48px!important;height:48px!important;min-width:48px;min-height:48px}
+  #player .ptxt:not(.pcirc):not(.ptgl):not(.pmore){min-height:48px!important;height:48px!important;padding:0 20px!important;font-size:16px!important;border-radius:24px!important;display:inline-flex;align-items:center;justify-content:center;white-space:nowrap}
+  #player .pcirc{width:48px!important;height:48px!important;min-width:48px}
+  #player .pbot{padding-left:5vw!important;padding-right:5vw!important;padding-bottom:4vh!important}
+  #player .prow{gap:12px!important;align-items:center;min-height:56px}
+  #player .pgrp{display:flex;gap:12px}
+  #player .pvol{width:120px}
+  #player .ptime{font-size:16px!important}
+  #player .ptry,#player .pmsg,#player .pmsg *{font-size:16px!important}
+  #player .ptry{top:calc(3vh + 72px)!important}
+  #player .pspin::after{font-size:16px!important}
+}
 </style>
 <div id="bsplash" aria-hidden="true"><div class="bs-bg"></div><div class="bs-word"><span class="bs-B">B</span><span class="bs-oa"><i>oa</i></span></div></div>
 <script>
@@ -9928,7 +10057,12 @@ html.supopen #cmsh{background:#0D0809}
   var HOSTF = {};
   try { HOSTF = JSON.parse(sessionStorage.getItem("boa_hostf") || "{}") || {}; } catch (e) { HOSTF = {}; }
   function hostFail(u) { var k = dlKey(u); if (/^https?:/i.test(k)) return; HOSTF[k] = (HOSTF[k] || 0) + 1; try { sessionStorage.setItem("boa_hostf", JSON.stringify(HOSTF)); } catch (e) {} }
-  function hostPen(u) { var k = dlKey(u); return /^https?:/i.test(k) ? 0 : Math.min(2, HOSTF[k] || 0); }
+  // v.201: hosts that stalled playback or crawled a download are remembered for this session only; they sink in the ranking and show a "Slow here" chip
+  var HOSTS = {}, SLOWU = {};
+  try { HOSTS = JSON.parse(sessionStorage.getItem("boa_hosts") || "{}") || {}; } catch (e) { HOSTS = {}; }
+  function hostSlow(u) { var k = dlKey(u); SLOWU[String(u || "")] = 1; if (/^https?:/i.test(k)) return; HOSTS[k] = Math.min(3, (HOSTS[k] || 0) + 1); try { sessionStorage.setItem("boa_hosts", JSON.stringify(HOSTS)); } catch (e) {} }
+  function hostIsSlow(u) { var k = dlKey(u); return !!SLOWU[String(u || "")] || (!/^https?:/i.test(k) && (HOSTS[k] || 0) >= 2); }
+  function hostPen(u) { var k = dlKey(u); return /^https?:/i.test(k) ? 0 : Math.min(2, (HOSTF[k] || 0) + ((HOSTS[k] || 0) >= 1 ? 1 : 0)); }
   function dlBlocked(u) { return !!DLBLK[dlKey(u)]; }
   function dlMarkBlk(u) { DLBLK[dlKey(u)] = 1; try { sessionStorage.setItem("boa_dlblk", JSON.stringify(DLBLK)); } catch (e) {} }
   // a stream the browser can save: a real file / playlist, not heavy (MKV, big remux), not torrent, not a host that already refused
@@ -10228,7 +10362,7 @@ html.supopen #cmsh{background:#0D0809}
           if (pr.total && room && pr.total > room * 0.95) { if (kind === "file") { dlNative(st, c); return; } toast("Not enough space: needs " + fmtB(pr.total) + ", about " + fmtB(room) + " free."); return; }
           if (dlIsIOS() && !dlStandalone() && pr.total > 7e8) { if (kind === "file") { dlNative(st, c); return; } toast("Large file on iPhone Safari: add Boa Cinema to your Home Screen first (Share, then Add to Home Screen)."); return; }
           var it = { id: "d" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), key: key, owner: dlWho(), mt: c.mt, tid: c.id, s: c.s, e: c.e, title: c.title, base: c.base,
-            url: st.url, hdr: st.headers || null, kind: kind, via: pr.via, q: sd && sd.q ? sd.q : 0, prov: st.provider || "", ft: String(st.title || "").slice(0, 160), mime: dlMime({ url: st.url }, pr.type), ch: DLCH,
+            url: st.url, hdr: st.headers || null, kind: kind, via: pr.via, rg: pr.ranges !== false, q: sd && sd.q ? sd.q : 0, prov: st.provider || "", ft: String(st.title || "").slice(0, 160), mime: dlMime({ url: st.url }, pr.type), ch: DLCH,
             pimg: "", bimg: "", ov: String((c.meta && c.meta.o) || "").slice(0, 420), sub: null, status: "queued", bytes: 0, n: 0, total: pr.total || 0, cur: 0, created: Date.now(), err: "" };
           if (kind === "hls") { try { caches.open("boa-lib").then(function (ca) { return ca.add(HLS_URL); }).catch(function () {}); } catch (x) {} }
           Promise.all([dlPoster(c.meta && c.meta.p), dlSub()]).then(function (r) {
@@ -10340,6 +10474,7 @@ html.supopen #cmsh{background:#0D0809}
           else if (row && row.bg === 0 && row.status === "paused") { it.bg = 0; it.bytes = 0; it.n = 0; end(0); }
           else if (br.result === "failure" || br.failureReason) { it.bg = 0; end(0); }
           else if (!document.hidden && !(br.downloaded > 0) && Date.now() - t0 > 25000) { try { br.abort(); } catch (x) {} it.bg = 0; end(0); }   // the phone never started it: use the normal download instead
+          else if (!document.hidden && dlParOK(it) && Date.now() - t0 > 45000 && (br.downloaded || 0) / ((Date.now() - t0) / 1000) < 204800) { try { br.abort(); } catch (x) {} it.bg = 0; end(0); }   // v.202: crawling in the background: switch to the faster 3-connection save
         }).catch(function () {});
       }
       br.addEventListener("progress", function () { it.cur = br.downloaded || 0; dlTick(); });
@@ -10369,10 +10504,100 @@ html.supopen #cmsh{background:#0D0809}
   function dlRunFile(it) {
     return dlBgTry(it).then(function (ok) { return ok ? null : dlRunFile2(it); });
   }
+  // ---- v.202 parallel download: one file, 3 range connections (direct hosts only, 80 MB and up). Chunks are stored by index, so the saved
+  // copy is identical to a single-connection save. Any refusal (no 206, 403/429, wrong range) falls back to the normal single connection.
+  var DLPARBAD = {};
+  function dlParOK(it) {
+    if (it.nopar || it.kind !== "file" || it.via !== "direct" || it.rg === false || !(it.total >= 83886080)) return false;
+    if (lsGet("boa_dlpar", "1") === "0" || DLPARBAD[dlKey(it.url)]) return false;
+    return true;
+  }
+  function parSync(it, fl) {
+    var C = Math.ceil(it.total / DLCH), n = 0, i, p = it.par;
+    for (i = 0; i < p.length; i++) n += p[i][2] - p[i][0];
+    var b = n * DLCH;
+    if (p[p.length - 1][2] >= C) b -= (C * DLCH - it.total);
+    it.bytes = Math.max(0, Math.min(it.total, b));
+    it.pfx = Math.min(it.total, p[0][2] * DLCH);
+    it.cur = Math.min(it.total, it.bytes + (fl || 0));
+  }
+  function dlParBack(it) {
+    var p = it.par, k = p && p[0] ? p[0][2] : 0;
+    it.nopar = 1; DLPARBAD[dlKey(it.url)] = 1;
+    it.n = k; it.bytes = Math.min(it.total || 0, k * DLCH); it.cur = it.bytes; it.pfx = it.bytes; delete it.par;
+    return dlSave(it);
+  }
+  function dlRunPar(it, ctl, src) {
+    var C = Math.ceil(it.total / DLCH), N = 3, k;
+    if (!it.par || !it.par.length) {
+      var from = it.bytes > 0 ? Math.min(C, it.n || 0) : 0, per = Math.ceil((C - from) / N);
+      it.par = [];
+      for (k = 0; k < N; k++) { var a = from + k * per, e = Math.min(C, from + (k + 1) * per); if (a < e) it.par.push([a, e, a]); }
+      if (!it.par.length) { it.status = "done"; it.done = Date.now(); return dlSave(it); }
+    }
+    var infl = [], lastB = Date.now(), err = null, t0 = Date.now(), mark = [[Date.now(), it.bytes || 0]], noted = false, pc = new AbortController();
+    try { ctl.signal.addEventListener("abort", function () { pc.abort(); }); } catch (e) {}
+    function fl() { var s = 0; infl.forEach(function (x) { s += x || 0; }); return s; }
+    function bad(why) { var e = new Error(why); e.parfb = 1; return e; }
+    function worker(w, seg) {
+      function go() {
+        if (seg[2] >= seg[1] || err) return Promise.resolve();
+        var a = seg[2] * DLCH, b = Math.min(it.total, seg[1] * DLCH) - 1, idx0 = seg[2];
+        return fetch(src, { headers: { Range: "bytes=" + a + "-" + b }, signal: pc.signal, cache: "no-store" }).then(function (r) {
+          if (r.status !== 206) { try { r.body && r.body.cancel(); } catch (x) {} throw bad("The host does not allow several connections."); }
+          var cr = /bytes (\d+)-(\d+)\/(\d+)/.exec(r.headers.get("content-range") || "");
+          if (!cr || +cr[1] !== a || +cr[3] !== it.total) { try { r.body && r.body.cancel(); } catch (x) {} throw bad("Unexpected range answer."); }
+          var rd = r.body.getReader(), buf = new Uint8Array(DLCH), fill = 0, pend = Promise.resolve(), nx = idx0;
+          function flush(len) {
+            var ab = len === DLCH ? buf.buffer : buf.slice(0, len).buffer, idx = nx++;
+            if (len === DLCH) buf = new Uint8Array(DLCH);
+            fill = 0; infl[w] = 0;
+            pend = pend.then(function () { return dlTx("chunks", "readwrite", function (s) { s.put(ab, it.id + ":" + idx); }); }).then(function () { seg[2] = idx + 1; parSync(it, fl()); dlSave(it); });
+          }
+          function pump() {
+            return rd.read().then(function (x) {
+              if (x.done) { if (fill > 0) flush(fill); return pend.then(function () { if (seg[2] < seg[1]) throw new Error("The download ended early."); }); }
+              var v = x.value, p = 0;
+              while (p < v.length) { var take = Math.min(DLCH - fill, v.length - p); buf.set(v.subarray(p, p + take), fill); fill += take; p += take; if (fill === DLCH) flush(DLCH); }
+              infl[w] = fill; lastB = Date.now(); parSync(it, fl()); dlTick();
+              return pend.then(pump);
+            });
+          }
+          return pump().catch(function (e) { return pend.then(function () { throw e; }, function () { throw e; }); });
+        });
+      }
+      return go().then(function () { return seg[2] < seg[1] && !err ? go() : 0; });
+    }
+    var wd = setInterval(function () {
+      var n = Date.now();
+      if (!DL.ctl || DL.act !== it.id) return;
+      if (n - lastB > 25000) { try { hostSlow(it.url); } catch (e) {} try { ctl.abort(); } catch (e) {} return; }
+      mark.push([n, it.cur || it.bytes || 0]); while (mark.length > 1 && n - mark[0][0] > 30000) mark.shift();
+      var rate = ((it.cur || it.bytes || 0) - mark[0][1]) / Math.max(1, (n - mark[0][0]) / 1000);
+      if (!noted && n - t0 > 30000 && n - mark[0][0] >= 28000 && rate < 153600 && it.total - (it.cur || it.bytes || 0) > 52428800) { noted = true; try { hostSlow(it.url); } catch (e) {} it.note = "Slow host. Try another server, Open in VLC or Copy Link."; it.noteAt = n; dlTick(); }
+    }, 4000);
+    parSync(it, 0);
+    var jobs = it.par.map(function (seg, w) { return worker(w, seg).catch(function (e) { if (!err) { err = e; try { pc.abort(); } catch (x) {} } }); });
+    return Promise.all(jobs).then(function () {
+      clearInterval(wd);
+      if (err) throw err;
+      var C2 = Math.ceil(it.total / DLCH);
+      if (it.par.some(function (s) { return s[2] < s[1]; })) throw new Error("The download ended early.");
+      it.bytes = it.total; it.cur = it.total; it.n = C2; it.pfx = it.total; it.note = ""; delete it.par;
+      it.status = "done"; it.done = Date.now();
+      return dlSave(it).then(function () { dlVerify(it); });
+    }, function (e) { clearInterval(wd); throw e; }).catch(function (e) { clearInterval(wd); throw e; });
+  }
   function dlRunFile2(it) {
     var ctl = new AbortController(); DL.ctl = ctl;
     function attempt(restart) {
-      if (restart) { it.bytes = 0; it.n = 0; }
+      if (restart) { it.bytes = 0; it.n = 0; delete it.par; }
+      if (!restart && dlParOK(it)) {
+        return dlResolve(it).then(function (src) { return dlRunPar(it, ctl, src); }).catch(function (e) {
+          if (e && e.parfb && !(ctl.signal && ctl.signal.aborted)) return dlParBack(it).then(function () { return attempt(false); });
+          throw e;
+        });
+      }
       var off = it.bytes || 0;
       if (it.total && off >= it.total) { it.status = "done"; it.done = Date.now(); return dlSave(it); }
       return dlResolve(it).then(function (src) {
@@ -10395,6 +10620,17 @@ html.supopen #cmsh{background:#0D0809}
   }
   function dlStream(it, r) {
     var rd = r.body.getReader(), buf = new Uint8Array(DLCH), fill = 0, wr = Promise.resolve(), base = it.bytes || 0, got = 0;
+    // v.201: no bytes for 25 s, or a crawl under ~150 KB/s over 30 s, reconnects once and resumes from the saved bytes (a fresh connection often gets a faster slot); a second crawl only says so
+    var lastB = Date.now(), t0 = Date.now(), mark = [[Date.now(), 0]], wd = setInterval(function () {
+      var n = Date.now();
+      if (!DL.ctl || DL.act !== it.id) return;
+      mark.push([n, got]); while (mark.length > 1 && n - mark[0][0] > 30000) mark.shift();
+      var slow = n - lastB > 25000 ? 1 : (n - t0 > 30000 && n - mark[0][0] >= 28000 && (got - mark[0][1]) / ((n - mark[0][0]) / 1000) < 153600 && (!it.total || it.total - (it.cur || it.bytes || 0) > 52428800)) ? 2 : 0;
+      if (!slow) { if (it.note && n - lastB < 5000 && it.noteAt && n - it.noteAt > 20000) it.note = ""; return; }
+      try { hostSlow(it.url); } catch (e) {}
+      if (!it.rcn) { it.rcn = 1; it.note = "Slow host. Reconnecting\u2026"; it.noteAt = n; mark = [[n, got]]; t0 = n; lastB = n; try { DL.ctl.abort(); } catch (e) {} return; }
+      if (it.note !== "Slow host. Try another server, Open in VLC or Copy Link.") { it.note = "Slow host. Try another server, Open in VLC or Copy Link."; it.noteAt = n; dlTick(); }
+    }, 4000);
     function put(ab, size) {
       var idx = it.n; it.n++;
       return dlTx("chunks", "readwrite", function (s) { s.put(ab, it.id + ":" + idx); }).then(function () { it.bytes += size; it.rt = 0; dlSave(it); });
@@ -10417,11 +10653,11 @@ html.supopen #cmsh{background:#0D0809}
           buf.set(v.subarray(p, p + take), fill); fill += take; p += take; got += take;
           if (fill === DLCH) { queue(buf.buffer, DLCH); buf = new Uint8Array(DLCH); fill = 0; }
         }
-        it.cur = base + got; dlTick();
+        it.cur = base + got; lastB = Date.now(); dlTick();
         return wr.then(pump);
       });
     }
-    return pump().catch(function (e) { return wr.then(function () { throw e; }, function () { throw e; }); });
+    return pump().catch(function (e) { return wr.then(function () { throw e; }, function () { throw e; }); }).then(function (x) { clearInterval(wd); it.note = ""; return x; }, function (e) { clearInterval(wd); throw e; });
   }
   // ---- HLS (unencrypted VOD playlists only): segments are kept as chunks and replayed through the service worker ----
   function dlHard(m) { var e = new Error(m); e.hard = 1; return e; }
@@ -10661,7 +10897,7 @@ html.supopen #cmsh{background:#0D0809}
   var DL_OPEN_MIN = 15 * 1048576;
   function dlCanOpen(it) {
     if (!it || it.status !== "active") return false;
-    return it.nat ? !!it.open : (it.cur || it.bytes || 0) >= DL_OPEN_MIN && !!it.url;
+    return it.nat ? !!it.open : (it.par ? (it.pfx || 0) : (it.cur || it.bytes || 0)) >= DL_OPEN_MIN && !!it.url;
   }
   function dlOpenNow(it) {
     if (!dlCanOpen(it)) { toast("Needs a little more downloaded first."); return false; }
@@ -10887,6 +11123,10 @@ html.supopen #cmsh{background:#0D0809}
     return isFinite(p) ? Math.max(0, Math.min(100, Math.round(p))) : -1;
   }
   function dlStatusLine(it) {
+    var s0 = dlStatusLine0(it);
+    return it.note && (it.status === "active" || it.status === "paused") ? s0 + " \u2022 " + it.note : s0;
+  }
+  function dlStatusLine0(it) {
     var pct = dlPctOf(it);
     if (it.miss && it.status !== "done") return "Needs re-download" + (it.rc && it.bytes ? " \u2022 " + fmtB(it.bytes) + " kept, Resume carries on" : " \u2022 the saved file is missing or incomplete");
     if (it.status === "done" && it.bad && it.miss) return "Needs re-download: this copy was cleared when the app updated. Your title is kept.";
@@ -12476,6 +12716,7 @@ html.supopen #cmsh{background:#0D0809}
     var hdr = !!(x && x.headers && Object.keys(x.headers).length);
     var heavy = o.heavy != null ? !!o.heavy : (f === "mkv" || f === "avi" || (f === "dash" && !shakaOn()));
     var cp = o.failed ? ["Failed", "r"] : (f === "torrent" || heavy) ? ["Best in VLC", "r"] : (f === "embed" || o.dead) ? ["May not load", "y"] : ["Plays in app", "g"];
+    if (cp[1] === "g" && SLOWU[u]) cp = ["Slow here", "y"];
     return { size: size, aud: audTag(x || {}), compat: cp[0], cls: cp[1] };
   }
   function lnkChips(x, o) {
@@ -12607,6 +12848,7 @@ html.supopen #cmsh{background:#0D0809}
   window.__nativeProg = function (pos, dur) { try { if (window.__nativeCtx) recordWatch(window.__nativeCtx, Number(pos) || 0, Number(dur) || 0, true); } catch (e) {} };
 
   function openPlayer(url, st) {
+    try { if (SHX.pushed) shClose(false); } catch (e) {}
     var ctx = CUR, advU = url;
     if (nativeHandoff(url, st, ctx)) return;
     function advC() { return advFor(ctx, advU); }
@@ -13130,6 +13372,18 @@ html.supopen #cmsh{background:#0D0809}
     var lastWhy = "";
     function showTry(n, old) { tryEl.textContent = (old && n ? "Server " + old + " timed out. " : "") + (n ? "Trying Server " + n + "..." : "Trying another server..."); tryEl.className = "ptry on"; }
     function clearTry() { if (tryEl.className !== "ptry") { tryEl.className = "ptry"; tryEl.textContent = ""; } }
+    // v.200: still loading after 15 s? A "Try next server" button appears; it takes the same failover step the automatic timeout takes
+    var tnb = h("button", "ptnext", "Try next server \u203a"), tnSince = 0;
+    tnb.type = "button";
+    root.appendChild(tnb);
+    tnb.onclick = function () { tnb.className = "ptnext"; tnSince = 0; if (closed || adActive) return; why = why || "You skipped this server after a long load."; clearTimeout(stallT); try { stepOrFail(); } catch (e) { toast("Couldn't switch server. Open Servers and pick one."); } };
+    var tnT = setInterval(function () {
+      if (closed || !root.contains(tnb)) { clearInterval(tnT); return; }
+      var on = srcT0 > 0 && !dead && !adActive && !(v.currentTime > 0.5 && v.readyState >= 2) && msg.className.indexOf("on") < 0 && spin.className.indexOf("on") > -1;
+      if (!on) { tnSince = 0; if (tnb.className !== "ptnext") tnb.className = "ptnext"; return; }
+      if (!tnSince) tnSince = Date.now();
+      if (Date.now() - tnSince >= 15000 && tnb.className.indexOf("on") < 0) tnb.className = "ptnext on";
+    }, 1000);
     function fail() {
       dead = true; clearTry(); root.classList.remove("hide"); spin.className = "pspin"; clearTimeout(stallT);
       msg.textContent = "";
@@ -14789,13 +15043,22 @@ html.supopen #cmsh{background:#0D0809}
     bSrv.onclick = tog("srv", openServers);
     // "Switch": next working server, same second. The slow / broken one is reported so later viewers start on a better Server 1.
     function nextServerIdx(lighter) {
-      var L = (ctx && ctx.servers) || [], cs = curSrv > -1 ? stGB(L[curSrv] && L[curSrv].st) : stGB(curSt), best = -1, bg = 1e9;
+      var L = (ctx && ctx.servers) || [], cs = curSrv > -1 ? stGB(L[curSrv] && L[curSrv].st) : stGB(curSt), cq = curSrv > -1 && L[curSrv] ? (+L[curSrv].q || 0) : 0, best = -1, bsc = -1e9;
       for (var o = 1; o <= L.length; o++) {
         var i = ((curSrv > -1 ? curSrv : 0) + o) % L.length, sv = L[i];
         if (!sv || i === curSrv || sv.tier === "r" || sv.tor || /\/embed\/|\.html?($|\?)/i.test(sv.st.url)) continue;
         if (!lighter) return i;
-        var g = stGB(sv.st);
-        if (g > 0 && cs > 0 && g < cs * 0.8 && g < bg) { bg = g; best = i; }
+        if (failedU[sv.st.url]) continue;
+        // lighter = a clearly smaller file, or (size unknown) a lower resolution such as 480p / 360p; hosts that already stalled this session rank last, proven-fast hosts first
+        var g = stGB(sv.st), q = +sv.q || 0, sc = 0;
+        if (g > 0 && cs > 0) { if (!(g < cs * 0.8)) continue; sc = (cs - g) / cs * 100; }
+        else if (q > 0 && cq > 0 && q < cq) sc = (cq - q) / cq * 100 - 5;
+        else continue;
+        if (hostIsSlow(sv.st.url)) sc -= 60;
+        var hb = 0; try { hb = healthBonus(sv.st.url) || 0; } catch (e) {}
+        if (hb <= -1000) continue;
+        if (hb >= 40) sc += 20;
+        if (sc > bsc) { bsc = sc; best = i; }
       }
       return best;
     }
@@ -14810,12 +15073,15 @@ html.supopen #cmsh{background:#0D0809}
     bSw.onclick = function () { doSwitch(false); };
     var sugEl = h("div", "psug"); sugEl.style.cssText = "position:absolute;left:50%;transform:translateX(-50%);bottom:calc(var(--sab,0px) + 96px);z-index:9;display:none;max-width:92%;gap:8px;align-items:center;flex-wrap:wrap;justify-content:center;background:rgba(20,20,24,.94);border:1px solid rgba(255,255,255,.14);border-radius:16px;padding:10px 12px;color:#fff;font-size:13px;font-weight:600";
     root.appendChild(sugEl);
-    function hideSug() { sugEl.style.display = "none"; sugEl.textContent = ""; }
+    function hideSug() { if (!sugEl) return; sugEl.style.display = "none"; sugEl.textContent = ""; }   // v.201: playback can start (cached ad settings) before this prompt exists
     function showSug() {
       sugEl.textContent = "";
-      sugEl.appendChild(h("span", null, "Buffering a lot? A lighter version may play smoother."));
+      sugEl.appendChild(h("span", null, "This server is slow right now. A lighter or faster one may play smoother."));
       function mk(t, fn) { var b = h("button", "pvlc pgrey", t); b.type = "button"; b.style.cssText = "padding:7px 12px;margin:0"; b.onclick = fn; sugEl.appendChild(b); }
-      if (nextServerIdx(true) > -1) mk("Switch", function () { doSwitch(true); });
+      if (nextServerIdx(true) > -1) mk("Lighter server", function () { doSwitch(true); });
+      else if (nextServerIdx(false) > -1) mk("Next server", function () { doSwitch(false); });
+      mk("Open in VLC", function () { hideSug(); bVlc.onclick(); });
+      mk("Copy Link", function () { copyLink(curSt && curSt.url ? curSt.url : url); });
       var el = typeof dlEligible === "function" && curSt ? dlEligible(curSt) : { ok: false };
       if (el.ok) mk("Download", function () { hideSug(); dlAdd(curSt, { q: curSt.q || curSt.quality || "" }, ctx); });
       mk("\u2715", hideSug);
@@ -14824,8 +15090,22 @@ html.supopen #cmsh{background:#0D0809}
     v.addEventListener("waiting", function () {
       if (closed || adActive || isLive || rbShown || !(v.currentTime > 1) || !curSt) return;
       var now = Date.now(); rbT.push(now); rbT = rbT.filter(function (t) { return now - t < 15000; });
-      if (rbT.length >= 2 && stGB(curSt) >= 2) { rbShown = true; showSug(); }
+      if (rbT.length >= 3 || (rbT.length >= 2 && stGB(curSt) >= 2)) noteSlow();
     });
+    // v.201: stuck buffering for 8 s (no data arriving fast enough) is the same signal; the host is remembered as slow for this session
+    var stT = 0;
+    function noteSlow() {
+      if (rbShown || closed) return;
+      rbShown = true;
+      try { if (curSt && curSt.url) hostSlow(curSt.url); if (typeof paintDots === "function") paintDots(); } catch (e) {}
+      showSug();
+    }
+    v.addEventListener("waiting", function () {
+      if (stT || closed || adActive || isLive || rbShown || v.seeking || !(v.currentTime > 1) || !curSt) return;
+      var u0 = url, p0 = v.currentTime;
+      stT = setTimeout(function () { stT = 0; if (closed || adActive || u0 !== url || rbShown || v.paused || v.readyState >= 3 || Math.abs((v.currentTime || 0) - p0) > 0.5) return; noteSlow(); }, 8000);
+    });
+    ["playing", "pause", "ended"].forEach(function (ev) { v.addEventListener(ev, function () { clearTimeout(stT); stT = 0; }); });
     v.addEventListener("playing", function () { if (sugEl.style.display !== "none" && rbT.length === 0) hideSug(); });
     function paintAud() {
       var n = 0;
@@ -17762,8 +18042,159 @@ html.supopen #cmsh{background:#0D0809}
     s.appendChild(h("h3", null, title));
     return s;
   }
+  // ---- v.200 server screen: compact tiles, a dismissible sheet (phone) / docked panel (big screens). Cards, handlers and server logic are unchanged; each card's real buttons are moved into the sheet. ----
+  var SHX = { tiles: [], idx: -1, key: "", opener: null, pushed: false, skip: false, on: false, el: null, bd: null, host: null, ttl: null, sub: null, prev: null, next: null, shown: null };
+  function shBig() { try { return window.matchMedia("(min-width:1000px)").matches; } catch (e) { return false; } }
+  function shOpenEl(id) { var e = $(id); return !!e && /(^|\s)open(\s|$)/.test(e.className); }
+  function shInit() {
+    if (SHX.el) return;
+    var el = h("div"), bd = h("div"), hd = h("div", "sshd"), tt = h("div", "sstt"), x = h("button", "ssx", "×");
+    el.id = "srvsheet"; el.setAttribute("role", "dialog"); el.setAttribute("aria-label", "Server options");
+    bd.id = "srvback";
+    x.type = "button"; x.setAttribute("aria-label", "Close");
+    SHX.ttl = h("b", null, ""); SHX.sub = h("span", null, "");
+    tt.appendChild(SHX.ttl); tt.appendChild(SHX.sub); hd.appendChild(tt); hd.appendChild(x);
+    SHX.host = h("div", "ssbody");
+    var nav = h("div", "ssnav"), pv = h("button", "ssbtn", "‹ Previous"), nx = h("button", "ssbtn", "Next server ›"), cn = h("button", "ssbtn sscn", "Close");
+    pv.type = nx.type = cn.type = "button";
+    SHX.prev = pv; SHX.next = nx;
+    nav.appendChild(pv); nav.appendChild(nx);
+    el.appendChild(h("div", "ssgrab")); el.appendChild(hd); el.appendChild(SHX.host); el.appendChild(nav); el.appendChild(cn);
+    document.body.appendChild(bd); document.body.appendChild(el);
+    SHX.el = el; SHX.bd = bd;
+    x.onclick = cn.onclick = function () { shClose(false); };
+    bd.onclick = function () { shClose(false); };
+    pv.onclick = function () { shOpen(SHX.idx - 1, true); };
+    nx.onclick = function () { shOpen(SHX.idx + 1, true); };
+    window.addEventListener("popstate", function (ev) {
+      if (SHX.skip) { SHX.skip = false; ev.stopImmediatePropagation(); return; }
+      if (SHX.on && SHX.pushed) { ev.stopImmediatePropagation(); shClose(true); }
+    }, true);
+    document.addEventListener("keydown", shKey, true);
+  }
+  function shOpen(i, quiet) {
+    var t = SHX.tiles[i];
+    if (!t) return;
+    shInit();
+    var big = shBig();
+    if (!SHX.on) SHX.opener = quiet ? null : document.activeElement;
+    SHX.idx = i; SHX.key = t.key;
+    SHX.tiles.forEach(function (x, j) { x.card.classList.toggle("sel", j === i); });
+    SHX.host.textContent = "";
+    SHX.host.appendChild(t.body); SHX.shown = t.body;
+    SHX.ttl.textContent = "SERVER " + t.n;
+    SHX.sub.textContent = t.sub;
+    SHX.prev.disabled = i <= 0; SHX.next.disabled = i >= SHX.tiles.length - 1;
+    SHX.el.classList.add("on");
+    if (!big) {
+      SHX.bd.classList.add("on");
+      if (!SHX.on && !SHX.pushed) { try { history.pushState({ boaSheet: 1 }, ""); SHX.pushed = true; } catch (e) {} }
+    }
+    SHX.on = true;
+    try { t.card.scrollIntoView({ block: "nearest" }); } catch (e) {}
+    if (!quiet) { var f = SHX.host.querySelector(".splaybtn") || SHX.el.querySelector(".ssx"); try { f.focus(); } catch (e) {} }
+  }
+  function shClose(fromPop) {
+    if (!SHX.el || !SHX.on) return;
+    SHX.on = false;
+    SHX.el.classList.remove("on"); SHX.bd.classList.remove("on");
+    SHX.host.textContent = ""; SHX.shown = null;
+    SHX.tiles.forEach(function (x) { x.card.classList.remove("sel"); });
+    if (SHX.pushed) { SHX.pushed = false; if (!fromPop) { SHX.skip = true; try { history.back(); } catch (e) { SHX.skip = false; } } }
+    var op = SHX.opener, t = SHX.tiles[SHX.idx];
+    SHX.opener = null;
+    var f = op && document.body.contains(op) && op.offsetParent !== null ? op : (t && t.card);
+    if (f && shOpenEl("streammodal") && !shOpenEl("player")) { try { f.focus(); } catch (e) {} }
+  }
+  function shReset() { SHX.tiles = []; }
+  // after every redraw: the open server stays open on the new tile (its body is kept, so nothing jumps); on big screens the first server is selected
+  function shAfter() {
+    var i = -1;
+    if (SHX.key) SHX.tiles.forEach(function (t, j) { if (i < 0 && t.key === SHX.key) i = j; });
+    if (SHX.on && i >= 0 && SHX.shown) {
+      var t0 = SHX.tiles[i]; t0.body = SHX.shown; SHX.idx = i;
+      SHX.tiles.forEach(function (x, j) { x.card.classList.toggle("sel", j === i); });
+      SHX.prev.disabled = i <= 0; SHX.next.disabled = i >= SHX.tiles.length - 1;
+      return;
+    }
+    if (SHX.on) { SHX.shown = null; if (!SHX.tiles.length || !shBig()) { SHX.idx = -1; shClose(false); if (!SHX.tiles.length) return; } }
+    if (shBig() && SHX.tiles.length) { shInit(); shOpen(i >= 0 ? i : 0, true); }
+    else if (SHX.el && !SHX.tiles.length) SHX.el.classList.remove("on");
+  }
+  function shKey(e) {
+    var k = e.key;
+    if (!shOpenEl("streammodal") || shOpenEl("player")) return;
+    var big = shBig(), ae = document.activeElement, inSheet = !!(SHX.el && ae && SHX.el.contains(ae));
+    if (k === "Escape" || k === "GoBack" || k === "BrowserBack") {
+      if (SHX.on && !big) { e.preventDefault(); e.stopPropagation(); shClose(false); }
+      else if (SHX.on && big && inSheet) { var t = SHX.tiles[SHX.idx]; if (t) { e.preventDefault(); e.stopPropagation(); try { t.card.focus(); } catch (x) {} } }
+      return;
+    }
+    if (k !== "ArrowLeft" && k !== "ArrowRight" && k !== "ArrowUp" && k !== "ArrowDown") return;
+    if (!ae || /^(INPUT|SELECT|TEXTAREA)$/.test(ae.tagName)) return;
+    var md = $("streammodal");
+    if (!md.contains(ae) && !inSheet) return;
+    var sel = "button:not([disabled]),[tabindex=\"0\"],a[href],select,input:not([type=hidden])", pool = [];
+    var roots = SHX.on && !big ? [SHX.el] : (SHX.on && SHX.el ? [md, SHX.el] : [md]);
+    roots.forEach(function (r) { Array.prototype.forEach.call(r.querySelectorAll(sel), function (n) { var b = n.getBoundingClientRect(); if (b.width > 0 && b.height > 0 && n !== ae) pool.push({ n: n, b: b }); }); });
+    var c = ae.getBoundingClientRect(), cx = c.left + c.width / 2, cy = c.top + c.height / 2, best = null, bs = 1e9;
+    pool.forEach(function (p) {
+      var px = p.b.left + p.b.width / 2, py = p.b.top + p.b.height / 2, dx = px - cx, dy = py - cy, a, o;
+      if (k === "ArrowRight") { if (p.b.left < c.right - 4 && dx <= 4) return; a = dx; o = Math.abs(dy); }
+      else if (k === "ArrowLeft") { if (p.b.right > c.left + 4 && dx >= -4) return; a = -dx; o = Math.abs(dy); }
+      else if (k === "ArrowDown") { if (p.b.top < c.bottom - 4 && dy <= 4) return; a = dy; o = Math.abs(dx); }
+      else { if (p.b.bottom > c.top + 4 && dy >= -4) return; a = -dy; o = Math.abs(dx); }
+      if (a <= 0) return;
+      var s = a + o * 2.2;
+      if (s < bs) { bs = s; best = p.n; }
+    });
+    if (best) { e.preventDefault(); try { best.focus(); } catch (x) {} }
+  }
+  // one compact tile per server. The card keeps every real button and handler; they now live in the sheet body.
+  function srvTile(c) {
+    var sv = c.sv, sd = c.sd, card = c.card, isF = c.si === 0, i = SHX.tiles.length;
+    var bdy = h("div", "ssb");
+    var vEl = c.tx.querySelector(".vrfok"), hint = card.querySelector(".srvhint");
+    if (isF && c.pb) { var pb2 = h("button", "splaybtn", c.pb.textContent); pb2.type = "button"; pb2.onclick = function () { c.pb.click(); }; if (c.pb.parentNode) c.pb.parentNode.removeChild(c.pb); c.acts.insertBefore(pb2, c.acts.firstChild); }
+    if (!sd.tor && c.vb && c.vb.parentNode !== c.acts) { c.vb.style.marginTop = ""; c.acts.appendChild(c.vb); }
+    if (!isF) bdy.appendChild(c.note);
+    if (vEl) bdy.appendChild(vEl);
+    bdy.appendChild(c.acts);
+    if (c.dlRow0) bdy.appendChild(c.dlRow0);
+    if (c.more) { bdy.appendChild(c.more); bdy.appendChild(c.box); }
+    if (c.dtb) { bdy.appendChild(c.dtb); bdy.appendChild(c.det); } else { bdy.appendChild(c.lineEl); bdy.appendChild(c.chipEl); }
+    if (hint) bdy.appendChild(hint);
+    var sub = (sd.q ? sd.q + "p • " : "") + c.fmt;
+    var tag = sv.tier === "r" ? (sd.tor ? "Torrent" : sv.dead && !sd.heavy ? "May not work" : "Big file") : (sv.last ? "Last used" : "");
+    var key = String(c.st.url || "");
+    card.textContent = "";
+    card.className = "srv srvt" + (isF ? " srvf" : "");
+    var mid = h("div", "srvfm"), tx2 = h("div", "srvtx2");
+    tx2.appendChild(h("b", null, "SERVER " + sv.n));
+    tx2.appendChild(h("span", null, sub));
+    if (tag) tx2.appendChild(h("em", "srvtag", tag));
+    mid.appendChild(c.dot); mid.appendChild(tx2);
+    if (isF) {
+      card.appendChild(h("div", "srvfl", sv.tier !== "r" && !sv.dead ? (sv.last ? "Active • last used" : "Recommended") : "Best available"));
+      card.appendChild(mid);
+      var fa = h("div", "srvfa"), ob = h("button", "ssbtn ssopt", "Options");
+      ob.type = "button";
+      fa.appendChild(c.pb); fa.appendChild(ob); card.appendChild(fa);
+      card.appendChild(c.note); card.tabIndex = -1;
+      ob.onclick = function () { shOpen(i, false); };
+      mid.onclick = function () { shOpen(i, false); };
+    } else {
+      card.appendChild(mid);
+      card.setAttribute("role", "button"); card.tabIndex = 0;
+      card.setAttribute("aria-label", "Server " + sv.n + ", " + sub + (tag ? ", " + tag : "") + ". Open options");
+      card.onclick = function () { shOpen(i, false); };
+      card.onkeydown = function (ev) { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); shOpen(i, false); } };
+    }
+    SHX.tiles.push({ card: card, body: bdy, key: key, n: sv.n, sub: sub + (tag ? " • " + tag : "") });
+  }
 $("smclose").onclick = function () {
     STRM_TOK++; clearTimeout(STRM_T);
+    try { shClose(false); if (SHX.el) SHX.el.classList.remove("on"); SHX.tiles = []; SHX.key = ""; } catch (e) {}
     $("streammodal").classList.remove("open");
     $("smplayer").style.display = "none";
     $("smplayer").textContent = "";
@@ -17981,7 +18412,7 @@ $("smclose").onclick = function () {
         function renderServers(append) {
         var APP = !!append && PREV.length > 0 && playerOpen();
         if (append && !APP && PREV.length === 0 && !playerOpen()) append = false;
-        if (!APP) host.textContent = "";
+        if (!APP) { host.textContent = ""; shReset(); }
         // ---- Provider-to-Server pipeline: score every stream, drop duplicates, show SERVER 1-4 with signal lights ----
         function fmtOf(x) {
           var u = String(x.url || ""), t = String(x.title || "") + " " + String(x.name || "");
@@ -18218,6 +18649,7 @@ $("smclose").onclick = function () {
             nm.appendChild(h("br")); nm.appendChild(rs);
           }
           host.appendChild(nm);
+          shAfter();
           return;
         }
         var matchN = pool.filter(function (e) { return !e.sd.tor; }).length;
@@ -18448,6 +18880,7 @@ $("smclose").onclick = function () {
             };
             (det || card).appendChild(more); (det || card).appendChild(box);
           }
+          srvTile({ card: card, sv: sv, si: si, sd: sd, st: st, dot: dot, tx: tx, acts: acts, dlRow0: dlRow0, det: det, dtb: det ? dtb : null, note: note, pb: pb, vb: vb, more: sv.alts.length ? more : null, box: sv.alts.length ? box : null, lineEl: lineEl, chipEl: chipEl, fmt: fmtName(sd) });
           host.appendChild(card);
           if (!APP && !CUR.all && si === 0 && !sd.tor && servers.length > 1) {
             var nx = h("button", "retry", "Not working? Try next server \u203A");
@@ -18467,6 +18900,7 @@ $("smclose").onclick = function () {
         if (!firstPlay) firstPlay = firstPlay0;
         host.appendChild(h("div", "srvdisc", "Boa Cinema does not host any media files. Streams and metadata come from online sources."));
         PREV = servers;
+        shAfter();
         // fastest working provider: a quick reachability / response-time check of the leading servers (Worker side, headers only, ~2.5 s cap).
         // If it changes the order or finds a dead link, the list is rebuilt once; otherwise nothing moves. Auto-play waits for this check.
         var hlCur = CUR, hlTok = STRM_TOK, hlReady = !!(CUR && CUR.hl);
