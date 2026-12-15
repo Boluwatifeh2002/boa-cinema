@@ -1439,12 +1439,33 @@ function shLazyCron(env, ctx) {                                   // hosts witho
 }
 // ---- end stream health ----
 
+// Provider scoreboard (kept by Render): providers that keep delivering playable links go first among otherwise equal servers.
+// 0 = Active, 1 = unknown / new / dead, 1.5 = Weak. It only breaks ties (after playability, viewer-proven and language), and "dead" is never pushed down because that count is not trusted yet.
+let PS_TIER = new Map(), PS_TIER_AT = 0;
+function psTierOf(x) { const t = PS_TIER.get(String((x && x.provider) || "").toLowerCase().trim()); return t === undefined ? 1 : t; }
+function psTierSet(rows) {
+  const m = new Map();
+  for (const r of rows || []) if (r && r.name && (r.status === "active" || r.status === "weak")) m.set(String(r.name).toLowerCase().trim(), r.status === "active" ? 0 : 1.5);
+  PS_TIER = m; PS_TIER_AT = Date.now();
+}
+function psTierKick(env) {
+  try {
+    if (Date.now() - PS_TIER_AT < 300000) return;
+    if (!env.STREAM_BACKEND) {                                         // this host IS the backend (Render): read the numbers directly
+      if (globalThis.__providerStats) psTierSet(globalThis.__providerStats().rows);
+      return;
+    }
+    PS_TIER_AT = Date.now() - 240000;                                 // a failed refresh is retried in a minute, and never blocks a lookup
+    fetch(env.STREAM_BACKEND.replace(/\/+$/, "") + "/api/provider-stats", { headers: { "x-stream-key": env.STREAM_KEY || "" }, signal: AbortSignal.timeout(4000) })
+      .then((res) => (res.ok ? res.json() : null)).then((j) => { if (j && Array.isArray(j.rows)) psTierSet(j.rows); }).catch(() => {});
+  } catch (e) { /* ranking works without it */ }
+}
 function rankStreams(list, ol, native, pw) {
   if (!Array.isArray(list)) return list;
   if (!TORRENT_STREAM_AVAILABLE) list = list.filter((x) => !isTorrentStream(x));
   const o = String(ol || "en").toLowerCase();
   const rows = list.map((x, i) => {
-    if (!x || typeof x !== "object") return { x, i, k: [9, 9, i] };
+    if (!x || typeof x !== "object") return { x, i, k: [9, 9, 9, 9, 9, 9, i] };
     const lang = streamLang(x), cf = codecFlags(x);
     let lr;
     if (lang === o) lr = 0;
@@ -1464,9 +1485,9 @@ function rankStreams(list, ol, native, pw) {
     if (pr === 0 || pr === 1) y.pw = pr; else delete y.pw;
     const vh = x.url ? VERIFIED.get(String(x.url)) : null, vok = vh && vh.v === "good" && Date.now() - vh.at < 1800000;
     if (vok) y.vf = 1; else delete y.vf;
-    return { x: y, i, k: [(x.t1 && hs !== "bad" ? -10 : 0) + tier + (hs === "bad" ? 0.5 : 0), pr, lr, vok ? 0 : 1, SH_RANK[hs], i] };
+    return { x: y, i, k: [(x.t1 && hs !== "bad" ? -10 : 0) + tier + (hs === "bad" ? 0.5 : 0), pr, lr, psTierOf(x), vok ? 0 : 1, SH_RANK[hs], i] };
   });
-  rows.sort((a, b) => a.k[0] - b.k[0] || a.k[1] - b.k[1] || a.k[2] - b.k[2] || a.k[3] - b.k[3] || a.k[4] - b.k[4] || a.k[5] - b.k[5]);
+  rows.sort((a, b) => a.k[0] - b.k[0] || a.k[1] - b.k[1] || a.k[2] - b.k[2] || a.k[3] - b.k[3] || a.k[4] - b.k[4] || a.k[5] - b.k[5] || a.k[6] - b.k[6]);
   return rows.map((r) => r.x);
 }
 
@@ -1506,7 +1527,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-15.208";
+const APP_VERSION = "2026-12-15.210";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 var OFFHTML='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Boa Cinema</title><style>html,body{margin:0;height:100%;background:#0a0a0a;color:#e4e4e7;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}body{display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}b{display:block;font-size:20px;margin:14px 0 6px}p{margin:0 0 20px;color:#a3a3a8}button{border:0;border-radius:999px;padding:12px 28px;font-weight:800;font-size:15px;background:#e50914;color:#fff}.i{font-size:44px}</style></head><body><div><div class="i">&#128268;</div><b>You are offline</b><p>Boa Cinema needs a connection to open for the first time. Your saved downloads will appear here once the app has opened once.</p><button onclick="location.reload()">Retry</button></div><script>addEventListener("online",function(){location.reload()})</script></body></html>';
@@ -5423,6 +5444,7 @@ function startJob(env, ctx, key, tmdbId, mediaType, season, episode, follow, fre
 }
 // Returns a job-like object { bag, fin, done, ws }. Cached lists come back finished; stale ones are refreshed in the background.
 async function streamsFor(env, ctx, tmdbId, mediaType, season, episode, fresh, join) {
+  psTierKick(env);
   const s = seasonNum(season), e = Number(episode) || 1;
   const key = ["e163-" + STREAM_EPOCH, mediaType, tmdbId, mediaType === "tv" ? s : 0, mediaType === "tv" ? e : 0].join(":");
   if (join && STREAM_JOBS.get(key)) return STREAM_JOBS.get(key);      // follow-up polls of a Refresh All: join the running lookup, never start another
@@ -21136,7 +21158,7 @@ $("smclose").onclick = function () {
         chips.appendChild(stChip);
         var hr0 = hRow(p);
         if (hr0) {
-          var hc = ipChip(HLAB[hr0.status] + (hr0.n ? " \u2022 gave links " + hr0.ok + "/" + hr0.n : "") + (hr0.avgMs ? " \u2022 " + (hr0.avgMs / 1000).toFixed(1) + "s" : "") + (hr0.alive + hr0.deadL ? " \u2022 links open " + hr0.alive + "/" + (hr0.alive + hr0.deadL) : ""));
+          var hc = ipChip(HLAB[hr0.status] + (hr0.n ? " \u2022 gave links " + hr0.ok + "/" + hr0.n : "") + (hr0.avgMs ? " \u2022 " + (hr0.avgMs / 1000).toFixed(1) + "s" : "") + (hr0.alive + hr0.deadL ? " \u2022 links open " + hr0.alive + "/" + (hr0.alive + hr0.deadL) : "") + ((hr0.status === "dead" || hr0.status === "weak") && hr0.why ? " \u2022 " + hr0.why : ""));
           hc.style.background = HCOL[hr0.status][0]; hc.style.color = HCOL[hr0.status][1];
           chips.appendChild(hc);
         }
@@ -21218,6 +21240,7 @@ $("smclose").onclick = function () {
       hBox.appendChild(h("b", null, "Provider health"));
       var hInfo = h("div", "note", "Loading the scoreboard from Render...");
       var hProg = h("div", "note");
+      var hWhy = h("div", "note");
       var hBtns = h("div", null); hBtns.style.cssText = "display:flex;flex-wrap:wrap;gap:8px;";
       var hCheck = h("button", "abtn", "Check all providers"), hStop = h("button", "abtn alt", "Stop"), hOver = h("button", "abtn alt", "Start over"), hKill = h("button", "abtn red", "Turn off all dead (0)");
       [hCheck, hStop, hOver, hKill].forEach(function (b) { b.type = "button"; b.style.cssText = "margin:0;padding:10px 16px;border-radius:14px;"; hBtns.appendChild(b); });
@@ -21228,8 +21251,8 @@ $("smclose").onclick = function () {
         c.onclick = function () { hFilter = o[0]; ipLimit = 12; ipDraw(); };
         hChipEls[o[0]] = c; hChips.appendChild(c);
       });
-      hBox.appendChild(hInfo); hBox.appendChild(hProg); hBox.appendChild(hBtns); hBox.appendChild(hChips);
-      hBox.appendChild(h("div", "note", "Dead = no playable link in several asks. A provider can still be fine for other kinds of titles (anime, regional), so look before turning it off. Numbers are kept in Render and start again after a restart. Check all providers asks every provider about three well-known titles, a few at a time and only while nobody is searching, so it takes several minutes."));
+      hBox.appendChild(hInfo); hBox.appendChild(hProg); hBox.appendChild(hWhy); hBox.appendChild(hBtns); hBox.appendChild(hChips);
+      hBox.appendChild(h("div", "note", "Dead = no playable link in several asks. A provider can still be fine for other kinds of titles (anime, regional), so look before turning it off. Numbers are saved in your settings store about every 15 minutes. Check all providers asks every provider about three well-known titles, a few at a time and only while nobody is searching, so it takes several minutes."));
       nuvioListWrap.appendChild(hBox);
       var hDeadItems = function () {
         return providers.filter(function (p) { return hStat(p) === "dead" && !ipHidden[ipKey(p)]; }).map(function (p) { return { id: p.repoId, provider: p.id, k: ipKey(p) }; });
@@ -21242,6 +21265,17 @@ $("smclose").onclick = function () {
           hChipEls[k].textContent = (k === "all" ? "All" : HLAB[k]) + " " + cnt[k];
           hChipEls[k].style.outline = on ? "2px solid #e50914" : "none";
         });
+        var wc = {}, ec = {};
+        providers.forEach(function (p) {
+          var rr = hRow(p);
+          if (rr && rr.status === "dead") {
+            var w = rr.why || "unknown"; wc[w] = (wc[w] || 0) + 1;
+            if (rr.err) { var ek = String(rr.err).replace(/https?:[^ ]+/g, "").replace(/[0-9]+/g, "#").slice(0, 70); ec[ek] = (ec[ek] || 0) + 1; }
+          }
+        });
+        var wk = Object.keys(wc).sort(function (a, b) { return wc[b] - wc[a]; });
+        var ek2 = Object.keys(ec).sort(function (a, b) { return ec[b] - ec[a]; }).slice(0, 3);
+        hWhy.textContent = wk.length ? "Why the dead ones gave nothing: " + wk.map(function (k) { return wc[k] + " " + k; }).join(", ") + "." + (ek2.length ? " Most common errors: " + ek2.map(function (k) { return k + " (x" + ec[k] + ")"; }).join("; ") : "") : "";
         var dn = hDeadItems().length;
         hKill.textContent = "Turn off all dead (" + dn + ")"; hKill.disabled = !dn;
       };
@@ -21253,7 +21287,7 @@ $("smclose").onclick = function () {
           if (r.error) { hInfo.textContent = r.error; return; }
           HS = {}; (r.rows || []).forEach(function (x) { HS[String(x.name || "").toLowerCase()] = x; });
           var mins = r.since ? Math.max(1, Math.round((Date.now() - r.since) / 60000)) : 0;
-          hInfo.textContent = (r.rows || []).length ? "Counting for " + (mins >= 120 ? Math.round(mins / 60) + " hours" : mins + " minutes") + " (since Render last started). Search results and checks both count." : "No data yet. Tap Check all providers, or open a few titles.";
+          hInfo.textContent = (r.rows || []).length ? "Counting for " + (mins >= 120 ? Math.round(mins / 60) + " hours" : mins + " minutes") + ". Search results and checks both count. A copy is saved every 15 minutes or so, so a restart keeps most of it." : "No data yet. Tap Check all providers, or open a few titles.";
           var c = r.check || {};
           hProg.textContent = c.running ? "Checking... " + c.done + " of " + c.total + " done" : (c.ended ? (c.done >= c.total ? "Last check finished: " + c.done + " of " + c.total + ". Everything was checked in the last 3 hours; tap Start over to check again." : "Stopped at " + c.done + " of " + c.total + ". Tap Check all providers to continue where it stopped.") + (c.err ? " (" + c.err + ")" : "") : "");
           hCheck.disabled = !!c.running; hStop.disabled = !c.running; hOver.disabled = !!c.running;
@@ -22432,6 +22466,7 @@ async function adminRoute(request, url, env) {
         if (!globalThis.__providerStats) return json({ rows: [], nobackend: true });
         try {
           const pc = globalThis.__providerCheck;
+          if (globalThis.__providerStatsLoad) await globalThis.__providerStatsLoad(env);
           if (pc && (act === "start" || act === "restart")) await pc.start(env, act === "restart"); else if (pc && act === "stop") pc.stop();
           return json(Object.assign({}, globalThis.__providerStats(), { check: pc ? pc.status() : null }));
         } catch (err) { return json({ rows: [], error: String((err && err.message) || err).slice(0, 120) }); }
