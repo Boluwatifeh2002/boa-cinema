@@ -33,6 +33,11 @@ const CODE_TTL = 30 * 60 * 1000;
 const MANIFEST_TTL = 10 * 60 * 1000;
 const PER_PROVIDER = Number(process.env.PER_PROVIDER_MAX) || 6;   // one provider can never fill the whole list
 const COOL_MS = 20 * 60 * 1000;                                    // a provider that keeps erroring rests this long
+const FIRST_MAX = Number(process.env.FIRST_WAVE_MAX) || 20;        // first wave: the known-good providers, at most this many
+const EXPLORE = process.env.EXPLORE_COUNT ? Number(process.env.EXPLORE_COUNT) : 4;   // untried providers added to every first wave so a new provider can earn its place
+// a link a viewer can actually play: not a magnet / torrent (the app has no torrent player, so those links are dropped before anyone sees them)
+const isTor = (s) => !s || typeof s !== 'object' || /^magnet:/i.test(String(s.url || '')) || !!s.torrent || !!s.infoHash;
+const playable = (s) => !!(s && s.url) && !isTor(s);
 
 // A scraper that fails later on its own must never crash the server.
 process.on('unhandledRejection', (e) => console.error('[unhandledRejection]', (e && e.message) || e));
@@ -260,8 +265,22 @@ const stats = new Map();
 function pk(e) { return String(e.name || e.id) + '|' + String(e.url || e.id || ''); }
 function statOf(n) {
   let s = stats.get(n);
-  if (!s) { s = { ok: 0, empty: 0, fail: 0, streak: 0, last: 0 }; stats.set(n, s); }
+  if (!s) { s = { ok: 0, empty: 0, fail: 0, streak: 0, last: 0, n: 0, tor: 0, to: 0, ms: 0, msN: 0, alive: 0, deadL: 0, lastOk: 0, since: Date.now() }; stats.set(n, s); }
   return s;
+}
+// one answer from a provider, written into its record. play = how many playable links it gave. hard: a failure always counts toward resting (second wave)
+function tally(e, r, hard) {
+  const s = statOf(pk(e));
+  const play = r.ok ? r.streams.filter(playable).length : 0;
+  s.n++; s.last = Date.now();
+  if (r.ms) { s.ms += r.ms; s.msN++; }
+  if (!r.ok) { s.fail++; if (/timeout|timed out|abort/i.test(String(r.error || ''))) s.to++; if (hard || s.ok === 0) s.streak++; }   // a provider that has delivered before never rests because of one slow or failed run
+  else if (play) { s.ok++; s.streak = 0; s.lastOk = s.last; }
+  else { s.empty++; if (r.streams.length) s.tor++; s.streak = 0; }
+  return play;
+}
+function repRow(e, r, play) {
+  return { nm: String(e.name || e.id), st: !r.ok ? 'fail' : play ? 'ok' : 'empty', n: r.streams.length, ms: r.ms || 0, err: r.ok ? (r.streams.length && !play ? 'only torrent links, the app cannot play these' : '') : String(r.error || '').slice(0, 90) };
 }
 function shuffle(a) {
   for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
@@ -316,12 +335,8 @@ async function search(env, id, type, season, episode, only, key, more) {
     // a provider that has never given a link here fails fast (9s); one that has worked before keeps the full time
     const r = await runScraper(e, id, type, season, episode, statOf(n).ok > 0 ? SCRAPER_TIMEOUT : Math.min(SCRAPER_TIMEOUT, 9000));
     done++;
-    rep.set(n, { nm: String(e.name || e.id), st: !r.ok ? 'fail' : r.streams.length ? 'ok' : 'empty', n: r.streams.length, ms: r.ms || 0, err: r.ok ? '' : String(r.error || '').slice(0, 90) });
-    const s = statOf(n);
-    s.last = Date.now();
-    if (!r.ok) { s.fail++; if (s.ok === 0) s.streak++; }       // a provider that has delivered before never rests because of one slow or failed run
-    else if (r.streams.length) { s.ok++; s.streak = 0; }
-    else { s.empty++; s.streak = 0; }
+    const play = tally(e, r, false);
+    rep.set(n, repRow(e, r, play));
     if (r.ok && r.streams.length) {
       const add = [];
       for (const x of r.streams) {
@@ -335,12 +350,24 @@ async function search(env, id, type, season, episode, only, key, more) {
       console.log('[fast] ' + e.name + ': ' + add.length + ' streams in ' + r.ms + 'ms');
     }
   };
-  const pri = ord.filter(isPriority), tail = ord.filter((e) => !isPriority(e));
-  const finished = (async () => { await pool(pri, CONCURRENCY, work); await pool(tail, REST_CONCURRENCY, work); })().then(() => { entry.t = Date.now(); });
+  // First wave = the priority providers + the ones that have delivered before (best rate first) + a few untried ones.
+  // The long tail is asked only when too few providers gave a playable link (or on Refresh). Asking 100+ providers every time starved the machine, so even good providers timed out.
+  const goodN = () => { const t = new Set(); for (const v of rep.values()) if (v.st === 'ok') t.add(String(v.nm).toLowerCase()); return t.size; };
+  let wave1, rest;
+  if (more) { wave1 = ord.filter(isPriority); rest = ord.filter((e) => !isPriority(e)); }
+  else {
+    const rate = (e) => { const t = stats.get(pk(e)); return t ? t.ok / Math.max(1, t.n) : 0; };
+    const pri = ord.filter(isPriority);
+    const proven = ord.filter((e) => !isPriority(e) && (stats.get(pk(e)) || {}).ok > 0).sort((a, b) => rate(b) - rate(a)).slice(0, Math.max(0, FIRST_MAX - pri.length));
+    const taken = new Set([...pri, ...proven]);
+    const others = ord.filter((e) => !taken.has(e));
+    wave1 = [...pri, ...proven, ...others.slice(0, EXPLORE)]; rest = others.slice(EXPLORE);
+  }
+  const finished = (async () => { await pool(wave1, CONCURRENCY, work); if (more || goodN() < MIN_FOUND) await pool(rest, REST_CONCURRENCY, work); })().then(() => { entry.t = Date.now(); });
 
   await Promise.race([finished, new Promise((resolve) => setTimeout(resolve, DEADLINE))]);
   // thin result (fewer than MIN_FOUND providers gave links): the rotation keeps running, so wait a little longer for it instead of returning a one-server list
-  const foundN = () => { let c = 0; for (const v of rep.values()) if (v.st === 'ok') c++; return c; };
+  const foundN = goodN;       // providers (by name) that gave a playable link: four scripts of one provider count once, a torrent-only answer does not count
   if (foundN() < MIN_FOUND && EXTRA_MS > 0) {
     const until = Date.now() + EXTRA_MS;
     // second wave: providers that were left out (resting after earlier errors, or not reached) are asked now. A provider that failed while the server was waking up must not stay benched for a thin title.
@@ -353,9 +380,8 @@ async function search(env, id, type, season, episode, only, key, more) {
         tried.add(n);
         const r = await runScraper(e, id, type, season, episode, Math.min(SCRAPER_TIMEOUT, Math.max(2000, until - Date.now())));
         done++;
-        rep.set(n, { nm: String(e.name || e.id), st: !r.ok ? 'fail' : r.streams.length ? 'ok' : 'empty', n: r.streams.length, ms: r.ms || 0, err: r.ok ? '' : String(r.error || '').slice(0, 90) });
-        const st = statOf(n); st.last = Date.now();
-        if (!r.ok) { st.fail++; st.streak++; } else if (r.streams.length) { st.ok++; st.streak = 0; } else { st.empty++; st.streak = 0; }
+        const play2 = tally(e, r, true);
+        rep.set(n, repRow(e, r, play2));
         if (r.ok && r.streams.length) {
           let c = 0;
           for (const x of r.streams) { if (c >= PER_PROVIDER) break; if (x.url && seen.has(x.url)) continue; if (x.url) seen.add(x.url); all.push(x); c++; }
@@ -430,3 +456,85 @@ export async function testProvider(env, name, id, type, season, episode) {
     })),
   };
 }
+
+// ---- provider health scoreboard (admin) ----
+// Counted from every real search plus the "Check all providers" run. Kept in memory: it starts again after a restart or deploy.
+// Status: new = fewer than 3 asks; dead = no playable link in 4+ asks (or answers whose links never open); weak = rarely delivers or mostly times out; active = the rest.
+function statusOf(a) {
+  if (a.n < 3) return 'new';
+  if (a.ok === 0 && a.n >= 4) return 'dead';
+  if (a.ok > 0 && a.deadL >= 3 && a.alive === 0) return 'dead';
+  if (a.ok / a.n < 0.2 || a.to / a.n > 0.6) return 'weak';
+  return 'active';
+}
+export function statsView() {
+  const by = new Map();
+  for (const [k, s] of stats) {
+    const nm = k.split('|')[0], key = nm.toLowerCase();
+    let a = by.get(key);
+    if (!a) { a = { name: nm, n: 0, ok: 0, empty: 0, tor: 0, fail: 0, to: 0, ms: 0, msN: 0, alive: 0, deadL: 0, last: 0, lastOk: 0, since: s.since || Date.now() }; by.set(key, a); }
+    for (const f of ['n', 'ok', 'empty', 'tor', 'fail', 'to', 'ms', 'msN', 'alive', 'deadL']) a[f] += s[f] || 0;
+    a.last = Math.max(a.last, s.last || 0); a.lastOk = Math.max(a.lastOk, s.lastOk || 0); a.since = Math.min(a.since, s.since || a.since);
+  }
+  const rows = [...by.values()].map((a) => ({ name: a.name, n: a.n, ok: a.ok, empty: a.empty, tor: a.tor, fail: a.fail, to: a.to, avgMs: a.msN ? Math.round(a.ms / a.msN) : 0, alive: a.alive, deadL: a.deadL, last: a.last, lastOk: a.lastOk, status: statusOf(a) }));
+  const since = [...stats.values()].reduce((m, s) => (m && m < s.since ? m : s.since), 0);
+  return { rows, since, up: Math.round(process.uptime()) };
+}
+globalThis.__providerStats = statsView;
+
+// "Check all providers": asks every enabled provider about two well-known titles (one film, one series), a few at a time and only while no viewer is searching,
+// then opens the first playable link it gave with a 1 KB request. Results land in the same scoreboard. Nothing is stored.
+const CHECK_CONC = Number(process.env.CHECK_CONCURRENCY) || 4;
+const CHECK_MAX_MS = 30 * 60 * 1000;
+const job = { running: false, stop: false, total: 0, done: 0, started: 0, ended: 0, err: '' };
+function publicUrl(u) {
+  try {
+    const x = new URL(u);
+    if (!/^https?:$/.test(x.protocol)) return false;
+    if (process.env.PROBE_ALLOW_LOCAL === '1') return true;      // tests only
+    const h = x.hostname.toLowerCase();
+    if (h === 'localhost' || h.endsWith('.local') || h.endsWith('.internal') || h === '[::1]' || h === '0.0.0.0') return false;
+    if (/^(127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)/.test(h)) return false;
+    return true;
+  } catch { return false; }
+}
+async function probeLink(x) {
+  if (!x || !publicUrl(x.url)) return false;
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 6000);
+  try {
+    const hd = {};
+    if (x.headers && typeof x.headers === 'object') for (const k of Object.keys(x.headers)) if (typeof x.headers[k] === 'string' && !/^(cookie|authorization|host)$/i.test(k)) hd[k] = x.headers[k];
+    hd.Range = 'bytes=0-1023';
+    const r = await fetch(x.url, { headers: hd, signal: ctl.signal, redirect: 'follow' });
+    let ok = r.status === 200 || r.status === 206;
+    if (ok && /text\/html/i.test(String(r.headers.get('content-type') || ''))) ok = false;
+    try { r.body && r.body.cancel(); } catch {}
+    return ok;
+  } catch { return false; } finally { clearTimeout(timer); }
+}
+export function checkStatus() { return { running: job.running, total: job.total, done: job.done, started: job.started, ended: job.ended, err: job.err }; }
+export function checkStop() { job.stop = true; return checkStatus(); }
+export async function checkStart(env) {
+  if (job.running) return checkStatus();
+  const titles = String(process.env.CHECK_TITLES || 'movie:550,tv:1399').split(',').map((t) => /^(movie|tv):(\d{1,9})$/.exec(t.trim())).filter(Boolean).map((m) => ({ type: m[1], id: m[2] }));
+  const every = await loadScrapers(env);
+  const items = [];
+  for (const e of every) for (const t of titles) if (supports(e, t.type)) items.push({ e, t });
+  shuffle(items);
+  Object.assign(job, { running: true, stop: false, total: items.length, done: 0, started: Date.now(), ended: 0, err: '' });
+  (async () => {
+    await pool(items, CHECK_CONC, async (it) => {
+      if (job.stop || Date.now() - job.started > CHECK_MAX_MS) { job.done++; return; }
+      while (lookupsNow > 0 && !job.stop && Date.now() - job.started < CHECK_MAX_MS) await new Promise((r) => setTimeout(r, 500));   // viewers first
+      try {
+        const r = await runScraper(it.e, it.t.id, it.t.type, 1, 1, 12000);
+        const play = tally(it.e, r, false);
+        if (play) { const alive = await probeLink(r.streams.find(playable)); const s = statOf(pk(it.e)); if (alive) s.alive++; else s.deadL++; }
+      } catch (e) { /* one provider never stops the run */ }
+      job.done++;
+    });
+  })().catch((e) => { job.err = String((e && e.message) || e).slice(0, 120); }).finally(() => { job.running = false; job.ended = Date.now(); });
+  return checkStatus();
+}
+globalThis.__providerCheck = { start: checkStart, stop: checkStop, status: checkStatus };

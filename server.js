@@ -444,6 +444,21 @@ if (!onRender) {
       } catch (e) { res.statusCode = 500; res.end(JSON.stringify({ error: String((e && e.message) || e) })); }
       return;
     }
+    if (reqUrl.pathname === '/api/provider-stats') {      // admin scoreboard + the "Check all providers" run (do=start|stop|status)
+      const pub = !!process.env.RENDER || process.env.NODE_ENV === 'production';
+      const k = process.env.STREAM_KEY || '';
+      res.setHeader('content-type', 'application/json');
+      res.setHeader('cache-control', 'no-store');
+      if (pub && !(k && req.headers['x-stream-key'] === k)) { res.statusCode = 401; res.end('{"error":"unauthorized"}'); return; }
+      try {
+        const act = reqUrl.searchParams.get('do') || '';
+        const pc = globalThis.__providerCheck;
+        if (pc && act === 'start') await pc.start(env);
+        else if (pc && act === 'stop') pc.stop();
+        res.statusCode = 200; res.end(JSON.stringify(Object.assign({}, globalThis.__providerStats ? globalThis.__providerStats() : { rows: [] }, { check: pc ? pc.status() : null })));
+      } catch (e) { res.statusCode = 500; res.end(JSON.stringify({ error: String((e && e.message) || e) })); }
+      return;
+    }
     if (reqUrl.pathname === '/api/plugin-streams') {
       const isPublic = !!process.env.RENDER || process.env.NODE_ENV === 'production';
       const key = process.env.STREAM_KEY || '';

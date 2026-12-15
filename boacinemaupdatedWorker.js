@@ -1056,14 +1056,56 @@ async function subHandle(url, env) {
     const r = await fetch(u, { headers: { "User-Agent": "Mozilla/5.0 BoaCinema/1.0", Accept: "*/*" }, redirect: "follow", signal: AbortSignal.timeout(10000) });
     if (!r.ok) return new Response("not found", { status: 404, headers: CORS });
     if ((Number(r.headers.get("content-length")) || 0) > 3000000) return new Response("too big", { status: 413, headers: CORS });
-    const buf = await r.arrayBuffer();
+    let buf = await r.arrayBuffer();
     if (buf.byteLength > 3000000) return new Response("too big", { status: 413, headers: CORS });
-    let t;
-    try { t = new TextDecoder("utf-8", { fatal: true }).decode(buf); } catch (e2) { t = new TextDecoder("windows-1252").decode(buf); }
-    return new Response(srtToVtt(t), { headers: { ...CORS, "content-type": "text/vtt; charset=utf-8", "Cache-Control": "public, max-age=3600" } });
+    buf = await subUnpack(buf);
+    const vtt = subToVtt(subDecode(buf));
+    // only a real subtitle is answered (and cached). An error page, an empty file or a format that cannot be read is a clear "no" so the player moves to the next file at once.
+    if (!/-->/.test(vtt)) return new Response("no subtitle lines", { status: 422, headers: { ...CORS, "Cache-Control": "no-store" } });
+    return new Response(vtt, { headers: { ...CORS, "content-type": "text/vtt; charset=utf-8", "Cache-Control": "public, max-age=3600" } });
   } catch (err) { return new Response("failed", { status: 502, headers: CORS }); }
 }
 
+// ---- subtitle files in any common shape -> WEBVTT: gzip, UTF-8 / UTF-16 / Windows-1252 text, SRT, WebVTT and ASS/SSA
+async function subUnpack(buf) {
+  try {
+    const b = new Uint8Array(buf);
+    if (b.length > 2 && b[0] === 0x1f && b[1] === 0x8b && typeof DecompressionStream !== "undefined") {
+      const out = await new Response(new Blob([buf]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
+      if (out.byteLength && out.byteLength <= 6000000) return out;
+    }
+  } catch (e) {}
+  return buf;
+}
+function subDecode(buf) {
+  const b = new Uint8Array(buf);
+  try {
+    if (b.length > 1 && b[0] === 0xff && b[1] === 0xfe) return new TextDecoder("utf-16le").decode(buf);
+    if (b.length > 1 && b[0] === 0xfe && b[1] === 0xff) return new TextDecoder("utf-16be").decode(buf);
+  } catch (e) {}
+  try { return new TextDecoder("utf-8", { fatal: true }).decode(buf); } catch (e2) { return new TextDecoder("windows-1252").decode(buf); }
+}
+function assToVtt(t) {
+  const lines = String(t || "").replace(/^﻿/, "").replace(/\r\n?/g, "\n").split("\n");
+  let fmt = null; const out = ["WEBVTT", ""];
+  const tm = (x) => { const m = /^(\d+):(\d{1,2}):(\d{1,2})[.:](\d{1,3})$/.exec(String(x).trim()); if (!m) return ""; const cs = (m[4] + "00").slice(0, m[4].length > 2 ? 3 : 2); const ms = m[4].length > 2 ? cs : cs + "0"; return String(m[1]).padStart(2, "0") + ":" + m[2].padStart(2, "0") + ":" + m[3].padStart(2, "0") + "." + ms; };
+  for (const ln of lines) {
+    if (/^Format:/i.test(ln) && !fmt) { fmt = ln.slice(7).split(",").map((x) => x.trim().toLowerCase()); continue; }
+    if (!/^Dialogue:/i.test(ln)) continue;
+    const f = fmt || ["layer", "start", "end", "style", "name", "marginl", "marginr", "marginv", "effect", "text"];
+    const ti = f.indexOf("text"), parts = ln.slice(9).split(",");
+    if (ti < 0 || parts.length <= ti) continue;
+    const a = tm(parts[f.indexOf("start")]), b = tm(parts[f.indexOf("end")]);
+    const txt = parts.slice(ti).join(",").replace(/\{[^}]*\}/g, "").replace(/\\N/gi, "\n").replace(/\\h/g, " ").trim();
+    if (a && b && txt) out.push(a + " --> " + b, txt, "");
+  }
+  return out.join("\n");
+}
+function subToVtt(t) {
+  t = String(t || "").replace(/^﻿/, "");
+  if (/^\s*\[Script Info\]/i.test(t) || /^Dialogue:/m.test(t)) return assToVtt(t);
+  return srtToVtt(t);
+}
 // ---- stream-level subtitles: plugin streams may carry subtitles / captions / tracks / subs ----
 const L3 = { en: "eng", es: "spa", fr: "fre", pt: "por", ar: "ara", de: "ger", it: "ita", ru: "rus", hi: "hin", tr: "tur", zh: "chi", ja: "jpn", ko: "kor", nl: "dut", pl: "pol", id: "ind", sw: "swa" };
 function lang3(l) {
@@ -1349,6 +1391,7 @@ async function shCron(env, ctx, force) {
     }
     const started = Date.now();
     let idx = 0;
+    const down = [];      // titles whose first server was dead in THIS run: the owner gets one summary message at the end, not one per title
     const worker = async () => {
       while (idx < items.length && Date.now() - started < 40000) {
         const it = items[idx++];
@@ -1368,16 +1411,24 @@ async function shCron(env, ctx, force) {
           if (Date.now() - last > 6 * 3600000) {            // admin is told once per title per 6 h, and only when the PRIMARY source fails
             SHC.alerted.set(ak, Date.now());
             if (SHC.alerted.size > 200) SHC.alerted.delete(SHC.alerted.keys().next().value);
-            const chat = ownerIds(env)[0];
-            if (chat && env.BOT_TOKEN) {
-              report.alerts++;
-              await tg(env, "sendMessage", { chat_id: chat, text: "⚠️ Boa Cinema: primary stream is down\n\n" + it.title + " (" + it.mt + ")\nServer: " + (prim.provider || "unknown") + "\nStatus: " + (res.code || "no response") + "\n\nBackups are still available; Server 1 will be switched automatically." }).catch(() => {});
-            }
+            down.push({ title: it.title, mt: it.mt, prov: String(prim.provider || "unknown"), code: res.code || 0 });
           }
         } catch (e) { /* one title never stops the run */ }
       }
     };
     await Promise.all([worker(), worker()]);
+    if (down.length) {
+      const chat = ownerIds(env)[0];
+      if (chat && env.BOT_TOKEN) {
+        const by = new Map();
+        for (const d of down) { const k = d.prov + " (" + (d.code || "no response") + ")"; by.set(k, (by.get(k) || 0) + 1); }
+        const lines = down.slice(0, 15).map((d) => "\u2022 " + d.title + " (" + d.mt + ") \u2013 " + d.prov + ", " + (d.code || "no response"));
+        const txt = "\u26a0\ufe0f Boa Cinema: the first server was down for " + down.length + " of " + report.checked + " popular titles checked\n\n" + lines.join("\n") + (down.length > 15 ? "\n...and " + (down.length - 15) + " more" : "") +
+          "\n\nBy server: " + [...by.entries()].map((e) => e[0] + " \u00d7" + e[1]).join(", ") + "\n\nThose links are now marked dead and pushed down; backups play automatically.";
+        report.alerts = 1;
+        await tg(env, "sendMessage", { chat_id: chat, text: txt.slice(0, 3900) }).catch(() => {});
+      }
+    }
     await shFlush(env, true);
   } finally { SHC.running = false; }
   return report;
@@ -1455,7 +1506,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-13.203";
+const APP_VERSION = "2026-12-14.207";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 var OFFHTML='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Boa Cinema</title><style>html,body{margin:0;height:100%;background:#0a0a0a;color:#e4e4e7;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}body{display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}b{display:block;font-size:20px;margin:14px 0 6px}p{margin:0 0 20px;color:#a3a3a8}button{border:0;border-radius:999px;padding:12px 28px;font-weight:800;font-size:15px;background:#e50914;color:#fff}.i{font-size:44px}</style></head><body><div><div class="i">&#128268;</div><b>You are offline</b><p>Boa Cinema needs a connection to open for the first time. Your saved downloads will appear here once the app has opened once.</p><button onclick="location.reload()">Retry</button></div><script>addEventListener("online",function(){location.reload()})</script></body></html>';
@@ -3681,7 +3732,7 @@ async function addonDelegate(request, env) {
   if (env.AUTH_UPSTREAM === "1") return request.headers.get("x-boa-addons") === "1";
   return listHas(env.ADDON_EMAILS, sx.email);
 }
-const ADDON_PATHS = new Set(["/api/admin/state", "/api/admin/addons", "/api/admin/addon-inspect", "/api/admin/addon-preview", "/api/admin/plugins", "/api/admin/provreport", "/api/admin/test-provider", "/api/admin/providers", "/api/admin/homemode"]);
+const ADDON_PATHS = new Set(["/api/admin/state", "/api/admin/addons", "/api/admin/addon-inspect", "/api/admin/addon-preview", "/api/admin/plugins", "/api/admin/provreport", "/api/admin/provstats", "/api/admin/test-provider", "/api/admin/providers", "/api/admin/homemode"]);
 // Who is calling? A signed-in account (checked against D1, cached for a minute) or the Telegram owner. Everyone else is a guest.
 const sessCache = new Map();
 async function sessionOf(request, env) {
@@ -11729,7 +11780,7 @@ html.supopen #cmsh{background:#0D0809}
   var SEASON_LISTS = {};
   var STRM_TOK = 0, STRM_T = null;     // one pending stream re-check at most; a new title / closing the sheet cancels it
   var SUBS = [], SUBA = [], SUBT = [], SUBU = [], SUBBLOB = "", SUBTOK = 0;
-  var SUBSEL = "", SUBUSER = false, SUBEN = false, SUBHKEY = "";
+  var SUBSEL = "", SUBUSER = false, SUBEN = false, SUBHKEY = "", SUBBAD = {}, SUBFB = 0;      // SUBBAD / SUBFB: automatic picks whose file had no readable lines, and how many replacements were tried
   var GREEN_SET = {};
   var TIER = lsGet("boa_tier", "any"), MAXG = lsGet("boa_maxgb", "auto");   // stream picker: resolution tier + hard file-size ceiling (GB)
   var CCSIZE = lsGet("boa_ccsize", "m"), CCPOS = ({ t: "t", c: "c", b: "b", m: "b", h: "c" })[lsGet("boa_ccpos", "b")] || "b", CCCOL = lsGet("boa_cccol", "w"), CCBG = lsGet("boa_ccbg", "b"), CCHID = false;   // caption size (s/m/l) and position (b = bottom, m = lower-mid)
@@ -11861,6 +11912,17 @@ html.supopen #cmsh{background:#0D0809}
     if (/^h/.test(SUBSEL)) return;                 // an HLS track is switched through hls.subtitleTrack
     var sb = SUBS[+SUBSEL];
     if (!sb) return;
+    // an automatic pick that cannot be used (empty, unreadable or not found): quietly switch to the next file in the same language, 3 tries at most.
+    // A file the viewer chose is left alone.
+    function subSkip() {
+      if (SUBUSER || SUBFB >= 3 || tok !== SUBTOK) return false;
+      SUBBAD[sb.u || ""] = 1;
+      var nx = -1;
+      for (var q = 0; q < SUBS.length && nx < 0; q++) { var cx = SUBS[q]; if (cx && !cx.nat && !SUBBAD[cx.u || ""] && ((isEn(cx) && isEn(sb)) || cx.lang === sb.lang)) nx = q; }
+      if (nx < 0) return false;
+      SUBFB++; SUBSEL = String(nx); toast("That subtitle did not work. Trying another one\u2026"); applySub(); if (PLSUBREFRESH) PLSUBREFRESH();
+      return true;
+    }
     function attach(u, mine) {
       if (tok !== SUBTOK) { if (mine) { try { URL.revokeObjectURL(u); } catch (e) {} } return; }
       if (mine) SUBBLOB = u;
@@ -11872,11 +11934,15 @@ html.supopen #cmsh{background:#0D0809}
       try { tr.track.addEventListener("cuechange", function () { capDraw(v); }); } catch (e) {}
       if (!v.__capTU) { v.__capTU = 1; v.addEventListener("timeupdate", function () { capDraw(v); }); v.addEventListener("seeked", function () { capDraw(v); }); }
       tr.addEventListener("load", function () { if (tok === SUBTOK) { var n = 0; try { n = tr.track.cues ? tr.track.cues.length : 0; } catch (e) {} toast(n ? "Subtitles: " + subName(sb) + " \u2022 " + n + " lines" : "This subtitle file is empty. Try another one"); } });
-      tr.addEventListener("error", function () { if (tok === SUBTOK) toast("Subtitle file could not be loaded. Try another one"); });
+      tr.addEventListener("error", function () { if (tok === SUBTOK && !subSkip()) toast("Subtitle file could not be loaded. Try another one"); });
       // browsers sometimes reset a fresh track to disabled/hidden: force it again, then check that cues arrived
       [250, 900, 2500].forEach(function (ms) { setTimeout(function () {
         if (tok !== SUBTOK) return;
-        try { if (tr.track.mode === "disabled") tr.track.mode = "hidden"; capDraw(v); if (ms === 2500 && tr.track.cues && !tr.track.cues.length) toast("This subtitle file has no readable cues. Try another one"); } catch (e) {}
+        try { if (tr.track.mode === "disabled") tr.track.mode = "hidden"; capDraw(v); if (ms === 2500 && tr.track.cues && !tr.track.cues.length) {
+            // an automatic pick with no readable lines: quietly try the next file in the same language (3 tries at most). A file the viewer chose is left alone.
+            if (subSkip()) return;
+            toast("This subtitle file has no readable cues. Try another one");
+          } } catch (e) {}
         liftCues(v);
       }, ms); });
       // lift the captions clear of the control bar (cue line counts from the bottom edge)
@@ -11888,10 +11954,10 @@ html.supopen #cmsh{background:#0D0809}
     fetch(sb.u).then(function (r) { if (!r.ok) throw 0; return r.text(); }).then(function (t) {
       if (!/-->/.test(t)) throw 0;
       attach(URL.createObjectURL(new Blob([toVtt(t)], { type: "text/vtt" })), true);
-    }).catch(function () { attach(sb.u, false); });
+    }).catch(function () { if (tok === SUBTOK && !subSkip()) attach(sb.u, false); });
   }
   function loadSubs(mt, id, s, e) {
-    SUBS = []; SUBA = []; SUBT = []; SUBU = []; SUBSEL = ""; SUBUSER = false; SUBEN = false; SUBHKEY = "";
+    SUBS = []; SUBA = []; SUBT = []; SUBU = []; SUBSEL = ""; SUBUSER = false; SUBEN = false; SUBHKEY = ""; SUBBAD = {}; SUBFB = 0;
     var tk = ++LSTOK, box = $("smsubs");
     if (box) box.textContent = "";
     function got(list) {
@@ -21017,6 +21083,13 @@ $("smclose").onclick = function () {
       var ipSel = {};          // bulk delete: tapped providers
       var ipBulkPaint = function () {};
 
+      // provider health (numbers come from Render: /api/admin/provstats)
+      var HS = {}, hFilter = "all", hBox = null, hTimer = 0, hPaint = function () {};
+      var HLAB = { active: "Active", weak: "Weak", dead: "Dead", "new": "New" };
+      var HCOL = { active: ["#14291c", "#86efac"], weak: ["#3a2f12", "#fcd34d"], dead: ["#3a1216", "#ff8a93"], "new": ["#27272a", "#a1a1aa"] };
+      var hRow = function (p) { return HS[String(p.name || p.title || p.id || "").toLowerCase()]; };
+      var hStat = function (p) { var r = hRow(p); return r ? r.status : "new"; };
+      var hPass = function (p) { return hFilter === "all" || hStat(p) === hFilter; };
       var ipCard = function (p) {
         var types = p.supportedTypes || p.types || p.type || "";
         if (Array.isArray(types)) types = types.join(" | ");
@@ -21061,6 +21134,12 @@ $("smclose").onclick = function () {
         var stChip = ipChip(isOff ? "OFF" : "ON");
         stChip.style.background = isOff ? "#3a1216" : "#14291c"; stChip.style.color = isOff ? "#ff8a93" : "#86efac";
         chips.appendChild(stChip);
+        var hr0 = hRow(p);
+        if (hr0) {
+          var hc = ipChip(HLAB[hr0.status] + (hr0.n ? " \u2022 gave links " + hr0.ok + "/" + hr0.n : "") + (hr0.avgMs ? " \u2022 " + (hr0.avgMs / 1000).toFixed(1) + "s" : "") + (hr0.alive + hr0.deadL ? " \u2022 links open " + hr0.alive + "/" + (hr0.alive + hr0.deadL) : ""));
+          hc.style.background = HCOL[hr0.status][0]; hc.style.color = HCOL[hr0.status][1];
+          chips.appendChild(hc);
+        }
         if (isOff) row.style.opacity = ".6";
         if (types) chips.appendChild(ipChip(types));
         if (ver) chips.appendChild(ipChip(ver));
@@ -21133,6 +21212,73 @@ $("smclose").onclick = function () {
 
       nuvioListWrap.appendChild(h("div", "note", "Found in the repositories you installed. Turn a provider off to stop it being used, and back on any time. Your licensed providers are listed separately below."));
 
+      // ===== Provider health tab =====
+      hBox = h("div", null);
+      hBox.style.cssText = "padding:14px;background:#18181b;border:1px solid #27272a;border-radius:16px;margin:10px 0;display:flex;flex-direction:column;gap:10px;";
+      hBox.appendChild(h("b", null, "Provider health"));
+      var hInfo = h("div", "note", "Loading the scoreboard from Render...");
+      var hProg = h("div", "note");
+      var hBtns = h("div", null); hBtns.style.cssText = "display:flex;flex-wrap:wrap;gap:8px;";
+      var hCheck = h("button", "abtn", "Check all providers"), hStop = h("button", "abtn alt", "Stop"), hKill = h("button", "abtn red", "Turn off all dead (0)");
+      [hCheck, hStop, hKill].forEach(function (b) { b.type = "button"; b.style.cssText = "margin:0;padding:10px 16px;border-radius:14px;"; hBtns.appendChild(b); });
+      var hChips = h("div", null); hChips.style.cssText = "display:flex;flex-wrap:wrap;gap:8px;";
+      var hChipEls = {};
+      [["all", "All"], ["active", "Active"], ["weak", "Weak"], ["dead", "Dead"], ["new", "New"]].forEach(function (o) {
+        var c = h("button", "abtn alt", o[1]); c.type = "button"; c.style.cssText = "margin:0;padding:8px 14px;border-radius:999px;";
+        c.onclick = function () { hFilter = o[0]; ipLimit = 12; ipDraw(); };
+        hChipEls[o[0]] = c; hChips.appendChild(c);
+      });
+      hBox.appendChild(hInfo); hBox.appendChild(hProg); hBox.appendChild(hBtns); hBox.appendChild(hChips);
+      hBox.appendChild(h("div", "note", "Dead = no playable link in several asks. A provider can still be fine for other kinds of titles (anime, regional), so look before turning it off. Numbers are kept in Render and start again after a restart. Check all providers asks every provider about two well-known titles, a few at a time and only while nobody is searching, so it takes several minutes."));
+      nuvioListWrap.appendChild(hBox);
+      var hDeadItems = function () {
+        return providers.filter(function (p) { return hStat(p) === "dead" && !ipHidden[ipKey(p)]; }).map(function (p) { return { id: p.repoId, provider: p.id, k: ipKey(p) }; });
+      };
+      hPaint = function () {
+        var cnt = { all: providers.length, active: 0, weak: 0, dead: 0, "new": 0 };
+        providers.forEach(function (p) { cnt[hStat(p)]++; });
+        Object.keys(hChipEls).forEach(function (k) {
+          var on = hFilter === k;
+          hChipEls[k].textContent = (k === "all" ? "All" : HLAB[k]) + " " + cnt[k];
+          hChipEls[k].style.outline = on ? "2px solid #e50914" : "none";
+        });
+        var dn = hDeadItems().length;
+        hKill.textContent = "Turn off all dead (" + dn + ")"; hKill.disabled = !dn;
+      };
+      var hLoad = function (act) {
+        hCheck.disabled = true;
+        return adm("/api/admin/provstats", { act: act || "" }).then(function (r) {
+          if (r.denied) { hInfo.textContent = "Render refused the key. STREAM_KEY in Cloudflare does not match Render's STREAM_KEY."; return; }
+          if (r.nobackend) { hInfo.textContent = "STREAM_BACKEND is not set, so there is no scoreboard."; return; }
+          if (r.error) { hInfo.textContent = r.error; return; }
+          HS = {}; (r.rows || []).forEach(function (x) { HS[String(x.name || "").toLowerCase()] = x; });
+          var mins = r.since ? Math.max(1, Math.round((Date.now() - r.since) / 60000)) : 0;
+          hInfo.textContent = (r.rows || []).length ? "Counting for " + (mins >= 120 ? Math.round(mins / 60) + " hours" : mins + " minutes") + " (since Render last started). Search results and checks both count." : "No data yet. Tap Check all providers, or open a few titles.";
+          var c = r.check || {};
+          hProg.textContent = c.running ? "Checking... " + c.done + " of " + c.total + " done" : (c.ended ? "Last check finished: " + c.done + " of " + c.total + (c.err ? " (" + c.err + ")" : "") : "");
+          hCheck.disabled = !!c.running; hStop.disabled = !c.running;
+          ipDraw();
+          clearTimeout(hTimer);
+          if (c.running) hTimer = setTimeout(function () { if (document.body.contains(hBox)) hLoad(""); }, 6000);
+        }).catch(function (e) { hInfo.textContent = "Couldn't load the scoreboard: " + ((e && e.message) || "error"); hCheck.disabled = false; });
+      };
+      hCheck.onclick = function () { hProg.textContent = "Starting..."; hLoad("start"); };
+      hStop.onclick = function () { hLoad("stop"); };
+      hKill.onclick = function () {
+        var items = hDeadItems();
+        if (!items.length) return;
+        confirmThen("Turn off " + items.length + " dead provider" + (items.length === 1 ? "" : "s") + "? You can turn them back on any time.", function () {
+          hKill.disabled = true;
+          adm("/api/admin/plugins", { action: "set-many", items: items.map(function (x) { return { id: x.id, provider: x.provider }; }), enabled: false }).then(function (res) {
+            ADM.plugins = res.plugins;
+            items.forEach(function (x) { ipHidden[x.k] = 1; });
+            ipDraw();
+            toast(items.length + " turned off. Open a title and tap Refresh to test.");
+          }).catch(function (e) { toast("Couldn't change: " + e.message); hPaint(); });
+        });
+      };
+      hStop.disabled = true;
+
       var ipSearch = h("input", "ainp");
       ipSearch.placeholder = "Search providers";
       nuvioListWrap.appendChild(ipSearch);
@@ -21149,7 +21295,7 @@ $("smclose").onclick = function () {
         var q = (ipSearch.value || "").toLowerCase();
         return providers.filter(function (p) {
           var hay = String(p.name || "") + " " + String(p.description || "") + " " + String(p.id || "");
-          return !q || hay.toLowerCase().indexOf(q) !== -1;
+          return (!q || hay.toLowerCase().indexOf(q) !== -1) && hPass(p);
         });
       };
       bkAll.onclick = function () { ipMatches().forEach(function (p) { ipSel[ipKey(p)] = { id: p.repoId, provider: p.id }; }); ipDraw(); };
@@ -21190,8 +21336,9 @@ $("smclose").onclick = function () {
         var vis = providers.slice();
         var matches = vis.filter(function (p) {
           var hay = String(p.name || "") + " " + String(p.description || "") + " " + String(p.id || "");
-          return !q || hay.toLowerCase().indexOf(q) !== -1;
+          return (!q || hay.toLowerCase().indexOf(q) !== -1) && hPass(p);
         });
+        hPaint();
         var offN = providers.filter(function (p) { return ipHidden[ipKey(p)]; }).length;
         ipHead.textContent = "PROVIDERS (" + vis.length + ")  \u2022  " + (vis.length - offN) + " on";
         bkAll.textContent = q ? "Select all " + matches.length + " found" : "Select all " + matches.length;
@@ -21245,6 +21392,7 @@ $("smclose").onclick = function () {
         });
       };
       ipDraw();
+      hLoad("");
       // ===== end installed providers =====
 }).catch(function (e) { nuvioListWrap.textContent = "Couldn't load repositories: " + (e && e.message ? e.message : "try again"); });
 
@@ -22275,6 +22423,23 @@ async function adminRoute(request, url, env) {
         if (r.status === 401) return json({ have: false, denied: true });
         return json(await r.json());
       } catch (err) { return json({ have: false, error: "Couldn't reach Render: " + ((err && err.message) || "no answer") }); }
+    }
+    if (path === "/api/admin/provstats") {
+      // provider health scoreboard + the "Check all providers" run; the numbers live in Render's memory
+      const act = body.act === "start" || body.act === "stop" ? body.act : "";
+      if (!env.STREAM_BACKEND) {
+        if (!globalThis.__providerStats) return json({ rows: [], nobackend: true });
+        try {
+          const pc = globalThis.__providerCheck;
+          if (pc && act === "start") await pc.start(env); else if (pc && act === "stop") pc.stop();
+          return json(Object.assign({}, globalThis.__providerStats(), { check: pc ? pc.status() : null }));
+        } catch (err) { return json({ rows: [], error: String((err && err.message) || err).slice(0, 120) }); }
+      }
+      try {
+        const r = await fetch(env.STREAM_BACKEND.replace(/\/+$/, "") + "/api/provider-stats" + (act ? "?do=" + act : ""), { headers: { "x-stream-key": env.STREAM_KEY || "" }, signal: AbortSignal.timeout(25000) });
+        if (r.status === 401) return json({ rows: [], denied: true });
+        return json(await r.json());
+      } catch (err) { return json({ rows: [], error: "Couldn't reach Render: " + ((err && err.message) || "no answer") }); }
     }
     if (path === "/api/admin/test-provider") {
       const o = {
