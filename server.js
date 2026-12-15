@@ -453,7 +453,7 @@ if (!onRender) {
       try {
         const act = reqUrl.searchParams.get('do') || '';
         const pc = globalThis.__providerCheck;
-        if (pc && act === 'start') await pc.start(env);
+        if (pc && (act === 'start' || act === 'restart')) await pc.start(env, act === 'restart');
         else if (pc && act === 'stop') pc.stop();
         res.statusCode = 200; res.end(JSON.stringify(Object.assign({}, globalThis.__providerStats ? globalThis.__providerStats() : { rows: [] }, { check: pc ? pc.status() : null })));
       } catch (e) { res.statusCode = 500; res.end(JSON.stringify({ error: String((e && e.message) || e) })); }

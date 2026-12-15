@@ -1506,7 +1506,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-14.207";
+const APP_VERSION = "2026-12-15.208";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 var OFFHTML='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Boa Cinema</title><style>html,body{margin:0;height:100%;background:#0a0a0a;color:#e4e4e7;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}body{display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}b{display:block;font-size:20px;margin:14px 0 6px}p{margin:0 0 20px;color:#a3a3a8}button{border:0;border-radius:999px;padding:12px 28px;font-weight:800;font-size:15px;background:#e50914;color:#fff}.i{font-size:44px}</style></head><body><div><div class="i">&#128268;</div><b>You are offline</b><p>Boa Cinema needs a connection to open for the first time. Your saved downloads will appear here once the app has opened once.</p><button onclick="location.reload()">Retry</button></div><script>addEventListener("online",function(){location.reload()})</script></body></html>';
@@ -21219,8 +21219,8 @@ $("smclose").onclick = function () {
       var hInfo = h("div", "note", "Loading the scoreboard from Render...");
       var hProg = h("div", "note");
       var hBtns = h("div", null); hBtns.style.cssText = "display:flex;flex-wrap:wrap;gap:8px;";
-      var hCheck = h("button", "abtn", "Check all providers"), hStop = h("button", "abtn alt", "Stop"), hKill = h("button", "abtn red", "Turn off all dead (0)");
-      [hCheck, hStop, hKill].forEach(function (b) { b.type = "button"; b.style.cssText = "margin:0;padding:10px 16px;border-radius:14px;"; hBtns.appendChild(b); });
+      var hCheck = h("button", "abtn", "Check all providers"), hStop = h("button", "abtn alt", "Stop"), hOver = h("button", "abtn alt", "Start over"), hKill = h("button", "abtn red", "Turn off all dead (0)");
+      [hCheck, hStop, hOver, hKill].forEach(function (b) { b.type = "button"; b.style.cssText = "margin:0;padding:10px 16px;border-radius:14px;"; hBtns.appendChild(b); });
       var hChips = h("div", null); hChips.style.cssText = "display:flex;flex-wrap:wrap;gap:8px;";
       var hChipEls = {};
       [["all", "All"], ["active", "Active"], ["weak", "Weak"], ["dead", "Dead"], ["new", "New"]].forEach(function (o) {
@@ -21229,7 +21229,7 @@ $("smclose").onclick = function () {
         hChipEls[o[0]] = c; hChips.appendChild(c);
       });
       hBox.appendChild(hInfo); hBox.appendChild(hProg); hBox.appendChild(hBtns); hBox.appendChild(hChips);
-      hBox.appendChild(h("div", "note", "Dead = no playable link in several asks. A provider can still be fine for other kinds of titles (anime, regional), so look before turning it off. Numbers are kept in Render and start again after a restart. Check all providers asks every provider about two well-known titles, a few at a time and only while nobody is searching, so it takes several minutes."));
+      hBox.appendChild(h("div", "note", "Dead = no playable link in several asks. A provider can still be fine for other kinds of titles (anime, regional), so look before turning it off. Numbers are kept in Render and start again after a restart. Check all providers asks every provider about three well-known titles, a few at a time and only while nobody is searching, so it takes several minutes."));
       nuvioListWrap.appendChild(hBox);
       var hDeadItems = function () {
         return providers.filter(function (p) { return hStat(p) === "dead" && !ipHidden[ipKey(p)]; }).map(function (p) { return { id: p.repoId, provider: p.id, k: ipKey(p) }; });
@@ -21255,8 +21255,8 @@ $("smclose").onclick = function () {
           var mins = r.since ? Math.max(1, Math.round((Date.now() - r.since) / 60000)) : 0;
           hInfo.textContent = (r.rows || []).length ? "Counting for " + (mins >= 120 ? Math.round(mins / 60) + " hours" : mins + " minutes") + " (since Render last started). Search results and checks both count." : "No data yet. Tap Check all providers, or open a few titles.";
           var c = r.check || {};
-          hProg.textContent = c.running ? "Checking... " + c.done + " of " + c.total + " done" : (c.ended ? "Last check finished: " + c.done + " of " + c.total + (c.err ? " (" + c.err + ")" : "") : "");
-          hCheck.disabled = !!c.running; hStop.disabled = !c.running;
+          hProg.textContent = c.running ? "Checking... " + c.done + " of " + c.total + " done" : (c.ended ? (c.done >= c.total ? "Last check finished: " + c.done + " of " + c.total + ". Everything was checked in the last 3 hours; tap Start over to check again." : "Stopped at " + c.done + " of " + c.total + ". Tap Check all providers to continue where it stopped.") + (c.err ? " (" + c.err + ")" : "") : "");
+          hCheck.disabled = !!c.running; hStop.disabled = !c.running; hOver.disabled = !!c.running;
           ipDraw();
           clearTimeout(hTimer);
           if (c.running) hTimer = setTimeout(function () { if (document.body.contains(hBox)) hLoad(""); }, 6000);
@@ -21264,6 +21264,7 @@ $("smclose").onclick = function () {
       };
       hCheck.onclick = function () { hProg.textContent = "Starting..."; hLoad("start"); };
       hStop.onclick = function () { hLoad("stop"); };
+      hOver.onclick = function () { hProg.textContent = "Starting from the beginning..."; hLoad("restart"); };
       hKill.onclick = function () {
         var items = hDeadItems();
         if (!items.length) return;
@@ -22426,12 +22427,12 @@ async function adminRoute(request, url, env) {
     }
     if (path === "/api/admin/provstats") {
       // provider health scoreboard + the "Check all providers" run; the numbers live in Render's memory
-      const act = body.act === "start" || body.act === "stop" ? body.act : "";
+      const act = body.act === "start" || body.act === "restart" || body.act === "stop" ? body.act : "";
       if (!env.STREAM_BACKEND) {
         if (!globalThis.__providerStats) return json({ rows: [], nobackend: true });
         try {
           const pc = globalThis.__providerCheck;
-          if (pc && act === "start") await pc.start(env); else if (pc && act === "stop") pc.stop();
+          if (pc && (act === "start" || act === "restart")) await pc.start(env, act === "restart"); else if (pc && act === "stop") pc.stop();
           return json(Object.assign({}, globalThis.__providerStats(), { check: pc ? pc.status() : null }));
         } catch (err) { return json({ rows: [], error: String((err && err.message) || err).slice(0, 120) }); }
       }

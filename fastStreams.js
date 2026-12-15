@@ -459,10 +459,10 @@ export async function testProvider(env, name, id, type, season, episode) {
 
 // ---- provider health scoreboard (admin) ----
 // Counted from every real search plus the "Check all providers" run. Kept in memory: it starts again after a restart or deploy.
-// Status: new = fewer than 3 asks; dead = no playable link in 4+ asks (or answers whose links never open); weak = rarely delivers or mostly times out; active = the rest.
+// Status: new = fewer than 3 asks; dead = no playable link in 3+ asks (or answers whose links never open); weak = rarely delivers or mostly times out; active = the rest.
 function statusOf(a) {
   if (a.n < 3) return 'new';
-  if (a.ok === 0 && a.n >= 4) return 'dead';
+  if (a.ok === 0 && a.n >= 3) return 'dead';
   if (a.ok > 0 && a.deadL >= 3 && a.alive === 0) return 'dead';
   if (a.ok / a.n < 0.2 || a.to / a.n > 0.6) return 'weak';
   return 'active';
@@ -482,10 +482,12 @@ export function statsView() {
 }
 globalThis.__providerStats = statsView;
 
-// "Check all providers": asks every enabled provider about two well-known titles (one film, one series), a few at a time and only while no viewer is searching,
+// "Check all providers": asks every enabled provider about two well-known titles (two films, one series), a few at a time and only while no viewer is searching,
 // then opens the first playable link it gave with a 1 KB request. Results land in the same scoreboard. Nothing is stored.
 const CHECK_CONC = Number(process.env.CHECK_CONCURRENCY) || 4;
 const CHECK_MAX_MS = 30 * 60 * 1000;
+const checked = new Map();                         // 'provider|title' -> when it was checked: a stopped or interrupted run continues, it does not start again
+const CHECK_FRESH_MS = 3 * 3600 * 1000;
 const job = { running: false, stop: false, total: 0, done: 0, started: 0, ended: 0, err: '' };
 function publicUrl(u) {
   try {
@@ -515,23 +517,28 @@ async function probeLink(x) {
 }
 export function checkStatus() { return { running: job.running, total: job.total, done: job.done, started: job.started, ended: job.ended, err: job.err }; }
 export function checkStop() { job.stop = true; return checkStatus(); }
-export async function checkStart(env) {
+export async function checkStart(env, restart) {
   if (job.running) return checkStatus();
-  const titles = String(process.env.CHECK_TITLES || 'movie:550,tv:1399').split(',').map((t) => /^(movie|tv):(\d{1,9})$/.exec(t.trim())).filter(Boolean).map((m) => ({ type: m[1], id: m[2] }));
+  const titles = String(process.env.CHECK_TITLES || 'movie:550,tv:1399,movie:603').split(',').map((t) => /^(movie|tv):(\d{1,9})$/.exec(t.trim())).filter(Boolean).map((m) => ({ type: m[1], id: m[2] }));
   const every = await loadScrapers(env);
   const items = [];
   for (const e of every) for (const t of titles) if (supports(e, t.type)) items.push({ e, t });
-  shuffle(items);
-  Object.assign(job, { running: true, stop: false, total: items.length, done: 0, started: Date.now(), ended: 0, err: '' });
+  if (restart) checked.clear();
+  const ckey = (it) => pk(it.e) + '|' + it.t.type + ':' + it.t.id;
+  const fresh = Date.now() - CHECK_FRESH_MS;
+  const todo = items.filter((it) => !((checked.get(ckey(it)) || 0) > fresh));
+  shuffle(todo);
+  Object.assign(job, { running: true, stop: false, total: items.length, done: items.length - todo.length, started: Date.now(), ended: 0, err: '' });
   (async () => {
-    await pool(items, CHECK_CONC, async (it) => {
-      if (job.stop || Date.now() - job.started > CHECK_MAX_MS) { job.done++; return; }
+    await pool(todo, CHECK_CONC, async (it) => {
+      if (job.stop || Date.now() - job.started > CHECK_MAX_MS) return;
       while (lookupsNow > 0 && !job.stop && Date.now() - job.started < CHECK_MAX_MS) await new Promise((r) => setTimeout(r, 500));   // viewers first
       try {
         const r = await runScraper(it.e, it.t.id, it.t.type, 1, 1, 12000);
         const play = tally(it.e, r, false);
         if (play) { const alive = await probeLink(r.streams.find(playable)); const s = statOf(pk(it.e)); if (alive) s.alive++; else s.deadL++; }
       } catch (e) { /* one provider never stops the run */ }
+      checked.set(ckey(it), Date.now()); if (checked.size > 5000) checked.delete(checked.keys().next().value);
       job.done++;
     });
   })().catch((e) => { job.err = String((e && e.message) || e).slice(0, 120); }).finally(() => { job.running = false; job.ended = Date.now(); });
