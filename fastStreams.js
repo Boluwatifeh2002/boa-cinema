@@ -1,251 +1,3 @@
-import 'dotenv/config';
-import { createServer } from 'node:http';
-import { roomHandle } from './rooms.js';
-import fs from 'node:fs';
-import path from 'node:path';
-// season 0 (specials) is real: only a missing or non-numeric season becomes 1
-const sNum = (x) => { const n = Number(x); return x !== '' && x != null && Number.isInteger(n) && n >= 0 ? n : 1; };
-import { createRequire } from 'node:module';
-import { createHash } from 'node:crypto';
-import { gzip, brotliCompress, constants as zc } from 'node:zlib';
-import { promisify } from 'node:util';
-const gzipP = promisify(gzip);
-const brP = promisify(brotliCompress);
-import { createKV } from './kvstore.js';
-import { fastStreams } from './fastStreams.js';
-import { handleExtras } from './extras.js';
-globalThis.__fastStreams = fastStreams;
-const kvStore = createKV();
-console.log('Settings storage:', kvStore.kind);
-
-// Real Node require, so installed packages (cheerio-without-node-native, crypto-js, axios...) can load
-const nodeRequire = createRequire(import.meta.url);
-
-// --- ROBUST COMMONJS & EVAL SHIMS FOR NUVIO SCRAPERS ---
-globalThis.moduleObj = { exports: {} };
-globalThis.module = globalThis.moduleObj;
-globalThis.exports = globalThis.moduleObj.exports;
-
-// Scrapers are remote code downloaded from a GitHub repo, so only these modules are handed out.
-// If a log line says "Module not allowed: xyz" and you trust it, add it here and run: npm install xyz
-const ALLOWED_MODULES = new Set([
-  'cheerio',
-  'cheerio-without-node-native',
-  'crypto-js',
-  'axios',
-  'crypto',
-  'url',
-  'querystring',
-  'buffer',
-  'util',
-  'zlib'
-]);
-
-globalThis.customRequire = (mod) => {
-  const name = String(mod).replace(/^node:/, '');
-  if (!ALLOWED_MODULES.has(name)) {
-    throw new Error(`Module not allowed: ${mod} (add it to ALLOWED_MODULES in server.js if you trust it)`);
-  }
-  try {
-    return nodeRequire(name);
-  } catch (e) {
-    // Old stand-ins, used only if the real package is not installed
-    if (name === 'axios') return globalThis.axios || { get: fetch, post: fetch };
-    if (name === 'cheerio') return globalThis.cheerio || {};
-    throw new Error(`Module not found: ${mod} (${e.code || e.message})`);
-  }
-};
-
-// Intercept global Function constructor so dynamically evaluated scraper code
-// never throws ReferenceError for moduleObj, module, exports or require.
-// IMPORTANT: module / exports / moduleObj are only filled in when the caller did NOT pass its own.
-// The worker passes its own per-scraper objects and reads results back from them,
-// so overwriting them with globals would make every scraper return nothing.
-const OriginalFunction = globalThis.Function;
-globalThis.Function = function (...args) {
-  if (args.length === 0) return new OriginalFunction();
-  const body = args[args.length - 1];
-  const params = args.slice(0, -1);
-  const declared = params.flatMap((p) => String(p).split(',').map((s) => s.trim()));
-
-  let prelude = '';
-  if (!declared.includes('moduleObj')) prelude += 'var moduleObj = globalThis.moduleObj;\n';
-  if (!declared.includes('module')) prelude += 'var module = globalThis.module;\n';
-  if (!declared.includes('exports')) prelude += 'var exports = globalThis.exports;\n';
-  // require always points at the allow-listed loader above
-  prelude += 'var require = globalThis.customRequire;\n';
-
-  return new OriginalFunction(...params, prelude + body);
-};
-globalThis.Function.prototype = OriginalFunction.prototype;
-// -------------------------------------------------------
-
-// Local file storage fallback for Cloudflare KV (BOT_USERS)
-const ADDONS_FILE = path.join(process.cwd(), 'addons.json');
-
-const mockBotUsersKV = {
-  async get(key) {
-    try {
-      if (fs.existsSync(ADDONS_FILE)) {
-        const data = fs.readFileSync(ADDONS_FILE, 'utf8');
-        const json = JSON.parse(data);
-        if (key === 'cfg:plugins' || key === 'cfg:addons') {
-          return JSON.stringify(json);
-        }
-      }
-    } catch (e) {
-      console.error("Error reading addons.json:", e);
-    }
-    return null;
-  },
-  async put(key, value) {
-    try {
-      if (key === 'cfg:plugins' || key === 'cfg:addons') {
-        let parsed = typeof value === 'string' ? JSON.parse(value) : value;
-        if (Array.isArray(parsed)) {
-          parsed = parsed.map(item => ({ cats: [], ...item }));
-        } else if (parsed && Array.isArray(parsed.repos)) {
-          parsed.repos = parsed.repos.map(item => ({ cats: [], ...item }));
-        }
-        fs.writeFileSync(ADDONS_FILE, JSON.stringify(parsed, null, 2), 'utf8');
-      }
-    } catch (e) {
-      console.error("Error writing addons.json:", e);
-    }
-  }
-};
-
-// ==========================================
-// 🔑 YOUR TOKENS & CONFIG:
-// ==========================================
-const CONFIG = {
-  BOT_TOKEN: process.env.BOT_TOKEN,
-  TMDB_KEY: process.env.TMDB_KEY,
-  OWNER_ID: process.env.OWNER_ID
-};
-
-// Polyfill Cloudflare's 'caches' API for Node.js environments.
-// Memory-safe: entries keep plain bytes (never a live Response), honour max-age (default 5 min), and the store is capped by entry count and by total size.
-// match() returns a fresh Response every time, so a cached answer can be read again and again.
-const MEMCACHE_MAX_ENTRIES = Number(process.env.MEMCACHE_MAX_ENTRIES) || 300;
-const MEMCACHE_MAX_BYTES = (Number(process.env.MEMCACHE_MAX_MB) || 16) * 1024 * 1024;
-const MEMCACHE_ENTRY_MAX = 512 * 1024;       // a bigger body is simply not cached
-const memoryCache = new Map();               // url -> { status, headers, body, exp, size }
-let memoryCacheBytes = 0;
-function memCacheDrop(k) {
-  const e = memoryCache.get(k);
-  if (e) { memoryCacheBytes -= e.size; memoryCache.delete(k); }
-}
-function memCachePurge() { memoryCache.clear(); memoryCacheBytes = 0; }
-if (typeof globalThis.caches === 'undefined') {
-  const keyOf = (req) => (typeof req === 'string' ? req : req && req.url);
-  const cacheStore = {
-    match: async (req) => {
-      const k = keyOf(req), e = memoryCache.get(k);
-      if (!e) return undefined;
-      if (e.exp <= Date.now()) { memCacheDrop(k); return undefined; }
-      memoryCache.delete(k); memoryCache.set(k, e);           // most recently used goes last
-      return new Response(e.body.length ? e.body : null, { status: e.status, headers: e.headers });
-    },
-    put: async (req, res) => {
-      const k = keyOf(req);
-      if (!res || !k) return;
-      const len = Number(res.headers.get('content-length')) || 0;
-      if (len > MEMCACHE_ENTRY_MAX) return;
-      let body;
-      try { body = Buffer.from(await res.clone().arrayBuffer()); } catch { return; }
-      if (body.length > MEMCACHE_ENTRY_MAX) return;
-      const cc = String(res.headers.get('cache-control') || '');
-      const m = /(?:s-maxage|max-age)=(\d+)/i.exec(cc);
-      const ttl = /no-store|no-cache|private/i.test(cc) ? 0 : (m ? Number(m[1]) * 1000 : 300000);
-      if (ttl <= 0) return;
-      const headers = {};
-      for (const [hk, hv] of res.headers.entries()) headers[hk] = hv;
-      memCacheDrop(k);
-      const size = body.length + k.length + 200;
-      memoryCache.set(k, { status: res.status, headers, body, exp: Date.now() + ttl, size });
-      memoryCacheBytes += size;
-      while ((memoryCache.size > MEMCACHE_MAX_ENTRIES || memoryCacheBytes > MEMCACHE_MAX_BYTES) && memoryCache.size) memCacheDrop(memoryCache.keys().next().value);
-    },
-    delete: async (req) => { const k = keyOf(req), had = memoryCache.has(k); memCacheDrop(k); return had; }
-  };
-  globalThis.caches = {
-    default: cacheStore,
-    open: async () => cacheStore
-  };
-}
-setInterval(() => { const n = Date.now(); for (const [k, e] of memoryCache) if (e.exp <= n) memCacheDrop(k); }, 60000).unref();
-
-import worker from './boacinemaupdatedWorker.js';
-
-// ==========================================================================
-// ZERO VIDEO PROXYING + SLIM JSON
-// Video bytes must never pass through this server: players connect straight to the stream host.
-// Set ALLOW_VIDEO_PROXY=1 only if you ever need the old behaviour back.
-// ==========================================================================
-const ALLOW_VIDEO_PROXY = process.env.ALLOW_VIDEO_PROXY === '1';
-const VIDEO_TYPE = /^(video|audio)\/|octet-stream|mp2t|matroska|x-mpegts|x-flv|mpegurl|dash\+xml/i;
-
-// ALL relay / proxy / stream-forwarding is OFF on this server. Nothing media-shaped is ever answered from Render:
-//  - /api/relay (and any /proxy, /relay, /hls, /stream... alias) answers 410 Gone, playlists included
-//  - any path that looks like a media file (.m3u8 .ts .m4s .mp4 .mkv .webm ...) answers 410 Gone
-// The signed relay links the app builds point at the Cloudflare Worker (WBASE), so the privacy relay keeps working there.
-// Tiny helper routes (/api/relay-sign, /api/ping, /api/size, /api/probe) stay: they only sign a link or read a few bytes.
-const BLOCK_PATH = /^\/(api\/)?(relay|proxy|hls|stream-proxy|streamproxy|dl|download|segment|seg)(\/|$)/i;
-const MEDIA_EXT = /\.(m3u8|m3u|mpd|ts|m4s|m4v|mp4|mkv|webm|avi|mov|flv|aac|mp3|m4a|ogg|opus)$/i;
-function blockMedia(req, res, reqUrl) {
-  const p = reqUrl.pathname;
-  if (ALLOW_VIDEO_PROXY || !(BLOCK_PATH.test(p) || MEDIA_EXT.test(p))) return false;
-  res.statusCode = req.method === 'OPTIONS' ? 204 : 410;
-  res.setHeader('access-control-allow-origin', '*');
-  res.setHeader('access-control-allow-methods', 'GET, HEAD, OPTIONS');
-  res.setHeader('access-control-allow-headers', 'range, if-range, content-type');
-  res.setHeader('cache-control', 'public, max-age=3600');
-  if (req.method === 'OPTIONS' || req.method === 'HEAD') { res.end(); return true; }
-  res.setHeader('content-type', 'application/json');
-  res.end('{"error":"This server does not relay or proxy streams. Use the direct stream url."}');
-  return true;
-}
-
-// Compact stream objects: only what the apps use. Bulky metadata (behaviorHints, sources, raw, descriptions...) is dropped.
-const SUB_KEYS = ['lang', 'label', 'name', 'url', 'u', 'n', 'from', 'kind'];
-function slimSubs(list) {
-  if (!Array.isArray(list)) return undefined;
-  const out = [];
-  for (const x of list.slice(0, 30)) {
-    if (typeof x === 'string') { out.push(x); continue; }
-    if (!x || typeof x !== 'object') continue;
-    const o = {};
-    for (const k of SUB_KEYS) if (x[k] !== undefined && x[k] !== null && x[k] !== '') o[k] = x[k];
-    if (Object.keys(o).length) out.push(o);
-  }
-  return out.length ? out : undefined;
-}
-function slimStream(st) {
-  if (!st || typeof st !== 'object') return st;
-  const o = {};
-  if (st.title !== undefined) o.title = String(st.title).slice(0, 160);
-  if (st.url !== undefined) o.url = st.url;
-  if (st.quality) o.quality = st.quality;
-  if (st.size) o.size = st.size;
-  if (st.provider) o.provider = st.provider;
-  const subs = slimSubs(st.subtitles);
-  if (subs) o.subtitles = subs;
-  const subs2 = slimSubs(st.subs);
-  if (subs2) o.subs = subs2;
-  // small flags the apps still rely on (request headers some hosts need, torrent / not-web-ready markers)
-  if (st.headers && typeof st.headers === 'object' && Object.keys(st.headers).length) o.headers = st.headers;
-  if (st.torrent) { o.torrent = true; if (st.seeders) o.seeders = st.seeders; }
-  if (st.notWebReady) o.notWebReady = true;
-  if (st.lt) o.lt = st.lt;                       // language badge (ORIGINAL / EN / ES / LAT / FR / KO / MULTI)
-  if (st.lc) o.lc = st.lc;
-  if (typeof st.lr === 'number') o.lr = st.lr;   // language rank: 0 original ... 2 mismatched dub
-  if (st.cx) o.cx = 1;                           // 1 = not browser-safe (HEVC / AC3 / DTS / MKV / MPD)
-  if (Array.isArray(st.cf) && st.cf.length) o.cf = st.cf.slice(0, 5);
-  return o;
-}
-// Render keeps 0 MB of disk for streams: raw infoHash-only torrent objects become plain magnet links (no url and no valid hash: dropped), torrent caching is switched off.
-process.env.TORRENT_CACHE = '0'; process.env.TORRENT_DISK_CACHE = '0'; process.env.WEBTORRENT_DISABLED = '1'; process.env.DISABLE_TORRENTS = '1';
 function toMagnet(s) {
   if (!s || typeof s !== 'object' || s.url || !s.infoHash) return s;
   const h = String(s.infoHash).trim();
@@ -256,386 +8,590 @@ function toMagnet(s) {
   (tr.length ? tr : ['udp://tracker.opentrackr.org:1337/announce', 'udp://open.tracker.cl:1337/announce', 'udp://tracker.torrent.eu.org:451/announce']).forEach((t) => { m += '&tr=' + encodeURIComponent(t); });
   return { ...s, url: m, torrent: true };   // a plain magnet string: the viewer's own torrent app opens it, nothing is fetched or stored here
 }
-const rawTorrent = (st) => !!st && typeof st === 'object' && !st.url && (st.infoHash !== undefined || st.fileIdx !== undefined || st.torrent === true);
-function slimPayload(data) {
-  if (Array.isArray(data)) data = data.map(toMagnet).filter((x) => !rawTorrent(x));
-  else if (data && typeof data === 'object' && Array.isArray(data.streams)) data = { ...data, streams: data.streams.map(toMagnet).filter((x) => !rawTorrent(x)) };
-  if (Array.isArray(data)) return data.map(slimStream);
-  if (data && typeof data === 'object' && Array.isArray(data.streams)) return { ...data, streams: data.streams.map(slimStream) };
-  return data;
-}
-const SLIM_PATHS = new Set(['/api/streams', '/api/plugin-streams']);
+// fastStreams.js
+// Runs plugin scrapers IN PARALLEL (the old code ran them one by one), caches the downloaded
+// scripts and the results, and stops waiting after a deadline so the page never hangs.
+// Works on your PC and on Render (it needs server.js's require shim). Not used on Cloudflare.
 
-// ==========================================================================
-// COMPRESSION (brotli / gzip) + CACHE HEADERS
-// Only text-like responses are compressed; video/audio is never touched.
-// ==========================================================================
-const COMPRESSIBLE = /json|html|javascript|ecmascript|text\/(plain|css|html|xml|vtt|javascript)|xml|svg|mpegurl|manifest/i;
-const MIN_COMPRESS = 860;                 // tiny bodies cost more to compress than to send
-const MAX_BUFFER = 4 * 1024 * 1024;       // bigger text bodies are streamed uncompressed (keeps memory low)
-const ZCACHE = new Map();                 // compressed copies of repeated bodies (the app page, scripts); capped
-const ZCACHE_MAX = 16;
+const SCRAPER_TIMEOUT = Number(process.env.SCRAPER_TIMEOUT_MS) || 12000; // each scraper
+const DEADLINE = Number(process.env.SEARCH_DEADLINE_MS) || 25000; // whole search
+const MIN_FOUND = Number(process.env.MIN_FOUND_PROVIDERS) || 3;     // below this many working providers the search waits a bit longer
+const EXTRA_MS = process.env.EXTRA_WAIT_MS ? Number(process.env.EXTRA_WAIT_MS) : 10000;
+const CONCURRENCY = Number(process.env.SCRAPER_CONCURRENCY) || 24;
+const REST_CONCURRENCY = Number(process.env.SCRAPER_REST_CONCURRENCY) || 16;   // the long tail runs gently so it never starves the providers that actually deliver
+// providers known to deliver are asked FIRST and on their own (a crowded machine made even Vidlink time out when 48 ran together); override with PRIORITY_SCRAPERS=name,name
+const PRIORITY = String(process.env.PRIORITY_SCRAPERS || 'vidlink,plavio,stravo,desiflix,movieblast,uhdmovies,4khdhub,moonvidmody,movix').toLowerCase().split(',').map((x) => x.trim()).filter(Boolean);
+const isPriority = (e) => { const n = String(e.name || e.id || '').toLowerCase(); return PRIORITY.some((p) => n.includes(p)); };
+const TEXT_MAX = 3 * 1024 * 1024;                 // largest manifest / provider script accepted
+const RESULT_KEEP = Number(process.env.RESULT_CACHE_MAX) || 80;   // finished lookups kept in memory (each holds the links + the provider report)
+const MAX_LOOKUPS = Number(process.env.MAX_LOOKUPS) || 4;          // whole provider searches running at the same time
+const MAX_QUEUE = Number(process.env.MAX_LOOKUP_QUEUE) || 12;      // more than this waiting: the extra callers get what is already known
+const FETCH_CAP_MS = 25000;                      // a provider request that nobody aborted is cut after this
+const RESULT_TTL = 10 * 60 * 1000;
+const EMPTY_TTL = 30 * 1000;
+const CODE_TTL = 30 * 60 * 1000;
+const MANIFEST_TTL = 10 * 60 * 1000;
+const PER_PROVIDER = Number(process.env.PER_PROVIDER_MAX) || 6;   // one provider can never fill the whole list
+const COOL_MS = 20 * 60 * 1000;                                    // a provider that keeps erroring rests this long
+const FIRST_MAX = Number(process.env.FIRST_WAVE_MAX) || 20;        // first wave: the known-good providers, at most this many
+const EXPLORE = process.env.EXPLORE_COUNT ? Number(process.env.EXPLORE_COUNT) : 4;   // untried providers added to every first wave so a new provider can earn its place
+// a link a viewer can actually play: not a magnet / torrent (the app has no torrent player, so those links are dropped before anyone sees them)
+const isTor = (s) => !s || typeof s !== 'object' || /^magnet:/i.test(String(s.url || '')) || !!s.torrent || !!s.infoHash;
+const playable = (s) => !!(s && s.url) && !isTor(s);
 
-function pickEncoding(req) {
-  const a = String(req.headers['accept-encoding'] || '').toLowerCase();
-  if (/(^|[\s,])br(\s*;|\s*,|\s*$)/.test(a)) return 'br';
-  if (/(^|[\s,])gzip(\s*;|\s*,|\s*$)/.test(a)) return 'gzip';
-  return '';
-}
-async function compressBuf(buf, enc) {
-  const key = enc + ':' + createHash('sha1').update(buf).digest('hex');
-  const hit = ZCACHE.get(key);
-  if (hit) { ZCACHE.delete(key); ZCACHE.set(key, hit); return hit; }
-  const out = enc === 'br'
-    ? await brP(buf, { params: { [zc.BROTLI_PARAM_QUALITY]: 5, [zc.BROTLI_PARAM_SIZE_HINT]: buf.length } })
-    : await gzipP(buf, { level: 6 });
-  ZCACHE.set(key, out);
-  while (ZCACHE.size > ZCACHE_MAX) ZCACHE.delete(ZCACHE.keys().next().value);
-  return out;
-}
-function addVary(h, v) {
-  const cur = String(h['vary'] || '');
-  if (!cur) h['vary'] = v;
-  else if (!cur.toLowerCase().split(',').map((x) => x.trim()).includes(v.toLowerCase()) && cur.trim() !== '*') h['vary'] = cur + ', ' + v;
-}
+// A scraper that fails later on its own must never crash the server.
+process.on('unhandledRejection', (e) => console.error('[unhandledRejection]', (e && e.message) || e));
+process.on('uncaughtException', (e) => console.error('[uncaughtException]', (e && e.message) || e));
 
-// Cache policy for stream LOOKUPS. Progressive polls (p=1), warm-ups and forced refreshes (r=1) are never cached;
-// a finished lookup may be reused for a few minutes (the worker already sets a policy on its own answers, which is kept).
-function streamCacheControl(reqUrl, existing, count, isPrivate) {
-  const q = reqUrl.searchParams;
-  const fresh = q.get('r') && q.get('r') !== '0';
-  if (q.get('p') === '1' || q.get('warm') === '1' || fresh) return existing || 'no-store';
-  if (existing && !/no-store|no-cache/i.test(existing)) return existing;
-  const scope = isPrivate ? 'private' : 'public';
-  return count > 0 ? scope + ', max-age=300, stale-while-revalidate=120' : scope + ', max-age=30';
-}
+const quiet = { log() {}, info() {}, debug() {}, warn() {}, error() {} };
+const scraperConsole = process.env.SCRAPER_LOGS === '0' ? quiet : console;   // on by default: silent scraper failures are what we are hunting
 
-// One place that writes a finished (buffered) response: ETag / 304, compression, headers.
-async function sendBuf(req, res, status, hdrs, buf, opts = {}) {
-  const h = { ...hdrs };
-  delete h['content-length'];
-  delete h['transfer-encoding'];
-  const body = typeof buf === 'string' ? Buffer.from(buf) : buf;
-  const noStore = /no-store/i.test(h['cache-control'] || '');
-  if (opts.etag && status === 200 && !noStore) {
-    const tag = '"' + createHash('sha1').update(body).digest('base64url').slice(0, 22) + '"';
-    h['etag'] = tag;
-    const inm = String(req.headers['if-none-match'] || '');
-    if (inm && inm.split(',').some((x) => x.trim().replace(/^W\//, '') === tag)) {
-      delete h['content-type'];
-      res.writeHead(304, h);
-      res.end();
-      return;
-    }
-  }
-  let out = body;
-  const enc = pickEncoding(req);
-  const ctype = h['content-type'] || '';
-  if (enc && req.method !== 'HEAD' && status !== 206 && status !== 204 && status !== 304 && !h['content-encoding'] && body.length >= MIN_COMPRESS && COMPRESSIBLE.test(ctype)) {
-    try {
-      out = await compressBuf(body, enc);
-      h['content-encoding'] = enc;
-      if (h['etag'] && !/^W\//.test(h['etag'])) h['etag'] = 'W/' + h['etag'];
-    } catch { out = body; }
-  }
-  if (COMPRESSIBLE.test(ctype)) addVary(h, 'Accept-Encoding');
-  h['content-length'] = String(out.length);
-  res.writeHead(status, h);
-  if (req.method === 'HEAD') res.end(); else res.end(out);
+const manifestCache = new Map();
+// finished lookups: oldest dropped past RESULT_KEEP, and anything untouched for 30 minutes
+function pruneResults() {
+  const now = Date.now();
+  for (const [k, v] of resultCache) if (now - v.t > 30 * 60 * 1000) resultCache.delete(k);
+  while (resultCache.size > RESULT_KEEP) resultCache.delete(resultCache.keys().next().value);
+  while (compiled.size > 600) compiled.delete(compiled.keys().next().value);
+  for (const [k, v] of manifestCache) if (now - v.t > 2 * 60 * 60 * 1000) manifestCache.delete(k);
+}
+// the admin panel changed which providers are on: forget cached answers so the next lookup uses the new setting at once
+globalThis.__fastBust = () => { resultCache.clear(); manifestCache.clear(); };
+// called by the memory watch in server.js when the process gets close to the limit
+globalThis.__trimCaches = () => {
+  while (resultCache.size > 20) resultCache.delete(resultCache.keys().next().value);
+  manifestCache.clear();
+};
+// at most MAX_LOOKUPS provider searches at once; a few wait their turn; beyond that callers are answered from what is already known
+let lookupsNow = 0;
+const lookupWait = [];
+async function gate(fn, fallback) {
+  if (lookupsNow >= MAX_LOOKUPS) {
+    if (lookupWait.length >= MAX_QUEUE) return fallback();
+    await new Promise((resolve) => lookupWait.push(resolve));     // the finishing lookup hands its slot over (lookupsNow stays the same)
+  } else lookupsNow++;
+  try { return await fn(); }
+  finally { const nx = lookupWait.shift(); if (nx) nx(); else lookupsNow--; }
+}
+const compiled = new Map();
+const resultCache = new Map();
+const inflight = new Map();
+
+function cached(map, key, ttl, loader) {
+  const hit = map.get(key);
+  if (hit && Date.now() - hit.t < ttl) return hit.p;
+  const p = loader().catch((e) => {
+    map.delete(key);
+    throw e;
+  });
+  map.set(key, { t: Date.now(), p });
+  return p;
 }
 
-const PORT = process.env.PORT || 8787;
-const MAX_BODY = (Number(process.env.MAX_BODY_MB) || 4) * 1024 * 1024;   // request bodies are small JSON; a bigger one is refused instead of held in memory
-
-// ---- accounts: this server never touches D1, it asks the Worker who the caller is ----
-const WORKER_BASE = (process.env.WORKER_URL || 'https://silent-block-5183.adesanyaalexandra.workers.dev').replace(/\/+$/, '');
-const GATED_PATHS = new Set(['/api/streams', '/api/relay-sign', '/api/torrent-bridge', '/api/live']);   // the Worker code decides; this only passes the verified role
-const roleMemo = new Map();
-async function roleFromToken(auth) {
-  const m = /^Bearer\s+(\S+)/i.exec(String(auth || ''));
-  if (!m) return { r: '', ao: false };
-  const tok = m[1];
-  const hit = roleMemo.get(tok);
-  if (hit && hit.t > Date.now()) return hit;
-  let r = '', ao = false, ow = false;
+async function fetchText(url, ms = 12000) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), ms);
   try {
-    const x = await fetch(WORKER_BASE + '/api/acct/me', { headers: { authorization: 'Bearer ' + tok }, signal: AbortSignal.timeout(7000) });
-    if (x.ok) { const j = await x.json(); r = (j && j.user && j.user.role) || 'user'; ao = !!(j && j.user && j.user.ao); ow = !!(j && j.user && j.user.ow);
-      // the owner list may be set on this server only: compare the signed-in email with OWNER_EMAIL / OWNER_EMAILS here too
-      if (!ow && r === 'admin' && j && j.user && j.user.email) ow = String(process.env.OWNER_EMAIL || process.env.OWNER_EMAILS || '').toLowerCase().split(/[\s,;]+/).filter(Boolean).includes(String(j.user.email).toLowerCase());
+    const r = await fetch(url, { signal: ctl.signal });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    // manifests and provider scripts are small: never hold more than TEXT_MAX of a page in memory
+    if (!r.body) return await r.text();
+    const rd = r.body.getReader(), parts = [];
+    let n = 0;
+    for (;;) {
+      const { done, value } = await rd.read();
+      if (done) break;
+      n += value.length;
+      if (n > TEXT_MAX) { try { await rd.cancel(); } catch {} throw new Error('response too large'); }
+      parts.push(value);
     }
-  } catch { return hit || { r: '', ao: false }; }   // Worker unreachable: do not cache the miss
-  if (roleMemo.size > 500) roleMemo.clear();
-  const out = { r, ao, ow, t: Date.now() + (r ? 60000 : 15000) };
-  roleMemo.set(tok, out);
-  return out;
+    return Buffer.concat(parts).toString('utf8');
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
-const server = createServer(async (req, res) => {
-  try {
-    const protocol = req.headers['x-forwarded-proto'] || 'http';
-    const host = req.headers.host || `localhost:${PORT}`;
-    const url = `${protocol}://${host}${req.url}`;
+function withTimeout(promise, ms) {
+  let timer;
+  const limit = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error('timeout after ' + ms + 'ms')), ms);
+  });
+  return Promise.race([promise, limit]).finally(() => clearTimeout(timer));
+}
 
-    if (blockMedia(req, res, new URL(req.url, 'http://x'))) return;
+async function readRepos(env) {
+  const kv = env && env.BOT_USERS;
+  if (!kv) return [];
+  const raw = (await kv.get('cfg:plugins')) || (await kv.get('cfg:addons'));
+  if (!raw) return [];
+  const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+  return Array.isArray(parsed) ? parsed : parsed.repos || parsed.addons || [];
+}
 
-    let body = null;
-    if (req.method !== 'GET' && req.method !== 'HEAD') {
-      const chunks = [];
-      let got = 0, tooBig = Number(req.headers['content-length']) > MAX_BODY;
-      if (!tooBig) {
-        for await (const chunk of req) {
-          got += chunk.length;
-          if (got > MAX_BODY) { tooBig = true; break; }
-          chunks.push(chunk);
+function manifestUrlOf(repo) {
+  if (typeof repo === 'string') return repo;
+  if (!repo) return '';
+  return repo.manifestUrl || repo.manifest || repo.url || repo.link || repo.href || '';
+}
+
+async function loadScrapers(env) {
+  const repos = await readRepos(env);
+  const out = [];
+  await Promise.all(
+    repos.map(async (repo) => {
+      if (repo && repo.enabled === false) return;
+      let mUrl = manifestUrlOf(repo);
+      if (!mUrl) return;
+      if (!/\.json(\?|$)/i.test(mUrl)) mUrl = mUrl.replace(/\/+$/, '') + '/manifest.json';
+      try {
+        const text = await cached(manifestCache, mUrl, MANIFEST_TTL, () => fetchText(mUrl));
+        const manifest = JSON.parse(text);
+        const base = mUrl.substring(0, mUrl.lastIndexOf('/') + 1);
+        const off = new Set(((repo && repo.disabled) || []).map(String));      // providers switched off in the admin Plugins page
+        for (const s of manifest.scrapers || []) {
+          if (s.enabled === false) continue;
+          if (off.has(String(s.id || s.name || ''))) continue;
+          const url = s.url || (s.filename ? base + s.filename : '');
+          if (!url) continue;
+          out.push({
+            repo: (repo && repo.name) || manifest.name || mUrl,
+            name: s.name || s.id || url,
+            id: s.id,
+            url,
+            types: s.supportedTypes,
+          });
         }
-      }
-      if (tooBig) {
-        res.statusCode = 413; res.setHeader('content-type', 'application/json'); res.setHeader('connection', 'close');
-        res.end('{"error":"Request too large"}');
-        try { req.destroy(); } catch {}
-        return;
-      }
-      body = Buffer.concat(chunks);
-    }
-
-    // Attach local dev header so the admin panel unlocks in desktop browsers
-    const headers = new Headers(req.headers);
-    headers.delete('x-boa-addons');
-    headers.delete('x-boa-owner');
-    headers.delete('x-boa-role');   // only this server may set it (after checking the login with the Worker); never trust a client copy
-// Admin bypass only on your own PC. Never on Render or any public host.
-const onRender = !!process.env.RENDER || process.env.NODE_ENV === 'production';
-if (!onRender) {
-  headers.set('x-tg-init', 'local-dev');
-} else if (headers.get('x-tg-init') === 'local-dev') {
-  headers.delete('x-tg-init');
-}
-
-    const request = new Request(url, {
-      method: req.method,
-      headers: headers,
-      body: body && body.length ? body : undefined,
-    });
-
-    const env = {
-      ...process.env,
-      BOT_TOKEN: CONFIG.BOT_TOKEN,
-      TMDB_KEY: CONFIG.TMDB_KEY,
-      OWNER_ID: CONFIG.OWNER_ID,
-      ALLOW_LOCAL_DEV: (process.env.RENDER || process.env.NODE_ENV === 'production') ? '' : '1',
-      BOT_USERS: kvStore,
-      AUTH_UPSTREAM: '1',   // logins are checked against the Worker (which owns the D1 database); this server only passes the verified role on
-    };
-
-    // Stream backend route: runs before the worker so nothing can intercept it
-    const reqUrl = new URL(url);
-    // Cinema Lounge live channel (chat, reactions, voice signaling): in-memory only, text only, answered here and never forwarded
-    if (reqUrl.pathname.startsWith('/api/room/')) { await roomHandle(req, res, reqUrl, body, WORKER_BASE); return; }
-    if (reqUrl.pathname === '/api/provider-report') {
-      const pub = !!process.env.RENDER || process.env.NODE_ENV === 'production';
-      const k = process.env.STREAM_KEY || '';
-      res.setHeader('content-type', 'application/json');
-      res.setHeader('cache-control', 'no-store');
-      if (pub && !(k && req.headers['x-stream-key'] === k)) { res.statusCode = 401; res.end('{"error":"unauthorized"}'); return; }
-      try {
-        const rp = await globalThis.__providerReport(env, reqUrl.searchParams.get('id') || '', reqUrl.searchParams.get('type') || 'movie', sNum(reqUrl.searchParams.get('s')), Number(reqUrl.searchParams.get('e')) || 1);
-        res.statusCode = 200; res.end(JSON.stringify(rp));
-      } catch (e) { res.statusCode = 500; res.end(JSON.stringify({ error: String((e && e.message) || e) })); }
-      return;
-    }
-    if (reqUrl.pathname === '/api/provider-stats') {      // admin scoreboard + the "Check all providers" run (do=start|stop|status)
-      const pub = !!process.env.RENDER || process.env.NODE_ENV === 'production';
-      const k = process.env.STREAM_KEY || '';
-      res.setHeader('content-type', 'application/json');
-      res.setHeader('cache-control', 'no-store');
-      if (pub && !(k && req.headers['x-stream-key'] === k)) { res.statusCode = 401; res.end('{"error":"unauthorized"}'); return; }
-      try {
-        const act = reqUrl.searchParams.get('do') || '';
-        const pc = globalThis.__providerCheck;
-        if (globalThis.__providerStatsLoad) await globalThis.__providerStatsLoad(env);
-        if (pc && (act === 'start' || act === 'restart')) await pc.start(env, act === 'restart');
-        else if (pc && act === 'stop') pc.stop();
-        res.statusCode = 200; res.end(JSON.stringify(Object.assign({}, globalThis.__providerStats ? globalThis.__providerStats() : { rows: [] }, { check: pc ? pc.status() : null })));
-      } catch (e) { res.statusCode = 500; res.end(JSON.stringify({ error: String((e && e.message) || e) })); }
-      return;
-    }
-    if (reqUrl.pathname === '/api/plugin-streams') {
-      const isPublic = !!process.env.RENDER || process.env.NODE_ENV === 'production';
-      const key = process.env.STREAM_KEY || '';
-      const allowed = !isPublic || (key && req.headers['x-stream-key'] === key);
-      if (!allowed) {
-        res.setHeader('content-type', 'application/json');
-        res.statusCode = 401;
-        res.end('{"error":"unauthorized"}');
-        return;
-      }
-      try {
-        const out = await globalThis.__fetchPluginStreams(
-          env,
-          reqUrl.searchParams.get('id') || '',
-          reqUrl.searchParams.get('type') || 'movie',
-          sNum(reqUrl.searchParams.get('s')),
-          Number(reqUrl.searchParams.get('e')) || 1,
-          reqUrl.searchParams.get('r') === '1'          // Refresh: carry on with the providers not asked yet (it was never forwarded before)
-        );
-        const partial = !!(out && out.partial);          // the lookup is still running: more links will follow, ask again in a moment
-        const slim = slimPayload(out);
-        const count = Array.isArray(slim) ? slim.length : (slim && Array.isArray(slim.streams) ? slim.streams.length : 0);
-        await sendBuf(req, res, 200, {
-          'content-type': 'application/json',
-          'cache-control': partial ? 'no-store' : streamCacheControl(reqUrl, '', count, isPublic && !!key),
-          'vary': 'x-stream-key',
-          ...(partial ? { 'x-boa-partial': '1' } : {}),
-        }, JSON.stringify(slim), { etag: true });
       } catch (e) {
-        console.error('plugin-streams failed:', e);
-        await sendBuf(req, res, 500, { 'content-type': 'application/json', 'cache-control': 'no-store' }, JSON.stringify({ error: String((e && e.message) || e) }));
+        console.error('[fast] manifest failed ' + mUrl + ': ' + e.message);
       }
-      return;
-    }
-    if (blockMedia(req, res, reqUrl)) return;   // /api/relay, /proxy, .m3u8/.ts/.mp4... => 410 Gone, before anything else runs
-    if (await handleExtras(req, res, env, url)) return;
-    const ctx = {
-      waitUntil: (promise) => Promise.resolve(promise).catch(console.error),
-      passThroughOnException: () => {}
-    };
-
-    // Accounts and Community live in the Worker's D1 database, so sign-in, every /api/acct/* call and every /api/community/* and /api/supporter/* call go straight to the Worker.
-    if (reqUrl.pathname.startsWith('/api/auth') || reqUrl.pathname.startsWith('/api/acct') || reqUrl.pathname.startsWith('/api/community/') || reqUrl.pathname.startsWith('/api/supporter/')) {
-      const workerBase = WORKER_BASE;
-      const targetUrl = `${workerBase}${reqUrl.pathname}${reqUrl.search}`;
-      const fwdHeaders = new Headers(req.headers);
-      fwdHeaders.delete('host');
-      fwdHeaders.delete('connection');
-      fwdHeaders.delete('content-length');
-
-      const proxyRes = await fetch(targetUrl, {
-        method: req.method,
-        headers: fwdHeaders,
-        body: req.method !== 'GET' && req.method !== 'HEAD' && body && body.length ? body : undefined,
-      });
-
-      const outHeaders = {};
-      for (const [k, v] of proxyRes.headers.entries()) {
-        // fetch() already decoded the body, so the old encoding / length headers would corrupt it
-        if (/^(content-encoding|content-length|transfer-encoding|connection)$/i.test(k)) continue;
-        outHeaders[k] = v;
-      }
-      outHeaders['cache-control'] = 'no-store';
-      const buf = Buffer.from(await proxyRes.arrayBuffer());
-      await sendBuf(req, res, proxyRes.status, outHeaders, buf);
-      return;
-    }
-    // Stream lookups, relay signing and torrent links need a signed-in account: check the Bearer token with the Worker and pass the role on.
-    if (GATED_PATHS.has(reqUrl.pathname) || reqUrl.pathname.startsWith('/api/admin/')) {
-      const who = await roleFromToken(req.headers['authorization']);
-      if (who.r) request.headers.set('x-boa-role', who.r);
-      if (who.ao) request.headers.set('x-boa-addons', '1');
-      if (who.ow) request.headers.set('x-boa-owner', '1');
-    }
-    const response = await worker.fetch(request, env, ctx);
-    const ctype = response.headers.get('content-type') || '';
-
-    // Safety net: never pipe raw video/audio bytes, whichever route produced them.
-    if (!ALLOW_VIDEO_PROXY && response.body && VIDEO_TYPE.test(ctype)) {
-      try { await response.body.cancel(); } catch {}
-      res.statusCode = 410;
-      res.setHeader('content-type', 'application/json');
-      res.setHeader('access-control-allow-origin', '*');
-      res.end('{"error":"This server does not proxy video. Use the direct stream url."}');
-      return;
-    }
-
-    const hdrs = {};
-    for (const [key, value] of response.headers.entries()) hdrs[key] = value;
-
-    // Slim stream lists (small JSON only; the body is read, trimmed and re-sent with cache headers).
-    if (response.status === 200 && SLIM_PATHS.has(reqUrl.pathname) && /json/i.test(ctype)) {
-      let text = await response.text();
-      let count = 0;
-      try {
-        const slim = slimPayload(JSON.parse(text));
-        count = Array.isArray(slim) ? slim.length : (slim && Array.isArray(slim.streams) ? slim.streams.length : 0);
-        text = JSON.stringify(slim);
-      } catch {}
-      delete hdrs['content-encoding'];
-      hdrs['cache-control'] = streamCacheControl(reqUrl, hdrs['cache-control'], count, false);
-      await sendBuf(req, res, 200, hdrs, text, { etag: true });
-      return;
-    }
-
-    // Other text responses (app page, scripts, JSON, playlists): compress when the client supports it.
-    // The body is read in pieces: up to MAX_BUFFER it is compressed and sent, anything bigger is streamed on without being held in memory.
-    const clen = Number(hdrs['content-length']) || 0;
-    let reader = null, firstChunks = null;
-    if (response.body && COMPRESSIBLE.test(ctype) && !hdrs['content-encoding'] && response.status !== 206 && response.status !== 204 && response.status !== 304 && req.method !== 'HEAD' && clen <= MAX_BUFFER && pickEncoding(req)) {
-      reader = response.body.getReader();
-      res.on('close', () => { reader.cancel().catch(() => {}); });
-      const got = [];
-      let n = 0, finished = false;
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) { finished = true; break; }
-        got.push(value); n += value.length;
-        if (n > MAX_BUFFER) break;
-      }
-      if (finished) {
-        await sendBuf(req, res, response.status, hdrs, Buffer.concat(got));
-        return;
-      }
-      firstChunks = got;
-    }
-
-    res.statusCode = response.status;
-    for (const [key, value] of response.headers.entries()) {
-      res.setHeader(key, value);
-    }
-
-    if (!response.body) {
-      res.end();
-    } else {
-      if (!reader) {
-        reader = response.body.getReader();
-        res.on('close', () => { reader.cancel().catch(() => {}); });
-      }
-      for (const c of firstChunks || []) {
-        if (res.destroyed) break;
-        if (!res.write(c)) await new Promise((r) => res.once('drain', r).once('close', r));
-      }
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (res.destroyed) break;
-        if (!res.write(value)) {
-          await new Promise((r) => res.once('drain', r).once('close', r));
-        }
-      }
-      res.end();
-    }
-  } catch (err) {
-    console.error('Server execution error:', err);
-    res.statusCode = 500;
-    res.end('Internal Server Error');
-  }
-});
-
-// ---- memory watch: one line every 5 minutes in the Render log; above the soft limit the in-memory caches are emptied ----
-const MEM_SOFT = (Number(process.env.MEM_SOFT_MB) || 400) * 1024 * 1024;     // Render Starter/Free = 512 MB: act well before the kill
-let memTick = 0;
-function memCheck() {
-  const m = process.memoryUsage();
-  if (m.rss > MEM_SOFT) {
-    memCachePurge(); ZCACHE.clear(); roleMemo.clear();
-    try { if (typeof globalThis.__trimCaches === 'function') globalThis.__trimCaches(); } catch {}
-    try { if (typeof globalThis.gc === 'function') globalThis.gc(); } catch {}
-    console.warn('[mem] over soft limit: caches emptied. rss=' + Math.round(m.rss / 1048576) + 'MB');
-  }
-  if (++memTick % 5 === 1) console.log('[mem] rss=' + Math.round(m.rss / 1048576) + 'MB heap=' + Math.round(m.heapUsed / 1048576) + 'MB ext=' + Math.round(m.external / 1048576) + 'MB cache=' + memoryCache.size + '/' + Math.round(memoryCacheBytes / 1024) + 'KB');
+    })
+  );
+  return out;
 }
-setInterval(memCheck, 60000).unref();
-globalThis.__memStats = () => { const m = process.memoryUsage(); return { rssMB: Math.round(m.rss / 1048576), heapMB: Math.round(m.heapUsed / 1048576), extMB: Math.round(m.external / 1048576), cache: memoryCache.size, uptimeS: Math.round(process.uptime()) }; };
 
-server.listen(PORT, () => {
-  console.log(`Server running at http://localhost:${PORT}`);
-});
+function getScraperFn(entry) {
+  return cached(compiled, entry.url, CODE_TTL, async () => {
+    const code = await fetchText(entry.url, 12000);
+    const moduleObj = { exports: {} };
+    const tag = '[scraper ' + (entry.name || entry.id) + ']';
+    const where = (i) => String(typeof i === 'string' ? i : (i && i.url) || i).slice(0, 160);
+    // every failed or non-OK request inside the scraper is logged instead of vanishing
+    const loggedFetch = (input, init) =>
+      globalThis.fetch(input, init && init.signal ? init : Object.assign({}, init || {}, { signal: AbortSignal.timeout(FETCH_CAP_MS) })).then(
+        (r) => { if (!r.ok) console.warn(tag, 'fetch ' + r.status, where(input)); return r; },
+        (e) => { console.warn(tag, 'fetch failed:', (e && e.message) || e, where(input)); throw e; }
+      );
+    const base = globalThis.customRequire || (() => ({}));
+    const req = (m) => {
+      try { return base(m); } catch (e) { console.warn(tag, "require('" + m + "') failed:", (e && e.message) || e); return {}; }
+    };
+    const sbx = {
+      log: (...a) => scraperConsole.log(tag, ...a),
+      info: (...a) => scraperConsole.log(tag, ...a),
+      warn: (...a) => scraperConsole.warn(tag, ...a),
+      error: (...a) => scraperConsole.warn(tag, 'error:', ...a),
+      debug() {},
+    };
+    const fn = new Function('module', 'exports', 'require', 'moduleObj', 'fetch', 'console', code);
+    fn(moduleObj, moduleObj.exports, req, moduleObj, loggedFetch, sbx);
+    const exp = moduleObj.exports || {};
+    const getStreams =
+      exp.getStreams ||
+      exp.getstreams ||
+      (exp.default && (exp.default.getStreams || exp.default.getstreams));
+    if (typeof getStreams !== 'function') throw new Error('no getStreams export');
+    return getStreams;
+  });
+}
+
+async function runScraper(entry, id, type, season, episode, timeoutMs = SCRAPER_TIMEOUT) {
+  const t0 = Date.now();
+  // Nuvio scrapers take getStreams(tmdbId, mediaType, season, episode): numeric TMDB id string (e.g. "44778"); season/episode only for series
+  const tid = String(id).replace(/^tmdb:/i, '').trim();
+  const tv = type === 'tv';
+  const ctx = 'tmdb ' + tid + ' ' + type + (tv ? ' S' + season + 'E' + episode : '');
+  if (!/^\d+$/.test(tid)) console.warn('[scraper ' + (entry.name || entry.id) + '] id is not a numeric TMDB id (' + tid + '), results will probably be empty');
+  try {
+    const getStreams = await getScraperFn(entry);
+    const result = await withTimeout(
+      Promise.resolve(getStreams(tid, type, tv ? (Number.isInteger(Number(season)) && Number(season) >= 0 && season !== '' && season != null ? Number(season) : 1) : null, tv ? Number(episode) || 1 : null)),
+      timeoutMs
+    );
+    if (!Array.isArray(result)) console.warn('[scraper ' + (entry.name || entry.id) + '] returned ' + typeof result + ' instead of an array for ' + ctx);
+    const list = Array.isArray(result) ? result : [];
+    if (!list.length) console.warn('[scraper ' + (entry.name || entry.id) + '] returned [] for ' + ctx + ' (see its fetch/require lines above for the cause)');
+    return {
+      ok: true,
+      ms: Date.now() - t0,
+      // infoHash-only torrent objects become plain magnet links here: this server never builds, fetches or caches torrent data
+      streams: list.map(toMagnet).filter((s) => s && (s.url || !(s.infoHash || s.fileIdx !== undefined))).map((s) => ({ ...s, provider: entry.name || s.provider })),
+    };
+  } catch (e) {
+    console.warn('[scraper ' + (entry.name || entry.id) + '] failed for ' + ctx + ': ' + ((e && e.message) || e));
+    return { ok: false, ms: Date.now() - t0, streams: [], error: String((e && e.message) || e) };
+  }
+}
+
+async function pool(items, limit, worker) {
+  let next = 0;
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const item = items[next++];
+      await worker(item);
+    }
+  });
+  await Promise.all(runners);
+}
+
+function supports(entry, type) {
+  if (!Array.isArray(entry.types) || entry.types.length === 0) return true;
+  const wanted = type === 'tv' ? ['tv', 'series'] : ['movie'];
+  return entry.types.some((t) => wanted.includes(String(t).toLowerCase()));
+}
+
+function onlyList(env) {
+  return String((env && env.ONLY_SCRAPERS) || process.env.ONLY_SCRAPERS || '')
+    .toLowerCase()
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+// What each provider has done lately. With hundreds of providers only the first few used to finish before the deadline,
+// so the same ones showed up on every refresh. Now the run order is rotated, providers that keep failing rest for a while,
+// and a Refresh continues with the providers that have not been asked yet for this title.
+const stats = new Map();
+// one provider = one script. Several repos can list scrapers with the SAME name (e.g. more than one Plavio / Vidlink); keying by name alone skipped all but the first of them
+function pk(e) { return String(e.name || e.id) + '|' + String(e.url || e.id || ''); }
+function statOf(n) {
+  let s = stats.get(n);
+  if (!s) { s = { ok: 0, empty: 0, fail: 0, streak: 0, last: 0, n: 0, tor: 0, to: 0, ms: 0, msN: 0, alive: 0, deadL: 0, lastOk: 0, since: Date.now() }; stats.set(n, s); }
+  return s;
+}
+// one answer from a provider, written into its record. play = how many playable links it gave. hard: a failure always counts toward resting (second wave)
+function tally(e, r, hard) {
+  const s = statOf(pk(e));
+  const play = r.ok ? r.streams.filter(playable).length : 0;
+  s.n++; s.last = Date.now();
+  if (r.ms) { s.ms += r.ms; s.msN++; }
+  if (!r.ok) { s.fail++; s.err = String(r.error || '').slice(0, 90); if (/timeout|timed out|abort/i.test(String(r.error || ''))) s.to++; if (hard || s.ok === 0) s.streak++; }   // a provider that has delivered before never rests because of one slow or failed run
+  else if (play) { s.ok++; s.streak = 0; s.lastOk = s.last; }
+  else { s.empty++; if (r.streams.length) s.tor++; s.streak = 0; }
+  psMark();
+  return play;
+}
+function repRow(e, r, play) {
+  return { nm: String(e.name || e.id), st: !r.ok ? 'fail' : play ? 'ok' : 'empty', n: r.streams.length, ms: r.ms || 0, err: r.ok ? (r.streams.length && !play ? 'only torrent links, the app cannot play these' : '') : String(r.error || '').slice(0, 90) };
+}
+function shuffle(a) {
+  for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
+  return a;
+}
+function order(list, skip) {
+  const now = Date.now(), good = [], fresh = [], meh = [];
+  for (const e of list) {
+    const n = pk(e);
+    if (skip && skip.has(n)) continue;
+    const s = stats.get(n);
+    if (!s) { fresh.push(e); continue; }
+    if (s.streak >= 3 && now - s.last < COOL_MS) continue;
+    (s.ok > 0 ? good : meh).push(e);
+  }
+  shuffle(good); shuffle(fresh); shuffle(meh);
+  const out = [];
+  let g = 0, f = 0, m = 0;
+  while (g < good.length || f < fresh.length || m < meh.length) {
+    for (let k = 0; k < 2 && g < good.length; k++) out.push(good[g++]);
+    for (let k = 0; k < 2 && f < fresh.length; k++) out.push(fresh[f++]);
+    if (m < meh.length) out.push(meh[m++]);
+  }
+  return out;
+}
+
+async function search(env, id, type, season, episode, only, key, more) {
+  const every = await loadScrapers(env);
+  let list = every.filter((e) => supports(e, type));
+  const supAll = list.length;                 // how many providers CAN serve this type (before any ONLY_SCRAPERS limit)
+  if (only.length) {
+    list = list.filter((e) => only.some((o) => String(e.name || e.id).toLowerCase().includes(o)));
+  }
+  const prev = more ? resultCache.get(key) : null;
+  const tried = prev && prev.tried ? prev.tried : new Set();
+  let ord = order(list, more ? tried : null);
+  if (more && !ord.length) { tried.clear(); ord = order(list, null); }      // everything has been asked: start the rotation again
+  const all = prev ? prev.list : [];
+  const seen = new Set(all.map((s) => s.url));
+  let done = 0;
+  const entry = prev || { t: Date.now(), list: all };
+  entry.tried = tried;
+  entry.all = every.length; entry.sup = supAll;
+  const rep = entry.rep || (entry.rep = new Map());      // what each provider did for this title (admin provider report)
+  resultCache.set(key, entry);
+  pruneResults();
+
+  const work = async (e) => {
+    const n = pk(e);
+    if (tried.has(n)) return;                    // another run of this title (still going after its deadline) already asked this provider
+    tried.add(n);
+    // a provider that has never given a link here fails fast (9s); one that has worked before keeps the full time
+    const r = await runScraper(e, id, type, season, episode, statOf(n).ok > 0 ? SCRAPER_TIMEOUT : Math.min(SCRAPER_TIMEOUT, 9000));
+    done++;
+    const play = tally(e, r, false);
+    rep.set(n, repRow(e, r, play));
+    if (r.ok && r.streams.length) {
+      const add = [];
+      for (const x of r.streams) {
+        if (add.length >= PER_PROVIDER) break;
+        if (x.url && seen.has(x.url)) continue;
+        if (x.url) seen.add(x.url);
+        add.push(x);
+      }
+      all.push(...add);
+      const rr = rep.get(n); if (rr) rr.nw = add.length;     // new distinct links this provider added (the rest were links another provider already gave)
+      console.log('[fast] ' + e.name + ': ' + add.length + ' streams in ' + r.ms + 'ms');
+    }
+  };
+  // First wave = the priority providers + the ones that have delivered before (best rate first) + a few untried ones.
+  // The long tail is asked only when too few providers gave a playable link (or on Refresh). Asking 100+ providers every time starved the machine, so even good providers timed out.
+  const goodN = () => { const t = new Set(); for (const v of rep.values()) if (v.st === 'ok') t.add(String(v.nm).toLowerCase()); return t.size; };
+  let wave1, rest;
+  if (more) { wave1 = ord.filter(isPriority); rest = ord.filter((e) => !isPriority(e)); }
+  else {
+    const rate = (e) => { const t = stats.get(pk(e)); return t ? t.ok / Math.max(1, t.n) : 0; };
+    const pri = ord.filter(isPriority);
+    const proven = ord.filter((e) => !isPriority(e) && (stats.get(pk(e)) || {}).ok > 0).sort((a, b) => rate(b) - rate(a)).slice(0, Math.max(0, FIRST_MAX - pri.length));
+    const taken = new Set([...pri, ...proven]);
+    const others = ord.filter((e) => !taken.has(e));
+    wave1 = [...pri, ...proven, ...others.slice(0, EXPLORE)]; rest = others.slice(EXPLORE);
+  }
+  const finished = (async () => { await pool(wave1, CONCURRENCY, work); if (more || goodN() < MIN_FOUND) await pool(rest, REST_CONCURRENCY, work); })().then(() => { entry.t = Date.now(); });
+
+  await Promise.race([finished, new Promise((resolve) => setTimeout(resolve, DEADLINE))]);
+  // thin result (fewer than MIN_FOUND providers gave links): the rotation keeps running, so wait a little longer for it instead of returning a one-server list
+  const foundN = goodN;       // providers (by name) that gave a playable link: four scripts of one provider count once, a torrent-only answer does not count
+  if (foundN() < MIN_FOUND && EXTRA_MS > 0) {
+    const until = Date.now() + EXTRA_MS;
+    // second wave: providers that were left out (resting after earlier errors, or not reached) are asked now. A provider that failed while the server was waking up must not stay benched for a thin title.
+    const left = list.filter((e) => !tried.has(pk(e)));
+    if (left.length) {
+      const wave = pool(shuffle(left.slice()), CONCURRENCY, async (e) => {
+        if (Date.now() > until) return;
+        const n = pk(e);
+        if (tried.has(n)) return;
+        tried.add(n);
+        const r = await runScraper(e, id, type, season, episode, Math.min(SCRAPER_TIMEOUT, Math.max(2000, until - Date.now())));
+        done++;
+        const play2 = tally(e, r, true);
+        rep.set(n, repRow(e, r, play2));
+        if (r.ok && r.streams.length) {
+          let c = 0;
+          for (const x of r.streams) { if (c >= PER_PROVIDER) break; if (x.url && seen.has(x.url)) continue; if (x.url) seen.add(x.url); all.push(x); c++; }
+          const rr = rep.get(n); if (rr) rr.nw = c;
+        }
+      });
+      await Promise.race([wave, new Promise((r) => setTimeout(r, Math.max(0, until - Date.now())))]);
+    }
+    while (foundN() < MIN_FOUND && Date.now() < until && done < ord.length) await new Promise((r) => setTimeout(r, 400));
+  }
+  console.log('[fast] ' + type + ' ' + id + (more ? ' (more)' : '') + ': ' + all.length + ' streams, ' + done + '/' + ord.length + ' scrapers finished');
+  return all;
+}
+
+export async function fastStreams(env, tmdbId, mediaType, season = 1, episode = 1, opts) {
+  psEnv = env || psEnv; await psRestore(env);
+  const type = mediaType === 'series' ? 'tv' : mediaType || 'movie';
+  const only = onlyList(env);
+  const key = [type, tmdbId, season, episode, only.join(',')].join('|');
+
+  const more = !!(opts && opts.fresh);          // a Refresh: carry on with the providers not asked yet, keep what was already found
+  const hit = resultCache.get(key);
+  if (!more && hit && Date.now() - hit.t < (hit.list.length ? RESULT_TTL : EMPTY_TTL)) return hit.list.slice();
+
+  const ik = more ? key + '|more' : key;
+  if (inflight.has(ik)) return (await inflight.get(ik)).slice();
+  const p = gate(() => search(env, tmdbId, type, season, episode, only, key, more && !!hit), () => (hit ? hit.list.slice() : [])).finally(() => inflight.delete(ik));
+  inflight.set(ik, p);
+  return (await p).slice();
+}
+
+// admin provider report: every provider asked for this title and what it did (kept in memory with the result, nothing is stored)
+export async function reportFor(env, tmdbId, mediaType, season = 1, episode = 1) {
+  const type = mediaType === 'series' ? 'tv' : mediaType || 'movie';
+  const key = [type, tmdbId, season, episode, onlyList(env).join(',')].join('|');
+  const e = resultCache.get(key);
+  if (!e || !e.rep) return { have: false };
+  const now = Date.now();
+  let resting = 0;
+  for (const s of stats.values()) if (s.streak >= 3 && now - s.last < COOL_MS) resting++;
+  const rows = [...e.rep.entries()].map(([key, v]) => ({ ...v, name: String(v.nm || key).slice(0, 40) }));
+  const rank = { ok: 0, fail: 1, empty: 2 };
+  rows.sort((a, b) => rank[a.st] - rank[b.st] || b.n - a.n || a.ms - b.ms);
+  return { have: true, age: Math.round((now - e.t) / 1000), all: e.all || 0, sup: e.sup || 0, tried: e.tried ? e.tried.size : rows.length, found: rows.filter((r) => r.st === 'ok').length, resting, rows: rows.slice(0, 400) };
+}
+globalThis.__providerReport = reportFor;
+
+// ---- helpers for the provider tester page ----
+export async function listProviders(env) {
+  const all = await loadScrapers(env);
+  return all.map(({ repo, name, id, types }) => ({ repo, name, id, types }));
+}
+
+export async function testProvider(env, name, id, type, season, episode) {
+  const all = await loadScrapers(env);
+  const wanted = String(name || '').toLowerCase();
+  const entry =
+    all.find((e) => String(e.name || e.id).toLowerCase() === wanted) ||
+    all.find((e) => String(e.name || e.id).toLowerCase().includes(wanted));
+  if (!entry) return { name, ok: false, count: 0, ms: 0, error: 'provider not found' };
+  compiled.delete(entry.url); // always test a fresh copy
+  const r = await runScraper(entry, id, type === 'tv' ? 'tv' : 'movie', season, episode, 20000);
+  return {
+    name: entry.name,
+    ok: r.ok && r.streams.length > 0,
+    count: r.streams.length,
+    ms: r.ms,
+    error: r.ok && r.streams.length === 0 ? 'ran fine but found no streams for this title' : r.error,
+    sample: r.streams.slice(0, 3).map((s) => ({
+      title: String(s.title || s.name || '').slice(0, 100),
+      quality: s.quality || '',
+      url: s.url ? String(s.url).slice(0, 100) : '',
+    })),
+  };
+}
+
+// ---- provider health scoreboard (admin) ----
+// Counted from every real search plus the "Check all providers" run. Kept in memory: it starts again after a restart or deploy.
+// Status: new = fewer than 3 asks; dead = no playable link in 3+ asks (or answers whose links never open); weak = rarely delivers or mostly times out; active = the rest.
+// why a provider gave nothing: only torrent links / nothing found / timeouts / errors
+function whyOf(a) {
+  if (a.ok > 0) return '';
+  if (a.fail === 0 && a.tor > 0 && a.tor * 2 >= a.empty) return 'only torrent links';
+  if (a.fail <= a.empty) return 'nothing found';
+  return a.to >= a.fail * 0.6 ? 'timeouts' : 'errors';
+}
+function statusOf(a) {
+  if (a.n < 3) return 'new';
+  if (a.ok === 0 && a.n >= 3) return 'dead';
+  if (a.ok > 0 && a.deadL >= 3 && a.alive === 0) return 'dead';
+  if (a.ok / a.n < 0.2 || a.to / a.n > 0.6) return 'weak';
+  return 'active';
+}
+export function statsView() {
+  const by = new Map();
+  for (const [k, s] of stats) {
+    const nm = k.split('|')[0], key = nm.toLowerCase();
+    let a = by.get(key);
+    if (!a) { a = { name: nm, n: 0, ok: 0, empty: 0, tor: 0, fail: 0, to: 0, ms: 0, msN: 0, alive: 0, deadL: 0, last: 0, lastOk: 0, since: s.since || Date.now() }; by.set(key, a); }
+    for (const f of ['n', 'ok', 'empty', 'tor', 'fail', 'to', 'ms', 'msN', 'alive', 'deadL']) a[f] += s[f] || 0;
+    if ((s.last || 0) >= a.last && s.err) a.err = s.err;
+    a.last = Math.max(a.last, s.last || 0); a.lastOk = Math.max(a.lastOk, s.lastOk || 0); a.since = Math.min(a.since, s.since || a.since);
+  }
+  const rows = [...by.values()].map((a) => ({ name: a.name, n: a.n, ok: a.ok, empty: a.empty, tor: a.tor, fail: a.fail, to: a.to, avgMs: a.msN ? Math.round(a.ms / a.msN) : 0, alive: a.alive, deadL: a.deadL, last: a.last, lastOk: a.lastOk, why: whyOf(a), err: a.err || '', status: statusOf(a) }));
+  const since = [...stats.values()].reduce((m, s) => (m && m < s.since ? m : s.since), 0);
+  return { rows, since, up: Math.round(process.uptime()) };
+}
+globalThis.__providerStats = statsView;
+
+// ---- saved copy of the scoreboard + check progress ----
+// Render's free plan restarts after ~15 minutes idle and on every deploy, which wiped the numbers. A snapshot is kept in the settings store
+// (Cloudflare KV, shared with the Worker) under one key. Writes are rare on purpose: at most one every PS_SAVE_MS and PS_SAVE_MAX per day.
+const PS_KEY = 'cfg:provstats';
+const PS_SAVE_MS = Number(process.env.PS_SAVE_MS) || 15 * 60 * 1000;
+const PS_SAVE_MAX = Number(process.env.PS_SAVE_MAX) || 40;
+let psEnv = null, psLoaded = false, psOk = false, psDirty = false, psLast = 0, psDay = '', psCount = 0, psBusy = false;
+function psMark() { psDirty = true; if (Date.now() - psLast >= PS_SAVE_MS) psSave(false); }
+async function psRestore(env) {
+  if (psLoaded) return;
+  psEnv = env || psEnv;
+  if (!psEnv || !psEnv.BOT_USERS) return;
+  psLoaded = true;
+  try {
+    const NONE = {};
+    const raw = await Promise.race([psEnv.BOT_USERS.get(PS_KEY), new Promise((r) => setTimeout(() => r(NONE), 3000))]);
+    if (raw === NONE) { psLoaded = false; return; }          // the store did not answer: ask again next time and do NOT save over a copy we could not read
+    psOk = true; psLast = Date.now();
+    const o = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (!o || o.v !== 1) return;
+    for (const [k, v] of Object.entries(o.stats || {})) if (!stats.has(k) && v && typeof v === 'object') stats.set(k, v);
+    const fresh = Date.now() - CHECK_FRESH_MS;
+    for (const [k, t] of Object.entries(o.checked || {})) if (!checked.has(k) && Number(t) > fresh) checked.set(k, Number(t));
+  } catch { /* a copy we could not read or parse: carry on; saving is allowed only when the read itself worked */ if (!psOk) psLoaded = false; }
+}
+async function psSave(force) {
+  if (!psEnv || !psEnv.BOT_USERS || !psOk || !psDirty || psBusy) return;
+  const day = new Date().toISOString().slice(0, 10);
+  if (day !== psDay) { psDay = day; psCount = 0; }
+  if (psCount >= PS_SAVE_MAX) return;
+  psBusy = true; psLast = Date.now(); psDirty = false; psCount++;
+  try {
+    const fresh = Date.now() - CHECK_FRESH_MS, ck = {};
+    for (const [k, t] of checked) if (t > fresh) ck[k] = t;
+    await psEnv.BOT_USERS.put(PS_KEY, JSON.stringify({ v: 1, at: Date.now(), stats: Object.fromEntries(stats), checked: ck }));
+  } catch { psDirty = true; } finally { psBusy = false; }
+}
+globalThis.__providerStatsLoad = (env) => psRestore(env);
+
+// "Check all providers": asks every enabled provider about two well-known titles (two films, one series), a few at a time and only while no viewer is searching,
+// then opens the first playable link it gave with a 1 KB request. Results land in the same scoreboard. Nothing is stored.
+const CHECK_CONC = Number(process.env.CHECK_CONCURRENCY) || 4;
+const CHECK_MAX_MS = 30 * 60 * 1000;
+const checked = new Map();                         // 'provider|title' -> when it was checked: a stopped or interrupted run continues, it does not start again
+const CHECK_FRESH_MS = 3 * 3600 * 1000;
+const job = { running: false, stop: false, total: 0, done: 0, started: 0, ended: 0, err: '' };
+function publicUrl(u) {
+  try {
+    const x = new URL(u);
+    if (!/^https?:$/.test(x.protocol)) return false;
+    if (process.env.PROBE_ALLOW_LOCAL === '1') return true;      // tests only
+    const h = x.hostname.toLowerCase();
+    if (h === 'localhost' || h.endsWith('.local') || h.endsWith('.internal') || h === '[::1]' || h === '0.0.0.0') return false;
+    if (/^(127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)/.test(h)) return false;
+    return true;
+  } catch { return false; }
+}
+async function probeLink(x) {
+  if (!x || !publicUrl(x.url)) return false;
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 6000);
+  try {
+    const hd = {};
+    if (x.headers && typeof x.headers === 'object') for (const k of Object.keys(x.headers)) if (typeof x.headers[k] === 'string' && !/^(cookie|authorization|host)$/i.test(k)) hd[k] = x.headers[k];
+    hd.Range = 'bytes=0-1023';
+    const r = await fetch(x.url, { headers: hd, signal: ctl.signal, redirect: 'follow' });
+    let ok = r.status === 200 || r.status === 206;
+    if (ok && /text\/html/i.test(String(r.headers.get('content-type') || ''))) ok = false;
+    try { r.body && r.body.cancel(); } catch {}
+    return ok;
+  } catch { return false; } finally { clearTimeout(timer); }
+}
+export function checkStatus() { return { running: job.running, total: job.total, done: job.done, started: job.started, ended: job.ended, err: job.err }; }
+export function checkStop() { job.stop = true; return checkStatus(); }
+export async function checkStart(env, restart) {
+  if (job.running) return checkStatus();
+  psEnv = env || psEnv; await psRestore(env);
+  const titles = String(process.env.CHECK_TITLES || 'movie:550,tv:1399,movie:603').split(',').map((t) => /^(movie|tv):(\d{1,9})$/.exec(t.trim())).filter(Boolean).map((m) => ({ type: m[1], id: m[2] }));
+  const every = await loadScrapers(env);
+  const items = [];
+  for (const e of every) for (const t of titles) if (supports(e, t.type)) items.push({ e, t });
+  if (restart) { checked.clear(); psDirty = true; }
+  const ckey = (it) => pk(it.e) + '|' + it.t.type + ':' + it.t.id;
+  const fresh = Date.now() - CHECK_FRESH_MS;
+  const todo = items.filter((it) => !((checked.get(ckey(it)) || 0) > fresh));
+  shuffle(todo);
+  Object.assign(job, { running: true, stop: false, total: items.length, done: items.length - todo.length, started: Date.now(), ended: 0, err: '' });
+  (async () => {
+    await pool(todo, CHECK_CONC, async (it) => {
+      if (job.stop || Date.now() - job.started > CHECK_MAX_MS) return;
+      while (lookupsNow > 0 && !job.stop && Date.now() - job.started < CHECK_MAX_MS) await new Promise((r) => setTimeout(r, 500));   // viewers first
+      try {
+        const r = await runScraper(it.e, it.t.id, it.t.type, 1, 1, 12000);
+        const play = tally(it.e, r, false);
+        if (play) { const alive = await probeLink(r.streams.find(playable)); const s = statOf(pk(it.e)); if (alive) s.alive++; else s.deadL++; }
+      } catch (e) { /* one provider never stops the run */ }
+      checked.set(ckey(it), Date.now()); if (checked.size > 5000) checked.delete(checked.keys().next().value);
+      job.done++;
+    });
+  })().catch((e) => { job.err = String((e && e.message) || e).slice(0, 120); }).finally(() => { job.running = false; job.ended = Date.now(); psDirty = true; psSave(true); });
+  return checkStatus();
+}
+globalThis.__providerCheck = { start: checkStart, stop: checkStop, status: checkStatus };
