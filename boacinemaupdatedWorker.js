@@ -1527,7 +1527,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-15.211";
+const APP_VERSION = "2026-12-16.212";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 var OFFHTML='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Boa Cinema</title><style>html,body{margin:0;height:100%;background:#0a0a0a;color:#e4e4e7;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}body{display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}b{display:block;font-size:20px;margin:14px 0 6px}p{margin:0 0 20px;color:#a3a3a8}button{border:0;border-radius:999px;padding:12px 28px;font-weight:800;font-size:15px;background:#e50914;color:#fff}.i{font-size:44px}</style></head><body><div><div class="i">&#128268;</div><b>You are offline</b><p>Boa Cinema needs a connection to open for the first time. Your saved downloads will appear here once the app has opened once.</p><button onclick="location.reload()">Retry</button></div><script>addEventListener("online",function(){location.reload()})</script></body></html>';
@@ -2316,6 +2316,10 @@ function fcmRead(env) {
     const f = t.indexOf("{"), l = t.lastIndexOf("}");
     if (f >= 0 && l > f) a.push(t.slice(f, l + 1), t.slice(f, l + 1).replace(/\r?\n/g, "\\n"), t.slice(f, l + 1).replace(/\\"/g, '"'));
     for (const x of a) { try { return JSON.parse(x); } catch (e) {} }
+    // last resort: the file lost its shape in the paste (real line breaks inside the key): pick the three fields out one by one
+    const grab = (k) => { const m = new RegExp('"' + k + '"\\s*:\\s*"([\\s\\S]*?)"\\s*(?:,|\\})').exec(t); return m ? m[1] : ""; };
+    const pk = grab("private_key"), ce = grab("client_email"), pi = grab("project_id");
+    if (pk && ce && pi) return { private_key: pk, client_email: ce, project_id: pi };
     return undefined;
   };
   let v = raw0;
