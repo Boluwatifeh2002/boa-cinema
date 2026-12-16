@@ -14,6 +14,7 @@ function toMagnet(s) {
 // Works on your PC and on Render (it needs server.js's require shim). Not used on Cloudflare.
 
 const SCRAPER_TIMEOUT = Number(process.env.SCRAPER_TIMEOUT_MS) || 12000; // each scraper
+const CHECK_SCRAPER_MS = Number(process.env.CHECK_SCRAPER_MS) || 25000; // the same, but only in 'Check all providers' (the free server is slow, so it gets more time)
 const DEADLINE = Number(process.env.SEARCH_DEADLINE_MS) || 25000; // whole search
 const MIN_FOUND = Number(process.env.MIN_FOUND_PROVIDERS) || 3;     // below this many working providers the search waits a bit longer
 const EXTRA_MS = process.env.EXTRA_WAIT_MS ? Number(process.env.EXTRA_WAIT_MS) : 10000;
@@ -471,9 +472,11 @@ function whyOf(a) {
 }
 function statusOf(a) {
   if (a.n < 3) return 'new';
-  if (a.ok === 0 && a.n >= 3) return 'dead';
+  const m = a.n - a.to;                                  // asks that actually got an answer (a timeout says nothing about the provider, only that it was slow)
+  if (m < 2) return a.to > 0 ? 'slow' : 'new';           // mostly timeouts: not enough answers to judge it
+  if (a.ok === 0) return 'dead';
   if (a.ok > 0 && a.deadL >= 3 && a.alive === 0) return 'dead';
-  if (a.ok / a.n < 0.2 || a.to / a.n > 0.6) return 'weak';
+  if (a.ok / m < 0.2) return 'weak';
   return 'active';
 }
 export function statsView() {
@@ -533,8 +536,8 @@ globalThis.__providerStatsLoad = (env) => psRestore(env);
 
 // "Check all providers": asks every enabled provider about two well-known titles (two films, one series), a few at a time and only while no viewer is searching,
 // then opens the first playable link it gave with a 1 KB request. Results land in the same scoreboard. Nothing is stored.
-const CHECK_CONC = Number(process.env.CHECK_CONCURRENCY) || 4;
-const CHECK_MAX_MS = 30 * 60 * 1000;
+const CHECK_CONC = Number(process.env.CHECK_CONCURRENCY) || 3;
+const CHECK_MAX_MS = 60 * 60 * 1000;
 const checked = new Map();                         // 'provider|title' -> when it was checked: a stopped or interrupted run continues, it does not start again
 const CHECK_FRESH_MS = 3 * 3600 * 1000;
 const job = { running: false, stop: false, total: 0, done: 0, started: 0, ended: 0, err: '' };
@@ -573,7 +576,7 @@ export async function checkStart(env, restart) {
   const every = await loadScrapers(env);
   const items = [];
   for (const e of every) for (const t of titles) if (supports(e, t.type)) items.push({ e, t });
-  if (restart) { checked.clear(); psDirty = true; }
+  if (restart) { checked.clear(); stats.clear(); psDirty = true; }   // start over also forgets the old numbers (they were counted while the server was slow)
   const ckey = (it) => pk(it.e) + '|' + it.t.type + ':' + it.t.id;
   const fresh = Date.now() - CHECK_FRESH_MS;
   const todo = items.filter((it) => !((checked.get(ckey(it)) || 0) > fresh));
@@ -584,7 +587,7 @@ export async function checkStart(env, restart) {
       if (job.stop || Date.now() - job.started > CHECK_MAX_MS) return;
       while (lookupsNow > 0 && !job.stop && Date.now() - job.started < CHECK_MAX_MS) await new Promise((r) => setTimeout(r, 500));   // viewers first
       try {
-        const r = await runScraper(it.e, it.t.id, it.t.type, 1, 1, 12000);
+        const r = await runScraper(it.e, it.t.id, it.t.type, 1, 1, CHECK_SCRAPER_MS);
         const play = tally(it.e, r, false);
         if (play) { const alive = await probeLink(r.streams.find(playable)); const s = statOf(pk(it.e)); if (alive) s.alive++; else s.deadL++; }
       } catch (e) { /* one provider never stops the run */ }

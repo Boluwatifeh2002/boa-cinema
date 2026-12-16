@@ -1527,7 +1527,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-15.210";
+const APP_VERSION = "2026-12-15.211";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 var OFFHTML='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Boa Cinema</title><style>html,body{margin:0;height:100%;background:#0a0a0a;color:#e4e4e7;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}body{display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}b{display:block;font-size:20px;margin:14px 0 6px}p{margin:0 0 20px;color:#a3a3a8}button{border:0;border-radius:999px;padding:12px 28px;font-weight:800;font-size:15px;background:#e50914;color:#fff}.i{font-size:44px}</style></head><body><div><div class="i">&#128268;</div><b>You are offline</b><p>Boa Cinema needs a connection to open for the first time. Your saved downloads will appear here once the app has opened once.</p><button onclick="location.reload()">Retry</button></div><script>addEventListener("online",function(){location.reload()})</script></body></html>';
@@ -21107,8 +21107,8 @@ $("smclose").onclick = function () {
 
       // provider health (numbers come from Render: /api/admin/provstats)
       var HS = {}, hFilter = "all", hBox = null, hTimer = 0, hPaint = function () {};
-      var HLAB = { active: "Active", weak: "Weak", dead: "Dead", "new": "New" };
-      var HCOL = { active: ["#14291c", "#86efac"], weak: ["#3a2f12", "#fcd34d"], dead: ["#3a1216", "#ff8a93"], "new": ["#27272a", "#a1a1aa"] };
+      var HLAB = { active: "Active", weak: "Weak", slow: "Slow", dead: "Dead", "new": "New" };
+      var HCOL = { active: ["#14291c", "#86efac"], weak: ["#3a2f12", "#fcd34d"], slow: ["#1f2a44", "#93c5fd"], dead: ["#3a1216", "#ff8a93"], "new": ["#27272a", "#a1a1aa"] };
       var hRow = function (p) { return HS[String(p.name || p.title || p.id || "").toLowerCase()]; };
       var hStat = function (p) { var r = hRow(p); return r ? r.status : "new"; };
       var hPass = function (p) { return hFilter === "all" || hStat(p) === hFilter; };
@@ -21246,19 +21246,19 @@ $("smclose").onclick = function () {
       [hCheck, hStop, hOver, hKill].forEach(function (b) { b.type = "button"; b.style.cssText = "margin:0;padding:10px 16px;border-radius:14px;"; hBtns.appendChild(b); });
       var hChips = h("div", null); hChips.style.cssText = "display:flex;flex-wrap:wrap;gap:8px;";
       var hChipEls = {};
-      [["all", "All"], ["active", "Active"], ["weak", "Weak"], ["dead", "Dead"], ["new", "New"]].forEach(function (o) {
+      [["all", "All"], ["active", "Active"], ["weak", "Weak"], ["slow", "Slow"], ["dead", "Dead"], ["new", "New"]].forEach(function (o) {
         var c = h("button", "abtn alt", o[1]); c.type = "button"; c.style.cssText = "margin:0;padding:8px 14px;border-radius:999px;";
         c.onclick = function () { hFilter = o[0]; ipLimit = 12; ipDraw(); };
         hChipEls[o[0]] = c; hChips.appendChild(c);
       });
       hBox.appendChild(hInfo); hBox.appendChild(hProg); hBox.appendChild(hWhy); hBox.appendChild(hBtns); hBox.appendChild(hChips);
-      hBox.appendChild(h("div", "note", "Dead = no playable link in several asks. A provider can still be fine for other kinds of titles (anime, regional), so look before turning it off. Numbers are saved in your settings store about every 15 minutes. Check all providers asks every provider about three well-known titles, a few at a time and only while nobody is searching, so it takes several minutes."));
+      hBox.appendChild(h("div", "note", "Slow = it timed out too often to judge (the free server is slow), so it is not counted as dead. Dead = no playable link in several answered asks. A provider can still be fine for other kinds of titles (anime, regional), so look before turning it off. Numbers are saved in your settings store about every 15 minutes. Check all providers asks every provider about three well-known titles, a few at a time and only while nobody is searching, so it takes several minutes."));
       nuvioListWrap.appendChild(hBox);
       var hDeadItems = function () {
         return providers.filter(function (p) { return hStat(p) === "dead" && !ipHidden[ipKey(p)]; }).map(function (p) { return { id: p.repoId, provider: p.id, k: ipKey(p) }; });
       };
       hPaint = function () {
-        var cnt = { all: providers.length, active: 0, weak: 0, dead: 0, "new": 0 };
+        var cnt = { all: providers.length, active: 0, weak: 0, slow: 0, dead: 0, "new": 0 };
         providers.forEach(function (p) { cnt[hStat(p)]++; });
         Object.keys(hChipEls).forEach(function (k) {
           var on = hFilter === k;
