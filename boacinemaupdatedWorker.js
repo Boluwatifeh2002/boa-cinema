@@ -1527,7 +1527,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-17.216";
+const APP_VERSION = "2026-12-17.217";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 var OFFHTML='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Boa Cinema</title><style>html,body{margin:0;height:100%;background:#0a0a0a;color:#e4e4e7;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}body{display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}b{display:block;font-size:20px;margin:14px 0 6px}p{margin:0 0 20px;color:#a3a3a8}button{border:0;border-radius:999px;padding:12px 28px;font-weight:800;font-size:15px;background:#e50914;color:#fff}.i{font-size:44px}</style></head><body><div><div class="i">&#128268;</div><b>You are offline</b><p>Boa Cinema needs a connection to open for the first time. Your saved downloads will appear here once the app has opened once.</p><button onclick="location.reload()">Retry</button></div><script>addEventListener("online",function(){location.reload()})</script></body></html>';
@@ -5853,7 +5853,7 @@ const APP_HTML = String.raw`<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="1b41a7e31a565725c622166c6dbd75c59cb3bdf2" content="1b41a7e31a565725c622166c6dbd75c59cb3bdf2" />
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover, user-scalable=no">
 <meta name="referrer" content="no-referrer">
 <meta name="theme-color" content="#0a0a0a">
 <link rel="manifest" href="/manifest.webmanifest">
@@ -8252,6 +8252,28 @@ html.supopen #cmsh{background:#0D0809}
   #player .ptry{top:calc(3vh + 72px)!important}
   #player .pspin::after{font-size:16px!important}
 }
+
+/* v.217: iPhone fixes. 1) no zoom / text inflation, 2) support chat uses the room above the keyboard, 3) fullscreen works in both landscape turns */
+html{-webkit-text-size-adjust:100%;text-size-adjust:100%}
+body{-webkit-text-size-adjust:100%}
+@supports (-webkit-touch-callout:none){
+  input,select,textarea,.ainp,.cminp,.suptxt,#tsform input,#smsubs select,#streammodal select{font-size:16px!important}
+  button,select,input,textarea,a,label,summary{touch-action:manipulation}
+  #player,#player *{-webkit-touch-callout:none}
+}
+/* keyboard is up: hide the info cards so the messages get the room */
+#cmsh .cmpn.supchat.kbup .suppay,
+#cmsh .cmpn.supchat.kbup .supact,
+#cmsh .cmpn.supchat.kbup .suptag,
+#cmsh .cmpn.supchat.kbup .supal,
+#cmsh .cmpn.supchat.kbup .cmsub{display:none!important}
+#cmsh .cmpn.supchat.kbup .cmph{padding-top:calc(max(env(safe-area-inset-top,0px),var(--nsat,0px)) + 4px);padding-bottom:4px}
+#cmsh .cmpn.supchat.kbup .suphd{padding:6px 10px}
+#cmsh .cmpn.supchat.kbup .supm{min-height:90px}
+/* fullscreen picture on iPhone Home Screen: size comes from the real screen (set by script), not from 100vh */
+#player.rot{width:var(--bh,100dvh);height:var(--bw,100vw);left:var(--bw,100vw)}
+html.plon,html.plon body{background:#000!important}
+#player:not(.rot){padding-left:0;padding-right:0}
 </style>
 <div id="bsplash" aria-hidden="true"><div class="bs-bg"></div><div class="bs-word"><span class="bs-B">B</span><span class="bs-oa"><i>oa</i></span></div></div>
 <script>
@@ -8497,6 +8519,22 @@ html.supopen #cmsh{background:#0D0809}
     return parent;
   }
   function fsHost() { return document.fullscreenElement || document.webkitFullscreenElement || document.body; }
+  // v.217: real screen size for the rotated (portrait) fullscreen picture, re-measured after every turn of the phone
+  (function () {
+    var t1 = 0;
+    function meas() {
+      try {
+        var vv = window.visualViewport, w = Math.round((vv && vv.width) || window.innerWidth), hh = Math.round(Math.max(window.innerHeight, (vv && vv.height) || 0));
+        var st = document.documentElement.style; st.setProperty("--bw", w + "px"); st.setProperty("--bh", hh + "px");
+        var pl = document.getElementById("player"); document.documentElement.classList.toggle("plon", !!(pl && /\bopen\b/.test(pl.className)));
+      } catch (e) {}
+    }
+    function later() { meas(); clearTimeout(t1); t1 = setTimeout(meas, 350); setTimeout(meas, 900); }
+    window.addEventListener("resize", later); window.addEventListener("orientationchange", later);
+    try { if (window.visualViewport) window.visualViewport.addEventListener("resize", meas); } catch (e) {}
+    setInterval(function () { try { var pl = document.getElementById("player"); document.documentElement.classList.toggle("plon", !!(pl && /\bopen\b/.test(pl.className))); } catch (e) {} }, 700);
+    meas();
+  })();
   var IN_APP = (navigator.userAgent || "").indexOf("BoaNative") >= 0; if (IN_APP) { try { document.documentElement.classList.add("inapp"); } catch (e) {} }   // inside the Boa Cinema app: storage is the app's own, never cleared like a browser tab
   function toast(msg, ms) {
     var t = $("toast");
@@ -16885,8 +16923,8 @@ html.supopen #cmsh{background:#0D0809}
         }
       } catch (e) {}
     }
-    ta.addEventListener("focus", function () { setTimeout(function () { try { window.scrollTo(0, 0); } catch (e) {} fit(); toEnd(); }, 250); });
-    ta.addEventListener("blur", function () { setTimeout(function () { try { window.scrollTo(0, 0); } catch (e) {} fit(); }, 150); });
+    ta.addEventListener("focus", function () { if (pn && coarse) pn.classList.add("kbup"); setTimeout(function () { try { window.scrollTo(0, 0); } catch (e) {} fit(); toEnd(); }, 250); });
+    ta.addEventListener("blur", function () { if (pn) pn.classList.remove("kbup"); setTimeout(function () { try { window.scrollTo(0, 0); } catch (e) {} fit(); }, 150); });
     try { if (vv) { vv.addEventListener("resize", fit); vv.addEventListener("scroll", fit); fit(); } } catch (e) {}
     function showTyping(v) {
       if (v && !tyEl) {
