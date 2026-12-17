@@ -1527,7 +1527,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-16.213";
+const APP_VERSION = "2026-12-17.216";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 var OFFHTML='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Boa Cinema</title><style>html,body{margin:0;height:100%;background:#0a0a0a;color:#e4e4e7;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}body{display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}b{display:block;font-size:20px;margin:14px 0 6px}p{margin:0 0 20px;color:#a3a3a8}button{border:0;border-radius:999px;padding:12px 28px;font-weight:800;font-size:15px;background:#e50914;color:#fff}.i{font-size:44px}</style></head><body><div><div class="i">&#128268;</div><b>You are offline</b><p>Boa Cinema needs a connection to open for the first time. Your saved downloads will appear here once the app has opened once.</p><button onclick="location.reload()">Retry</button></div><script>addEventListener("online",function(){location.reload()})</script></body></html>';
@@ -3815,7 +3815,7 @@ function wallPage() {
 //   APK_URL (required: the arm64 file link), APK_URL_OLD (optional: older phones), APK_VERSION, APK_SIZE (e.g. "62 MB"), APK_SHA256 (optional)
 // Total app downloads. GitHub counts every download of a release file, so the number is read from there (nothing is written anywhere).
 // Kept for 10 minutes; if GitHub does not answer, the last number is kept. Optional: APK_REPO ("owner/name") and GITHUB_TOKEN (a read-only token, only to lift GitHub's anonymous rate limit).
-let APPDL = { at: 0, repo: "", ok: false, total: 0, std: 0, old: 0, rel: 0 };
+let APPDL = { at: 0, repo: "", ok: false, total: 0, std: 0, old: 0, rel: 0, latest: null };
 async function appDownloads(env) {
   const repo = String((env && env.APK_REPO) || "Boluwatifeh2002/boa-cinema-app").trim();
   if (!/^[\w-][\w.-]*\/[\w-][\w.-]*$/.test(repo)) return { ok: false, total: 0, std: 0, old: 0, rel: 0 };
@@ -3828,10 +3828,18 @@ async function appDownloads(env) {
     if (!r.ok) throw new Error("GitHub answered " + r.status);
     const list = await r.json();
     if (!Array.isArray(list)) throw new Error("unexpected answer");
-    let std = 0, old = 0, rel = 0;
+    let std = 0, old = 0, rel = 0, latest = null, first = true;
     for (const rl of list) {
       if (!rl || rl.draft) continue;
       rel++;
+      if (first && !rl.prerelease) {   // newest published release (GitHub lists newest first): what the apps compare themselves with
+        first = false;
+        const m = /^v?(\d+(?:\.\d+)*)(?:\+(\d+))?/.exec(String(rl.tag_name || ""));
+        if (m && m[2]) {
+          const notes = String(rl.body || "").split(/\r?\n\s*How to update/i)[0].replace(/^\s*What's new\s*/i, "").trim().slice(0, 700);
+          latest = { tag: String(rl.tag_name), name: String(rl.name || "").slice(0, 120), ver: m[1], build: Number(m[2]), at: Date.parse(rl.published_at || "") || 0, notes };
+        }
+      }
       for (const a of rl.assets || []) {
         const nm = String((a && a.name) || "");
         if (!/\.apk$/i.test(nm)) continue;
@@ -3839,11 +3847,21 @@ async function appDownloads(env) {
         if (/old/i.test(nm)) old += n; else std += n;
       }
     }
-    APPDL = { at: Date.now(), repo, ok: true, total: std + old, std, old, rel };
+    APPDL = { at: Date.now(), repo, ok: true, total: std + old, std, old, rel, latest };
   } catch (e) {
     APPDL = Object.assign({}, APPDL, { repo, at: Date.now() - 540000, ok: APPDL.ok && APPDL.repo === repo });   // keep the last number, try again in about a minute
   } finally { clearTimeout(tm); }
   return APPDL;
+}
+// The newest app version, for the apps' "App updates" screen. Public and cached; the download links are the same ones the /get page uses.
+async function appLatest(env) {
+  const d = await appDownloads(env).catch(() => null);
+  const repo = String((env && env.APK_REPO) || "Boluwatifeh2002/boa-cinema-app").trim();
+  const mine = (v, f) => { v = String(v || "").trim(); return /^https:\/\//i.test(v) ? v : "https://github.com/" + repo + "/releases/latest/download/" + f; };
+  const L = d && d.ok && d.latest;
+  const body = L ? { ok: true, ver: L.ver, build: L.build, name: L.name, notes: L.notes, at: L.at, url: mine(env && env.APK_URL, "Boa-Cinema-Beta.apk"), urlOld: mine(env && env.APK_URL_OLD, "Boa-Cinema-Beta-OldPhones.apk") } : { ok: false };
+  body.downloads = d && d.ok ? d.total : null;   // everyone can see how many people have downloaded the app
+  return new Response(JSON.stringify(body), { headers: { "content-type": "application/json; charset=utf-8", "cache-control": "public, max-age=300" } });
 }
 async function getAppPage(env) {
   const B = "Boa Cinema";
@@ -8688,7 +8706,58 @@ html.supopen #cmsh{background:#0D0809}
   // ---- What's new (updates feed + New dot), browser notifications (Web Push) and the admin "Send an update" screen ----
   var UPD = { list: [], at: 0, seen0: null };
   function updSeen() { return Number(lsGet("boa_upd", "0")) || 0; }
-  function updFresh() { return !!(UPD.list.length && UPD.list[0].id > updSeen()); }
+  function updFresh() { return !!(UPD.list.length && UPD.list[0].id > updSeen()) || appUpdFresh(); }
+  // App updates: the Android app tells the page its own version (BoaApp/0.1.0+2 in the user agent); the newest GitHub release comes from /api/app-latest.
+  // An app without that tag is the first published release (build 2), so it is told about anything newer, but not about build 2 itself.
+  var APPV = (function () { var m = /BoaApp\/([\d.]+)\+(\d+)/.exec(navigator.userAgent || ""); return m ? { ver: m[1], build: Number(m[2]) } : { ver: "", build: IN_APP ? 2 : 0 }; })();
+  var APPU = { j: null, at: 0 };
+  function dlWord() { var n = APPU.j && Number(APPU.j.downloads); return n > 0 ? n.toLocaleString("en-US") + (n === 1 ? " download" : " downloads") : ""; }
+  function appUpdAvail() { return !!(IN_APP && APPU.j && APPU.j.ok && Number(APPU.j.build) > APPV.build); }
+  function appUpdFresh() { return appUpdAvail() && (Number(lsGet("boa_appupd", "0")) || 0) < Number(APPU.j.build); }
+  function loadAppUpd(cb, force) {
+    if ((!IN_APP && isIOS()) || (!force && APPU.at && Date.now() - APPU.at < 3600000)) { if (cb) cb(); return; }
+    APPU.at = Date.now();
+    fetch("/api/app-latest", { cache: "no-store" }).then(function (r) { return r.json(); }).then(function (j) { APPU.j = j; paintBell(); }).catch(function () { APPU.at = Date.now() - 3300000; }).then(function () { if (cb) cb(); });
+  }
+  function openAppUpdate() {
+    partySheetClose();
+    var j = APPU.j || {}, avail = appUpdAvail();
+    if (j.ok) { lsSet("boa_appupd", String(j.build)); paintBell(); }
+    var ov = h("div", "ptysh"), box = h("div", "ptybox");
+    ov.setAttribute("role", "dialog"); ov.setAttribute("aria-label", "App updates");
+    ov.onclick = function (ev) { if (ev.target === ov) partySheetClose(); };
+    ov.appendChild(box);
+    PTYSH = { ov: ov, box: box };
+    fsHost().appendChild(ov);
+    var hd = h("div", "ptyhd"), x = h("button", "ptyx", "\u00d7"); x.type = "button"; x.onclick = partySheetClose;
+    hd.appendChild(h("b", null, "App updates")); hd.appendChild(x); box.appendChild(hd);
+    var t1 = h("div", null, avail ? "A new version is ready" : (j.ok ? "You have the latest version" : "Couldn't check for updates right now"));
+    t1.style.cssText = "font-size:17px;font-weight:800;color:#fff;margin:4px 0 6px";
+    box.appendChild(t1);
+    var t2 = h("div", null, "You have: " + (APPV.ver ? APPV.ver + " (build " + APPV.build + ")" : "an earlier version") + (j.ok ? "   \u2022   Latest: " + j.ver + " (build " + j.build + ")" : ""));
+    t2.style.cssText = "font-size:13px;color:#a3a3a8;margin-bottom:12px";
+    box.appendChild(t2);
+    if (dlWord()) { var t3 = h("div", null, dlWord().replace(/ downloads?$/, "") + (Number(j.downloads) === 1 ? " person has" : " people have") + " downloaded the app"); t3.style.cssText = "font-size:12.5px;color:#a3a3a8;margin:-6px 0 12px"; box.appendChild(t3); }
+    if (j.ok && j.notes) {
+      var nt = h("div", null, "What's new"); nt.style.cssText = "font-size:13px;font-weight:800;color:#fff;margin:6px 0 4px"; box.appendChild(nt);
+      var nb = h("div", null, j.notes); nb.style.cssText = "font-size:13.5px;color:#d4d4d8;white-space:pre-wrap;line-height:1.5;margin-bottom:12px"; box.appendChild(nb);
+    }
+    if (avail && j.url) {
+      var b1 = h("button", "pfbtn", "Download update"); b1.type = "button"; b1.style.cssText = "margin:4px 0 8px;width:100%";
+      b1.onclick = function () { location.href = j.url; };
+      box.appendChild(b1);
+      if (j.urlOld) {
+        var b2 = h("button", "pfbtn ghost", "Older phone? Get the compatibility version"); b2.type = "button"; b2.style.cssText = "margin:0 0 8px;width:100%";
+        b2.onclick = function () { location.href = j.urlOld; };
+        box.appendChild(b2);
+      }
+      var tip = h("div", null, "Open the file when it finishes and tap Install. It installs over this app, and your library and downloads stay. If Android asks, allow installs from your browser."); tip.style.cssText = "font-size:12.5px;color:#a3a3a8;line-height:1.5"; box.appendChild(tip);
+    } else {
+      var b3 = h("button", "pfbtn ghost", "Check again"); b3.type = "button"; b3.style.cssText = "margin:4px 0 0;width:100%";
+      b3.onclick = function () { b3.disabled = true; loadAppUpd(function () { openAppUpdate(); }, true); };
+      box.appendChild(b3);
+    }
+  }
   function loadUpdates(cb) {
     acctApi("/api/auth/updates", null, function (e, j) {
       if (!e && j && j.list) { UPD.list = j.list; UPD.at = Date.now(); paintBell(); }
@@ -8696,10 +8765,20 @@ html.supopen #cmsh{background:#0D0809}
     });
   }
   function drawUpdates(pop) {
-    var L = UPD.list.slice(0, 3);
-    if (!L.length) return;
+    var L = UPD.list.slice(0, 3), au = appUpdAvail();
+    if (!L.length && !au) return;
     pop.appendChild(h("div", "nph", "What's new"));
     var box = h("div", "npl npu"), seen = UPD.seen0 != null ? UPD.seen0 : updSeen();
+    if (au) {
+      var ai = h("button", "npi"); ai.type = "button";
+      var at2 = h("div", "npt");
+      at2.appendChild(h("i", "p1")); at2.appendChild(h("span", null, "App update available"));
+      if (appUpdFresh()) at2.appendChild(h("em", "npnew", "NEW"));
+      ai.appendChild(at2);
+      ai.appendChild(h("div", "npb", "Version " + APPU.j.ver + " (build " + APPU.j.build + ") is ready. Tap to get it."));
+      ai.onclick = function () { closePop(); openAppUpdate(); };
+      box.appendChild(ai);
+    }
     L.forEach(function (u) {
       var it = h("button", "npi"); it.type = "button";
       var tt = h("div", "npt");
@@ -17950,6 +18029,8 @@ html.supopen #cmsh{background:#0D0809}
     }
     var gnt = group(box, "Notifications"), lnt = mkList(gnt), ucn = unreadCount();
     item(lnt, "Notices & what's new", ucn ? (ucn > 99 ? "99+" : String(ucn)) + " new" : "", function (ev) { var r = ev && ev.currentTarget; if (popOpen()) closePop(); else openPop(r); }, "nrow");
+    if (IN_APP) item(lnt, "App updates", appUpdAvail() ? "New version" : "", openAppUpdate);
+    else if (!isIOS()) item(lnt, "Get the Android app", dlWord() || "Download", function () { location.href = "/get"; });
     // 1. Account (short summary; sign in / out and the rest live in Settings)
     var g1 = group(box, "Account");
     g1.appendChild(acctCard(false));
@@ -18071,7 +18152,7 @@ html.supopen #cmsh{background:#0D0809}
     // About, privacy and terms
     var gz = group("About");
     var lz = mkList(gz);
-    if (!IN_APP) item(lz, "Get the Android app (Beta)", "", function () { openLink(location.origin + "/get"); });
+    if (!IN_APP) item(lz, "Get the Android app (Beta)", dlWord(), function () { openLink(location.origin + "/get"); });
     item(lz, "Privacy Policy", "", function () { openLink(location.origin + "/privacy"); });
     item(lz, "Terms of Use", "", function () { openLink(location.origin + "/terms"); });
     item(lz, "Legal & takedown", "", function () { openLink(location.origin + "/legal"); });
@@ -19681,6 +19762,7 @@ $("smclose").onclick = function () {
     var n = 0, sn = updSeen();
     if (BELL.list.length && BELL.v && nvGet() !== BELL.v && nsGet() !== BELL.v) n += BELL.list.length;
     UPD.list.forEach(function (u) { if (u.id > sn) n++; });
+    if (appUpdFresh()) n++;
     return n;
   }
   function paintNavBadge() {
@@ -19700,6 +19782,7 @@ $("smclose").onclick = function () {
   }
   function loadBell(cb) {
     loadUpdates();
+    loadAppUpd();
     api("/api/notices", 0).then(function (r) {
       BELL.list = r && r.n ? r.n : []; BELL.v = r && r.v ? r.v : ""; BELL.at = Date.now();
       paintBell();
@@ -23069,6 +23152,7 @@ export default {
       { const pw = pwaResponse(url.pathname); if (pw) return pw; }
       if (url.pathname === "/privacy" || url.pathname === "/terms" || url.pathname === "/legal" || url.pathname === "/licenses") return legalPage(url.pathname.slice(1));
       if (url.pathname === "/get" || url.pathname === "/download") return getAppPage(env);
+      if (url.pathname === "/api/app-latest") return appLatest(env);
       if (url.pathname === "/wall") return wallPage();
       if (url.pathname === "/" || url.pathname === "/app" || url.pathname === "/admin" || url.pathname === "/admin/") return sharePage(request, env, url);
       const asset = siteAsset(url.pathname);
