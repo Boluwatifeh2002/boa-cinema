@@ -1527,7 +1527,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-16.212";
+const APP_VERSION = "2026-12-16.213";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 var OFFHTML='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Boa Cinema</title><style>html,body{margin:0;height:100%;background:#0a0a0a;color:#e4e4e7;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}body{display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}b{display:block;font-size:20px;margin:14px 0 6px}p{margin:0 0 20px;color:#a3a3a8}button{border:0;border-radius:999px;padding:12px 28px;font-weight:800;font-size:15px;background:#e50914;color:#fff}.i{font-size:44px}</style></head><body><div><div class="i">&#128268;</div><b>You are offline</b><p>Boa Cinema needs a connection to open for the first time. Your saved downloads will appear here once the app has opened once.</p><button onclick="location.reload()">Retry</button></div><script>addEventListener("online",function(){location.reload()})</script></body></html>';
@@ -3813,7 +3813,39 @@ function wallPage() {
 }
 // Public "Get the Android app" page (/get). Set these in the Worker's environment (Render > Environment):
 //   APK_URL (required: the arm64 file link), APK_URL_OLD (optional: older phones), APK_VERSION, APK_SIZE (e.g. "62 MB"), APK_SHA256 (optional)
-function getAppPage(env) {
+// Total app downloads. GitHub counts every download of a release file, so the number is read from there (nothing is written anywhere).
+// Kept for 10 minutes; if GitHub does not answer, the last number is kept. Optional: APK_REPO ("owner/name") and GITHUB_TOKEN (a read-only token, only to lift GitHub's anonymous rate limit).
+let APPDL = { at: 0, repo: "", ok: false, total: 0, std: 0, old: 0, rel: 0 };
+async function appDownloads(env) {
+  const repo = String((env && env.APK_REPO) || "Boluwatifeh2002/boa-cinema-app").trim();
+  if (!/^[\w-][\w.-]*\/[\w-][\w.-]*$/.test(repo)) return { ok: false, total: 0, std: 0, old: 0, rel: 0 };
+  if (APPDL.repo === repo && Date.now() - APPDL.at < 600000) return APPDL;
+  const ac = new AbortController(), tm = setTimeout(() => ac.abort(), 4000);
+  try {
+    const hd = { accept: "application/vnd.github+json", "user-agent": "boa-cinema" };
+    if (env && env.GITHUB_TOKEN) hd.authorization = "Bearer " + String(env.GITHUB_TOKEN).trim();
+    const r = await fetch("https://api.github.com/repos/" + repo + "/releases?per_page=100", { headers: hd, signal: ac.signal });
+    if (!r.ok) throw new Error("GitHub answered " + r.status);
+    const list = await r.json();
+    if (!Array.isArray(list)) throw new Error("unexpected answer");
+    let std = 0, old = 0, rel = 0;
+    for (const rl of list) {
+      if (!rl || rl.draft) continue;
+      rel++;
+      for (const a of rl.assets || []) {
+        const nm = String((a && a.name) || "");
+        if (!/\.apk$/i.test(nm)) continue;
+        const n = Number(a.download_count) || 0;
+        if (/old/i.test(nm)) old += n; else std += n;
+      }
+    }
+    APPDL = { at: Date.now(), repo, ok: true, total: std + old, std, old, rel };
+  } catch (e) {
+    APPDL = Object.assign({}, APPDL, { repo, at: Date.now() - 540000, ok: APPDL.ok && APPDL.repo === repo });   // keep the last number, try again in about a minute
+  } finally { clearTimeout(tm); }
+  return APPDL;
+}
+async function getAppPage(env) {
   const B = "Boa Cinema";
   const esc = (x) => String(x || "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
   const url = String((env && env.APK_URL) || "").trim();
@@ -3822,8 +3854,10 @@ function getAppPage(env) {
   const size = esc((env && env.APK_SIZE) || "");
   const sha = esc((env && env.APK_SHA256) || "");
   const okUrl = /^https:\/\//i.test(url);
+  const dlc = await appDownloads(env).catch(() => null);
+  const dlTxt = dlc && dlc.ok && dlc.total > 0 ? " &middot; " + dlc.total.toLocaleString("en-US") + (dlc.total === 1 ? " download" : " downloads") : "";
   const btn = okUrl
-    ? `<a class="dl" href="${esc(url)}" rel="noopener">Download for Android</a><div class="meta">Version ${ver}${size ? " &middot; " + size : ""} &middot; .apk file</div>`
+    ? `<a class="dl" href="${esc(url)}" rel="noopener">Download for Android</a><div class="meta">Version ${ver}${size ? " &middot; " + size : ""} &middot; .apk file${dlTxt}</div>`
     : `<div class="dl off">Download link coming soon</div><div class="meta">The beta is being finished. Check back shortly.</div>`;
   const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#0a0a0a"><title>Get ${B} for Android</title><meta name="description" content="Download the ${B} Android app (beta). Same catalog, a faster native player, and downloads that stay on your phone."><style>
 body{margin:0;background:#0a0a0a;color:#e4e4e7;font:16px/1.6 -apple-system,system-ui,Segoe UI,Roboto,sans-serif;padding:max(22px,env(safe-area-inset-top)) 20px 70px}main{max-width:620px;margin:0 auto}
@@ -19974,6 +20008,21 @@ $("smclose").onclick = function () {
     }
     paintStats(stt);
     put("ov", c1);
+    // app downloads (counted by GitHub for the release files)
+    var c1b = h("div", "stats");
+    var dlCard = h("div", "stat");
+    dlCard.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0l-4-4m4 4l4-4M4 21h16"/></svg>';
+    var dlVal = h("b", null, "–"), dlSub = h("i", null, "from GitHub");
+    dlCard.appendChild(dlVal); dlCard.appendChild(h("span", null, "App downloads")); dlCard.appendChild(dlSub);
+    c1b.appendChild(dlCard);
+    put("ov", c1b);
+    function paintDl(x) {
+      if (!x || !x.ok) { dlVal.textContent = "–"; dlSub.textContent = "couldn't reach GitHub"; return; }
+      var nf = function (n) { return Number(n || 0).toLocaleString("en-US"); };
+      dlVal.textContent = nf(x.total);
+      dlSub.textContent = "Standard " + nf(x.std) + " \u2022 Older phones " + nf(x.old);
+    }
+    adm("/api/admin/appdl").then(paintDl).catch(function () { paintDl(null); });
     // compact charts (plain SVG, no library)
     function areaSvg(vals, label) {
       var W = 320, H = 90, mx = Math.max.apply(null, vals.concat([1]));
@@ -20049,6 +20098,7 @@ $("smclose").onclick = function () {
     window.__admPoll = setInterval(function () {
       if (!document.body.contains(live) || document.hidden || ADM_TAB !== "ov") return;
       adm("/api/admin/metrics").then(function (x) { paintLive(x); paintStats(x); paintCharts(x); }).catch(function () {});
+      adm("/api/admin/appdl").then(paintDl).catch(function () {});
     }, 30000);
     if (!ADM.kv) put("ov", h("div", "acard", "Storage isn't connected, so picks, notices and member stats can't be saved yet."));
 
@@ -22384,6 +22434,7 @@ async function adminRoute(request, url, env) {
 
   try {
     if ((path === "/api/admin/metrics" || path === "/api/admin/analytics") && !isPost) return json(await analyticsStats(env));
+    if (path === "/api/admin/appdl" && !isPost) { const d = await appDownloads(env); return json({ ok: !!d.ok, total: d.total || 0, std: d.std || 0, old: d.old || 0, rel: d.rel || 0 }); }
     if (path === "/api/admin/state" && !isPost && !who.ok) {
       // add-on manager: only what the Add-ons and Plugins screens need
       return json({ picks: [], custom: false, notice: "", noticePri: false, active: null, kv: true, stats: { active: 0, today: 0, week: 0, lastVisit: 0, now: 0, streaming: 0, src: { b: 0, p: 0, w: 0 }, hours: [0, 0], days: [0, 0, 0, 0, 0, 0, 0], first: 0 }, ads: { on: false, tag: "", midTag: "", pre: true, mid: true, lock: 15, skip: 15, view: 5, movie: [30, 45], tv: [30, 45] }, integ: integView(integMerge({})), notices: [], live: [], homeMode: "builtin", mediaServer: null, kvDown: Date.now() < kvBad, addons: await getAddons(env), plugins: await getPluginRepos(env) });
