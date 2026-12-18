@@ -1527,7 +1527,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-17.217";
+const APP_VERSION = "2026-12-18.219";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 var OFFHTML='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Boa Cinema</title><style>html,body{margin:0;height:100%;background:#0a0a0a;color:#e4e4e7;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}body{display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}b{display:block;font-size:20px;margin:14px 0 6px}p{margin:0 0 20px;color:#a3a3a8}button{border:0;border-radius:999px;padding:12px 28px;font-weight:800;font-size:15px;background:#e50914;color:#fff}.i{font-size:44px}</style></head><body><div><div class="i">&#128268;</div><b>You are offline</b><p>Boa Cinema needs a connection to open for the first time. Your saved downloads will appear here once the app has opened once.</p><button onclick="location.reload()">Retry</button></div><script>addEventListener("online",function(){location.reload()})</script></body></html>';
@@ -2198,6 +2198,7 @@ async function authSetup(env) {
     env.DB.prepare("CREATE TABLE IF NOT EXISTS pw_resets (email TEXT PRIMARY KEY, th TEXT NOT NULL, exp INTEGER NOT NULL, at INTEGER NOT NULL)"),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS cposts (id INTEGER PRIMARY KEY AUTOINCREMENT, uid TEXT NOT NULL, name TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL, mt TEXT NOT NULL DEFAULT '', tid TEXT NOT NULL DEFAULT '', ttl TEXT NOT NULL DEFAULT '', rof INTEGER NOT NULL DEFAULT 0, hidden INTEGER NOT NULL DEFAULT 0, likes INTEGER NOT NULL DEFAULT 0, loves INTEGER NOT NULL DEFAULT 0, shares INTEGER NOT NULL DEFAULT 0, cmts INTEGER NOT NULL DEFAULT 0)"),
     env.DB.prepare("CREATE INDEX IF NOT EXISTS cposts_h ON cposts (hidden, id)"),
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS cvid (id TEXT PRIMARY KEY, uid TEXT NOT NULL, at INTEGER NOT NULL, size INTEGER NOT NULL, dur INTEGER NOT NULL, ct TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0)"),
     env.DB.prepare("CREATE INDEX IF NOT EXISTS cposts_u ON cposts (uid, id)"),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS ccomments (id INTEGER PRIMARY KEY AUTOINCREMENT, post INTEGER NOT NULL, uid TEXT NOT NULL, name TEXT NOT NULL, body TEXT NOT NULL, at INTEGER NOT NULL, hidden INTEGER NOT NULL DEFAULT 0)"),
     env.DB.prepare("CREATE INDEX IF NOT EXISTS ccom_p ON ccomments (post, id)"),
@@ -2243,6 +2244,7 @@ async function authSetup(env) {
     if (cc.indexOf("likes") < 0) add.push("ALTER TABLE ccomments ADD COLUMN likes INTEGER NOT NULL DEFAULT 0");
     if (cc.indexOf("mn") < 0) add.push("ALTER TABLE ccomments ADD COLUMN mn TEXT NOT NULL DEFAULT ''");
     if (cp.indexOf("mn") < 0) add.push("ALTER TABLE cposts ADD COLUMN mn TEXT NOT NULL DEFAULT ''");
+    if (cp.indexOf("vid") < 0) add.push("ALTER TABLE cposts ADD COLUMN vid TEXT NOT NULL DEFAULT ''");
     const sc = await cols("sup_threads");
     if (sc.length && sc.indexOf("ul") < 0) add.push("ALTER TABLE sup_threads ADD COLUMN ul INTEGER NOT NULL DEFAULT 0");
     if (sc.length && sc.indexOf("ut") < 0) { add.push("ALTER TABLE sup_threads ADD COLUMN ut INTEGER NOT NULL DEFAULT 0"); add.push("ALTER TABLE sup_threads ADD COLUMN st INTEGER NOT NULL DEFAULT 0"); add.push("ALTER TABLE sup_threads ADD COLUMN sn TEXT NOT NULL DEFAULT ''"); }
@@ -2658,7 +2660,7 @@ async function communityApi0(path, body, env, uid, ctx, request) {
     const pr = (await DB.prepare("SELECT * FROM cprofile WHERE uid = ?").bind(uid).first()) || {};
     const fc = await DB.prepare("SELECT (SELECT COUNT(*) FROM cfollow WHERE b = ?) AS fers, (SELECT COUNT(*) FROM cfollow WHERE a = ?) AS fing, (SELECT COUNT(*) FROM cnotif WHERE uid = ? AND seen = 0) AS unread").bind(uid, uid, uid).first();
     const link = /^https:\/\//i.test(String(env.SUPPORT_LINK || "")) ? String(env.SUPPORT_LINK) : "";
-    return J({ id: uid, name: me.name, staff: staff, sr: cmRoleTag(env, me.email), muted: muted, supporter: !!pr.supporter, bio: pr.bio || "", genres: cmJson(pr.genres, []), favm: cmJson(pr.favm, []), favs: cmJson(pr.favs, []), wlpub: !!pr.wlpub, actpub: !!pr.actpub, np: cmJson(pr.np, {}), followers: fc.fers, following: fc.fing, unread: fc.unread, link: link, admin: roleFor(env, me.email) === "admin" });
+    return J({ id: uid, name: me.name, staff: staff, sr: cmRoleTag(env, me.email), muted: muted, vid: cmVidOn(env) ? 1 : 0, supporter: !!pr.supporter, bio: pr.bio || "", genres: cmJson(pr.genres, []), favm: cmJson(pr.favm, []), favs: cmJson(pr.favs, []), wlpub: !!pr.wlpub, actpub: !!pr.actpub, np: cmJson(pr.np, {}), followers: fc.fers, following: fc.fing, unread: fc.unread, link: link, admin: roleFor(env, me.email) === "admin" });
   }
   if (sub === "me/save") {
     const bio = cmClean(body.bio, 160);
@@ -2710,8 +2712,8 @@ async function communityApi0(path, body, env, uid, ctx, request) {
   }
 
   // ---------- feed ----------
-  const mapPost = (r, fl) => ({ id: r.id, uid: r.uid, name: r.name, body: r.body, at: r.at, mt: r.mt, tid: r.tid, ttl: r.ttl, likes: r.likes, loves: r.loves, shares: r.shares, cmts: r.cmts, mn: cmJson(r.mn, []), sup: !!r.sup, staff: roleFor(env, r.email) !== "user", sr: cmRoleTag(env, r.email), mine: r.uid === uid, hidden: r.hidden === 1, k: fl.k[r.id] || 0, rs: !!fl.rs[r.id] });
-  const POSTCOLS = "p.id AS id, p.uid AS uid, p.name AS name, p.body AS body, p.at AS at, p.mt AS mt, p.tid AS tid, p.ttl AS ttl, p.rof AS rof, p.hidden AS hidden, p.likes AS likes, p.loves AS loves, p.shares AS shares, p.cmts AS cmts, p.mn AS mn, c.supporter AS sup, u.email AS email";
+  const mapPost = (r, fl) => ({ id: r.id, uid: r.uid, name: r.name, body: r.body, at: r.at, mt: r.mt, tid: r.tid, ttl: r.ttl, likes: r.likes, loves: r.loves, shares: r.shares, cmts: r.cmts, mn: cmJson(r.mn, []), vid: r.vid || "", sup: !!r.sup, staff: roleFor(env, r.email) !== "user", sr: cmRoleTag(env, r.email), mine: r.uid === uid, hidden: r.hidden === 1, k: fl.k[r.id] || 0, rs: !!fl.rs[r.id] });
+  const POSTCOLS = "p.id AS id, p.uid AS uid, p.name AS name, p.body AS body, p.at AS at, p.mt AS mt, p.tid AS tid, p.ttl AS ttl, p.rof AS rof, p.hidden AS hidden, p.likes AS likes, p.loves AS loves, p.shares AS shares, p.cmts AS cmts, p.mn AS mn, p.vid AS vid, c.supporter AS sup, u.email AS email";
   const POSTJ = " FROM cposts p LEFT JOIN cprofile c ON c.uid = p.uid LEFT JOIN users u ON u.id = p.uid";
   if (sub === "feed/list") {
     const before = parseInt(body.before, 10) || 0, tab = body.tab === "following" ? "following" : body.tab === "user" ? "user" : "latest";
@@ -2746,18 +2748,24 @@ async function communityApi0(path, body, env, uid, ctx, request) {
     const mv = needVoice(); if (mv) return mv;
     const text = cmClean(body.text, 400);
     const mt = cmMt(body.mt), tid = mt ? cmTid(body.tid) : "", ttl = mt && tid ? cmClean(body.ttl, 80) : "";
-    if (text.length < 2 && !ttl) return J({ error: "Write a little more." }, 400);
-    if (CM_LINK_RE.test(text)) return J({ error: "Links aren't allowed. Mention a title instead." }, 400);
+    const vidId = /^[0-9a-f]{16}$/.test(String(body.vid || "")) ? String(body.vid) : "";
+    if (vidId) {
+      const vr = cmVidOn(env) ? await DB.prepare("SELECT uid, used FROM cvid WHERE id = ?").bind(vidId).first() : null;
+      if (!vr || vr.uid !== uid || vr.used) return J({ error: "That video is no longer available. Upload it again." }, 400);
+    }
+    if (text.length < 2 && !ttl && !vidId) return J({ error: "Write a little more." }, 400);
+    if (text && CM_LINK_RE.test(text)) return J({ error: "Links aren't allowed. Mention a title instead." }, 400);
     if (!staff) {
       const last = await DB.prepare("SELECT MAX(at) AS t FROM cposts WHERE uid = ?").bind(uid).first();
       if (last && last.t && now - Number(last.t) < 15000) return J({ error: "Slow down a little. Try again in a few seconds." }, 429);
-      const dup = await DB.prepare("SELECT id FROM cposts WHERE uid = ? AND body = ? AND at > ? LIMIT 1").bind(uid, text, now - 600000).first();
+      const dup = text && !vidId ? await DB.prepare("SELECT id FROM cposts WHERE uid = ? AND body = ? AND at > ? LIMIT 1").bind(uid, text, now - 600000).first() : null;
       if (dup) return J({ error: "You already posted that." }, 429);
       const n = await DB.prepare("SELECT COUNT(*) AS n FROM cposts WHERE uid = ? AND rof = 0 AND at > ?").bind(uid, now - 86400000).first();
       if (n && n.n >= 10) return J({ error: "You can post 10 times a day. Comments and likes are still open." }, 429);
     }
     const mn = await cmMentions(DB, body.mn, text);
-    await DB.prepare("INSERT INTO cposts (uid,name,body,at,mt,tid,ttl,mn) VALUES (?,?,?,?,?,?,?,?)").bind(uid, me.name, text, now, mt, tid, ttl, mn.length ? JSON.stringify(mn) : "").run();
+    await DB.prepare("INSERT INTO cposts (uid,name,body,at,mt,tid,ttl,mn,vid) VALUES (?,?,?,?,?,?,?,?,?)").bind(uid, me.name, text, now, mt, tid, ttl, mn.length ? JSON.stringify(mn) : "", vidId).run();
+    if (vidId) await DB.prepare("UPDATE cvid SET used = 1 WHERE id = ?").bind(vidId).run();
     CM_FEED.m.clear();
     if (mn.length) {
       const np = await DB.prepare("SELECT MAX(id) AS i FROM cposts WHERE uid = ? AND rof = 0").bind(uid).first();
@@ -2769,6 +2777,12 @@ async function communityApi0(path, body, env, uid, ctx, request) {
   if (sub === "feed/del") {
     const r = staff ? await DB.prepare("UPDATE cposts SET hidden = 2 WHERE id = ? AND hidden != 2").bind(pid).run() : await DB.prepare("UPDATE cposts SET hidden = 2 WHERE id = ? AND uid = ? AND hidden != 2").bind(pid, uid).run();
     CM_FEED.m.clear();
+    try {
+      if (r && r.meta && r.meta.changes > 0 && cmVidOn(env)) {
+        const dv = await DB.prepare("SELECT vid FROM cposts WHERE id = ?").bind(pid).first();
+        if (dv && dv.vid) { CM_VID_CACHE.delete(dv.vid); await env.VIDEOS.delete("cv/" + dv.vid); await DB.prepare("DELETE FROM cvid WHERE id = ?").bind(dv.vid).run(); }
+      }
+    } catch (e) {}
     return J({ ok: true });
   }
   if (sub === "feed/react") {
@@ -2883,7 +2897,6 @@ async function communityApi0(path, body, env, uid, ctx, request) {
   if (sub === "feed/find") {
     if (rlHit("cmf:" + uid, 40, 60000)) return J({ list: [] });
     const q = String(body.q || "").replace(/[%_\\]/g, "").trim().slice(0, 24);
-    if (!q) return J({ list: [] });
     const rows = (await DB.prepare("SELECT u.id AS id, u.name AS name, u.email AS email FROM users u LEFT JOIN sanctions s ON s.uid = u.id WHERE u.name LIKE ? AND (s.status IS NULL OR s.status NOT IN ('suspended','blocked')) ORDER BY (SELECT COUNT(*) FROM cfollow WHERE a = ? AND b = u.id) DESC, u.name LIMIT 8").bind(q + "%", uid).all()).results || [];
     return J({ list: rows.map((r) => ({ id: r.id, name: r.name, sr: cmRoleTag(env, r.email) })) });
   }
@@ -3093,11 +3106,116 @@ function pwWeak(pw, email) {
   if (local.length >= 4 && pw.toLowerCase().indexOf(local.toLowerCase()) >= 0) return "Do not put your email name inside your password.";
   return "";
 }
+// ---------- v.219: community video clips (R2 binding "VIDEOS"; between 30 seconds and 2 minutes; MP4 / MOV from the phone camera) ----------
+const CM_VID_MIN = 29.5, CM_VID_MAX = 121, CM_VID_BYTES = 60 * 1048576;
+const CM_VID_CT = { "video/mp4": 1, "video/quicktime": 1, "video/x-m4v": 1 };
+const CM_VID_CACHE = new Map();
+function cmVidOn(env) { return !!(env && env.VIDEOS && typeof env.VIDEOS.put === "function" && String(env.COMM_VIDEO_OFF || "") !== "1"); }
+// reads the length of an MP4 / MOV from its header boxes (ftyp ... moov/mvhd) with a few small range reads. -1 = not a readable MP4.
+async function cmMp4Dur(B, key, size) {
+  const rd = async (off, n) => { const o = await B.get(key, { range: { offset: off, length: Math.min(n, size - off) } }); return o ? new Uint8Array(await o.arrayBuffer()) : null; };
+  let pos = 0, first = true;
+  for (let i = 0; i < 60 && pos + 8 <= size; i++) {
+    const hd = await rd(pos, 16); if (!hd || hd.length < 8) return -1;
+    const dv = new DataView(hd.buffer, hd.byteOffset, hd.byteLength);
+    let sz = dv.getUint32(0), hl = 8; const typ = String.fromCharCode(hd[4], hd[5], hd[6], hd[7]);
+    if (first) { if (typ !== "ftyp") return -1; first = false; }
+    if (sz === 1) { if (hd.length < 16) return -1; sz = dv.getUint32(8) * 4294967296 + dv.getUint32(12); hl = 16; }
+    else if (sz === 0) sz = size - pos;
+    if (sz < hl) return -1;
+    if (typ === "moov") {
+      if (sz > 8 * 1048576) return -1;
+      const m = await rd(pos + hl, sz - hl); if (!m) return -1;
+      const mv = new DataView(m.buffer, m.byteOffset, m.byteLength);
+      let q = 0;
+      while (q + 8 <= m.length) {
+        const cs = mv.getUint32(q), ct = String.fromCharCode(m[q + 4], m[q + 5], m[q + 6], m[q + 7]);
+        if (cs < 8) return -1;
+        if (ct === "mvhd") {
+          let ts, du;
+          if (m[q + 8] === 1) { if (q + 40 > m.length) return -1; ts = mv.getUint32(q + 28); du = mv.getUint32(q + 32) * 4294967296 + mv.getUint32(q + 36); }
+          else { if (q + 28 > m.length) return -1; ts = mv.getUint32(q + 20); du = mv.getUint32(q + 24); }
+          return ts > 0 && du > 0 ? du / ts : -1;
+        }
+        q += cs;
+      }
+      return -1;
+    }
+    pos += sz;
+  }
+  return -1;
+}
+async function cmVidUpload(request, env, ctx) {
+  const J = authJson;
+  if (!cmVidOn(env)) return J({ error: "Video upload isn't switched on yet." }, 503);
+  const uid = await authUid(env, request);
+  if (!uid) return J({ error: "Session expired. Please sign in again." }, 401);
+  const DB = env.DB, now = Date.now();
+  const me = await DB.prepare("SELECT u.email AS email, s.status AS status, s.until AS until FROM users u LEFT JOIN sanctions s ON s.uid = u.id WHERE u.id = ?").bind(uid).first();
+  if (!me) return J({ error: "Account not found." }, 401);
+  const staff = roleFor(env, me.email) !== "user", sn = staff ? "active" : sanctionNow(me);
+  if (sn !== "active") return J({ error: "You can't upload right now." }, 403);
+  const len = parseInt(request.headers.get("content-length") || "0", 10) || 0;
+  if (len < 100000) return J({ error: "That video looks too small or empty." }, 400);
+  if (len > CM_VID_BYTES) return J({ error: "That video is too big. Keep it under 60 MB." }, 413);
+  const ct = String(request.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+  if (!CM_VID_CT[ct]) return J({ error: "Use an MP4 or MOV video from your phone camera." }, 415);
+  if (rlHit("vu:" + uid, 8, 3600000)) return J({ error: "Too many uploads. Try again later." }, 429);
+  const day = await DB.prepare("SELECT COUNT(*) AS n FROM cvid WHERE uid = ? AND at > ?").bind(uid, now - 86400000).first();
+  if (day && day.n >= (staff ? 10 : 3)) return J({ error: "You can upload " + (staff ? 10 : 3) + " videos a day. Try again tomorrow." }, 429);
+  try {   // tidy: uploads that were never attached to a post
+    const old = (await DB.prepare("SELECT id FROM cvid WHERE used = 0 AND at < ? LIMIT 5").bind(now - 7200000).all()).results || [];
+    for (const o of old) { try { await env.VIDEOS.delete("cv/" + o.id); } catch (e) {} await DB.prepare("DELETE FROM cvid WHERE id = ? AND used = 0").bind(o.id).run(); }
+  } catch (e) {}
+  const id = [...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, "0")).join(""), key = "cv/" + id;
+  const bad = async (msg, st) => { try { await env.VIDEOS.delete(key); } catch (e) {} return J({ error: msg }, st || 400); };
+  try { await env.VIDEOS.put(key, request.body, { httpMetadata: { contentType: ct } }); } catch (e) { return bad("The upload was interrupted. Please try again.", 502); }
+  const head = await env.VIDEOS.head(key);
+  if (!head || head.size < 100000 || head.size > CM_VID_BYTES) return bad("That video looks too small or empty.");
+  const dur = await cmMp4Dur(env.VIDEOS, key, head.size);
+  if (dur < 0) return bad("Couldn't read that video. Use a normal MP4 or MOV from your camera.");
+  if (dur < CM_VID_MIN) return bad("Videos must be at least 30 seconds long. Yours is " + Math.round(dur) + " seconds.");
+  if (dur > CM_VID_MAX) return bad("Videos can be up to 2 minutes long. Yours is " + Math.round(dur) + " seconds.");
+  await DB.prepare("INSERT INTO cvid (id,uid,at,size,dur,ct,used) VALUES (?,?,?,?,?,?,0)").bind(id, uid, now, head.size, Math.round(dur), ct).run();
+  return J({ ok: true, id: id, dur: Math.round(dur), size: head.size });
+}
+async function cmVidServe(request, path, env) {
+  const NF = () => new Response("Not found", { status: 404, headers: { "cache-control": "no-store" } });
+  const m = /^\/api\/community\/vid\/([0-9a-f]{16})$/.exec(path);
+  if (!m || !cmVidOn(env)) return NF();
+  const id = m[1], now = Date.now();
+  let c = CM_VID_CACHE.get(id);
+  if (!c || c.t < now) {
+    const r = await env.DB.prepare("SELECT p.hidden AS hidden, v.size AS size, v.ct AS ct FROM cposts p JOIN cvid v ON v.id = p.vid WHERE p.vid = ? ORDER BY p.id DESC LIMIT 1").bind(id).first();
+    const okv = !!(r && r.hidden === 0);
+    c = { t: now + (okv ? 60000 : 3000), ok: okv, size: r ? r.size : 0, ct: r ? r.ct : "video/mp4" };
+    if (CM_VID_CACHE.size > 300) CM_VID_CACHE.clear();
+    CM_VID_CACHE.set(id, c);
+  }
+  if (!c.ok) return NF();
+  const size = c.size, key = "cv/" + id;
+  const H = { "content-type": c.ct, "accept-ranges": "bytes", "cache-control": "private, max-age=3600", "x-content-type-options": "nosniff" };
+  const rg = /^bytes=(\d*)-(\d*)$/.exec(request.headers.get("range") || "");
+  if (rg && (rg[1] || rg[2])) {
+    let s0, e0;
+    if (!rg[1]) { const n = Math.min(size, Number(rg[2])); s0 = size - n; e0 = size - 1; }
+    else { s0 = Number(rg[1]); e0 = rg[2] ? Math.min(Number(rg[2]), size - 1) : size - 1; }
+    if (s0 >= size || e0 < s0) return new Response(null, { status: 416, headers: { "content-range": "bytes */" + size } });
+    const o = await env.VIDEOS.get(key, { range: { offset: s0, length: e0 - s0 + 1 } });
+    if (!o) return NF();
+    return new Response(request.method === "HEAD" ? null : o.body, { status: 206, headers: Object.assign({ "content-range": "bytes " + s0 + "-" + e0 + "/" + size, "content-length": String(e0 - s0 + 1) }, H) });
+  }
+  const o = await env.VIDEOS.get(key);
+  if (!o) return NF();
+  return new Response(request.method === "HEAD" ? null : o.body, { status: 200, headers: Object.assign({ "content-length": String(size) }, H) });
+}
 async function authHandle(request, url, env, ctx) {
   if (!env.DB || !env.AUTH_SECRET || String(env.AUTH_SECRET).length < 32) return authJson({ error: "Accounts are not switched on yet." }, 503);
   const path = url.pathname;
   try {
     await authSetup(env);
+    if (path === "/api/community/vid/up" && request.method === "POST") return await cmVidUpload(request, env, ctx);
+    if (path.indexOf("/api/community/vid/") === 0 && (request.method === "GET" || request.method === "HEAD")) return await cmVidServe(request, path, env);
     let body = {};
     if (request.method === "POST") {
       if (Number(request.headers.get("content-length") || 0) > 250000) return authJson({ error: "Too large" }, 413);
@@ -3922,10 +4040,10 @@ function legalPage(kind) {
   const body = lic
     ? "<h1>Open-source licences</h1>\n<p>" + B + " is built with the help of open-source software. We thank the people behind it.</p>\n<h2>The " + B + " app</h2>\n<p>The app plays video with <b>libmpv</b> (the engine of the mpv player, mpv.io) and <b>FFmpeg</b> (ffmpeg.org), loaded through the <b>media_kit</b> package (github.com/media-kit/media-kit, MIT licence) and built with <b>Flutter</b> (flutter.dev, BSD licence). mpv is licensed under the GNU GPL v2 or later, or the LGPL v2.1 or later when built without GPL-only parts, and FFmpeg under the LGPL v2.1 or later. They are used under those licences and remain the property of their authors.</p>\n<p>The full licence texts and the source code of these libraries are published by their authors at the addresses above. To ask for the corresponding source, write to boacinema001@gmail.com.</p>\n<h2>The website</h2>\n<p>The web player uses hls.js (Apache 2.0) and dash.js (BSD) for adaptive streams. Movie and TV data and images are provided by TMDB, which is not endorsed by or affiliated with this service.</p>\n<p>" + B + " does not host any media files. Streams and metadata come from online sources.</p>"
     : legal
-    ? "<h1>Legal and Takedown</h1>\n<p>" + B + " does not host any media files. Streams and metadata come from online sources, TMDB and installed plugins. We do not own or control those sources.</p>\n<h2>Rights holders</h2>\n<p>If you own rights to a work and believe a link or listing should not appear, email boacinema001@gmail.com with: the title and where it appears, a way to contact you, and a statement that you are the rights holder or authorised to act for them. We review every request and act on valid ones promptly.</p>\n<h2>Support is optional</h2>\n<p>" + B + " never charges for streams. Optional support unlocks nothing you need to watch. If nobody supports the site, it stays as it is. Any support goes into keeping the site stable and stronger.</p>\n<h2>Community</h2>\n<p>Posts that break the rules can be hidden, and accounts that abuse the service can be muted, suspended or blocked by the team.</p>\n<h2>Other concerns</h2>\n<p>For privacy, account or safety questions, write to the same address.</p>"
+    ? "<h1>Legal and Takedown</h1>\n<p>" + B + " does not host films or series. Streams and metadata come from online sources, TMDB and installed plugins. We do not own or control those sources. The only files stored here are short clips that members upload to their own Community posts: they must be your own video, and moderators remove anything that breaks the rules or that a rights holder reports.</p>\n<h2>Rights holders</h2>\n<p>If you own rights to a work and believe a link or listing should not appear, email boacinema001@gmail.com with: the title and where it appears, a way to contact you, and a statement that you are the rights holder or authorised to act for them. We review every request and act on valid ones promptly.</p>\n<h2>Support is optional</h2>\n<p>" + B + " never charges for streams. Optional support unlocks nothing you need to watch. If nobody supports the site, it stays as it is. Any support goes into keeping the site stable and stronger.</p>\n<h2>Community</h2>\n<p>Posts that break the rules can be hidden, and accounts that abuse the service can be muted, suspended or blocked by the team.</p>\n<h2>Other concerns</h2>\n<p>For privacy, account or safety questions, write to the same address.</p>"
     : priv
     ? `<h1>Privacy Policy</h1>
-<p>${B} does not host any media files. Streams and metadata come from online sources.</p>
+<p>${B} does not host films or series. Streams and metadata come from online sources. Members can add short clips of their own to Community posts; those are stored here and removed on request.</p>
 <h2>Why You sign in & What We Store</h2>
 <p>Purpose of Signing In: Guests may browse the catalog only. Signing in enables you to sync your watchlist/library across devices and access saved offline downloads in the app.</p>
 <p>Minimal Personal Info: Please do not enter real personal details (such as your real name, legal identity, phone number, or sensitive info). Email is the only personal field used for your account (alongside a hashed password we cannot read).
@@ -8274,6 +8392,27 @@ body{-webkit-text-size-adjust:100%}
 #player.rot{width:var(--bh,100dvh);height:var(--bw,100vw);left:var(--bw,100vw)}
 html.plon,html.plon body{background:#000!important}
 #player:not(.rot){padding-left:0;padding-right:0}
+
+/* v.218: CSS-rotated fullscreen (iPhone held sideways while the page is portrait): the notch is the player's LEFT edge and the home bar its RIGHT edge, so every left/right anchored control keeps clear of them */
+:root{--notch:max(env(safe-area-inset-top,0px),var(--nsat,0px));--homebar:max(env(safe-area-inset-bottom,0px),var(--nsab,0px))}
+#player.rot{--sat:0px;--sab:0px}
+#player.rot .ptop{padding-top:12px;padding-left:max(14px,var(--notch));padding-right:max(14px,var(--homebar))}
+#player.rot .pbot{padding-bottom:14px;padding-left:max(16px,var(--notch));padding-right:max(16px,var(--homebar))}
+#player.rot .plcol,#player.rot .plfl{left:calc(var(--notch) + 12px)}
+#player.rot .prx{right:calc(var(--homebar) + 12px)}
+#player.rot .pmenu,#player.rot .srvroom{left:calc(var(--notch) + 12px);right:calc(var(--homebar) + 12px)}
+#player.rot .pgear{right:calc(var(--homebar) + 14px)}
+#player.rot .pgauge.gl{left:max(14px,var(--notch))}
+#player.rot .pgauge.gr{right:max(14px,var(--homebar))}
+#player.rot .adtag,#player.rot .adsnd{left:calc(var(--notch) + 14px)}
+#player.rot .adclose{right:calc(var(--homebar) + 8px)}
+#player.rot .ptop .ppty{left:calc(var(--notch) + 14px)}
+
+/* v.219: community video clips + tag button */
+.cmvid{margin:8px 0 2px;border-radius:14px;overflow:hidden;background:#000;border:1px solid var(--line)}
+.cmvid video{display:block;width:100%;max-height:70vh;background:#000}
+.cmvidhost{margin-top:8px}
+.cmvidinf{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:6px;font-size:12.5px;color:var(--muted)}
 </style>
 <div id="bsplash" aria-hidden="true"><div class="bs-bg"></div><div class="bs-word"><span class="bs-B">B</span><span class="bs-oa"><i>oa</i></span></div></div>
 <script>
@@ -16142,7 +16281,7 @@ html.plon,html.plon body{background:#000!important}
     function hide() { box.textContent = ""; }
     function tokenAt() {
       var v = el.value, c = el.selectionStart == null ? v.length : el.selectionStart;
-      var m = /(^|\s)@([^\s@]{1,24})$/.exec(v.slice(0, c));
+      var m = /(^|\s)@([^\s@]{0,24})$/.exec(v.slice(0, c));
       return m ? { q: m[2], at: c - m[2].length - 1, end: c } : null;
     }
     function add(u) { if (!picked.some(function (x) { return x.id === u.id; })) picked.push({ id: u.id, n: u.n || u.name }); }
@@ -16238,14 +16377,69 @@ html.plon,html.plon body{background:#000!important}
     var mnt = cmMention(ta, sugHost);
     var row = h("div", "cmrow2");
     var mb = h("button", "cmbtn sm ghost", "\uD83C\uDFAC Title"); mb.type = "button"; mb.setAttribute("aria-label", "Mention a title");
+    var ab = h("button", "cmbtn sm ghost", "@"); ab.type = "button"; ab.setAttribute("aria-label", "Tag a person");
+    ab.onclick = function () {
+      ta.focus();
+      var s0 = ta.selectionStart == null ? ta.value.length : ta.selectionStart, pre = ta.value.slice(0, s0), post = ta.value.slice(s0);
+      var sep = pre && !/\s$/.test(pre) ? " " : "";
+      ta.value = pre + sep + "@" + post;
+      var cp = (pre + sep).length + 1; try { ta.setSelectionRange(cp, cp); } catch (e) {}
+      try { ta.dispatchEvent(new Event("input")); } catch (e) {}
+    };
     var cnt = h("span", "cmcnt", "");
     var go = h("button", "cmbtn pri sm", "Post"); go.type = "button"; go.disabled = true;
-    row.appendChild(mb); row.appendChild(cnt); row.appendChild(go); mc.appendChild(row);
+    row.appendChild(mb); row.appendChild(ab);
+    var vid = null, vb = null, fi = null, vidHost = h("div", "cmvidhost"); mc.appendChild(vidHost);
+    if (CM.me && CM.me.vid) {
+      vb = h("button", "cmbtn sm ghost", "\uD83C\uDFA5 Video"); vb.type = "button"; vb.setAttribute("aria-label", "Add a video");
+      fi = document.createElement("input"); fi.type = "file"; fi.accept = "video/mp4,video/quicktime,.mp4,.mov,.m4v"; fi.style.display = "none";
+      vb.onclick = function () { fi.value = ""; fi.click(); };
+      row.appendChild(vb); row.appendChild(fi);
+    }
+    row.appendChild(cnt); row.appendChild(go); mc.appendChild(row);
     var er = h("div", "cmerr"); mc.appendChild(er);
     function sync() {
       var n = ta.value.length; cnt.textContent = n > 300 ? String(400 - n) : "";
       cnt.className = "cmcnt" + (n > 380 ? " warn" : "");
-      go.disabled = !(ta.value.trim().length >= 2 || pick);
+      go.disabled = !(ta.value.trim().length >= 2 || pick || vid);
+    }
+    function mmss(d) { d = Math.round(d); return Math.floor(d / 60) + ":" + ("0" + (d % 60)).slice(-2); }
+    function drawVid() {
+      vidHost.textContent = "";
+      if (!vid) return;
+      var box2 = h("div", "cmvid"), pv = document.createElement("video");
+      pv.src = vid.url + "#t=0.1"; pv.controls = true; pv.muted = true; pv.preload = "metadata"; pv.setAttribute("playsinline", "");
+      box2.appendChild(pv); vidHost.appendChild(box2);
+      var inf = h("div", "cmvidinf"); inf.appendChild(h("span", null, mmss(vid.dur) + " \u00b7 " + Math.max(1, Math.round(vid.file.size / 1048576)) + " MB"));
+      var xx = h("button", "cmx", "\u00d7"); xx.type = "button"; xx.setAttribute("aria-label", "Remove video"); xx.onclick = function () { try { URL.revokeObjectURL(vid.url); } catch (e) {} vid = null; drawVid(); sync(); };
+      inf.appendChild(xx); vidHost.appendChild(inf);
+    }
+    if (fi) fi.onchange = function () {
+      var f = fi.files && fi.files[0]; if (!f) return;
+      er.textContent = "";
+      if (f.size > 60 * 1048576) { er.textContent = "That video is too big. Keep it under 60 MB."; return; }
+      var u = URL.createObjectURL(f), t = document.createElement("video"); t.preload = "metadata"; t.muted = true; t.setAttribute("playsinline", "");
+      t.onloadedmetadata = function () {
+        var d = t.duration;
+        if (!isFinite(d) || d < 29.5 || d > 121) { er.textContent = "Videos must be between 30 seconds and 2 minutes." + (isFinite(d) ? " Yours is " + Math.round(d) + " seconds." : ""); try { URL.revokeObjectURL(u); } catch (e) {} return; }
+        if (vid) { try { URL.revokeObjectURL(vid.url); } catch (e) {} }
+        vid = { file: f, dur: d, url: u, id: "" }; drawVid(); sync();
+      };
+      t.onerror = function () { er.textContent = "Can't read that video. Use an MP4 or MOV from your camera."; try { URL.revokeObjectURL(u); } catch (e) {} };
+      t.src = u;
+    };
+    function upVid(cb) {
+      if (vid.id) { cb(null, vid.id); return; }
+      var x = new XMLHttpRequest(); x.open("POST", "/api/community/vid/up");
+      if (AT) x.setRequestHeader("authorization", "Bearer " + AT);
+      x.setRequestHeader("content-type", vid.file.type || "video/mp4");
+      x.upload.onprogress = function (e) { if (e.lengthComputable) go.textContent = "Uploading " + Math.round(e.loaded * 100 / e.total) + "%"; };
+      x.onload = function () {
+        var j = {}; try { j = JSON.parse(x.responseText); } catch (e) {}
+        if (x.status >= 200 && x.status < 300 && j.id) { vid.id = j.id; cb(null, j.id); } else cb(j.error || "Upload failed. Please try again.");
+      };
+      x.onerror = function () { cb("No connection. Check your internet and try again."); };
+      x.send(vid.file);
     }
     function drawPick() {
       chipHost.textContent = "";
@@ -16260,14 +16454,22 @@ html.plon,html.plon body{background:#000!important}
     ta.oninput = function () { ta.style.height = "auto"; ta.style.height = Math.min(220, ta.scrollHeight) + "px"; sync(); };
     go.onclick = function () {
       er.textContent = "";
-      var v = ta.value.trim();
-      if (v.length < 2 && !pick) { er.textContent = "Write a little more."; return; }
+      var v = ta.value.trim(); if (v === "@") v = "";
+      if (v.length < 2 && !pick && !vid) { er.textContent = "Write a little more."; return; }
       go.disabled = true; go.textContent = "Posting...";
       var o = { text: v, mn: mnt.ids(v) }; if (pick) { o.mt = pick.mt; o.tid = pick.id; o.ttl = pick.t; }
-      cmApi("/api/community/feed/post", o, function (e) {
-        go.textContent = "Post";
-        if (e) { er.textContent = e.m; sync(); return; }
-        toast("Posted"); cmFeed();
+      function send() {
+        cmApi("/api/community/feed/post", o, function (e) {
+          go.textContent = "Post";
+          if (e) { er.textContent = e.m; if (e.m.indexOf("no longer available") > -1 && vid) vid.id = ""; sync(); return; }
+          if (vid) { try { URL.revokeObjectURL(vid.url); } catch (e2) {} }
+          toast("Posted"); cmFeed();
+        });
+      }
+      if (!vid) { send(); return; }
+      upVid(function (err, id) {
+        if (err) { go.textContent = "Post"; er.textContent = err; sync(); return; }
+        o.vid = id; go.textContent = "Posting..."; send();
       });
     };
     return box;
@@ -16309,6 +16511,12 @@ html.plon,html.plon body{background:#000!important}
     var bd = null;
     if (p.body) { bd = h("p", "cmbd"); bd.appendChild(cmRich(p.body, p.mn)); mc.appendChild(bd); }
     if (p.mt && p.tid && p.ttl) mc.appendChild(cmChip(p.mt, p.tid, p.ttl));
+    if (p.vid) {
+      var vw = h("div", "cmvid"), vv = document.createElement("video");
+      vv.src = "/api/community/vid/" + p.vid + "#t=0.1"; vv.controls = true; vv.preload = "metadata"; vv.setAttribute("playsinline", ""); vv.setAttribute("controlslist", "nodownload");
+      vv.addEventListener("play", function () { try { var all = document.querySelectorAll(".cmvid video"); for (var i = 0; i < all.length; i++) if (all[i] !== vv) all[i].pause(); } catch (e) {} });
+      vw.appendChild(vv); mc.appendChild(vw);
+    }
     var ac = h("div", "cmacts");
     var muted = !!(CM.me && CM.me.muted);
     var cmB = cmActBtn("cm", p.cmts, false, function (b, cn) { cmComments(p, function (n) { p.cmts = n; cn.textContent = n ? String(n) : ""; }); }, "k-cm", "Comments");
@@ -18105,7 +18313,7 @@ html.plon,html.plon body{background:#000!important}
     item(l4, "Settings", "Account, appearance, privacy", openSettings);
     var bot = h("div", "mebot");
     var f = h("footer");
-    f.appendChild(h("p", null, "Movie data and images by TMDB. Streaming availability by JustWatch. This product uses the TMDB API but is not endorsed or certified by TMDB. Boa Entertainment is a discovery platform and does not host any media. Netflix is a trademark of Netflix, Inc. Boa Entertainment is not affiliated with Netflix."));
+    f.appendChild(h("p", null, "Movie data and images by TMDB. Streaming availability by JustWatch. This product uses the TMDB API but is not endorsed or certified by TMDB. Boa Entertainment is a discovery platform and only host users uploaded videos. Netflix is a trademark of Netflix, Inc. Boa Entertainment is not affiliated with Netflix."));
     bot.appendChild(f);
     box.appendChild(bot);
     try { paintSettings(); } catch (e) {}
