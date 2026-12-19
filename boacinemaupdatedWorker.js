@@ -1527,7 +1527,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-19.222";
+const APP_VERSION = "2026-12-19.223";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 var OFFHTML='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Boa Cinema</title><style>html,body{margin:0;height:100%;background:#0a0a0a;color:#e4e4e7;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}body{display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}b{display:block;font-size:20px;margin:14px 0 6px}p{margin:0 0 20px;color:#a3a3a8}button{border:0;border-radius:999px;padding:12px 28px;font-weight:800;font-size:15px;background:#e50914;color:#fff}.i{font-size:44px}</style></head><body><div><div class="i">&#128268;</div><b>You are offline</b><p>Boa Cinema needs a connection to open for the first time. Your saved downloads will appear here once the app has opened once.</p><button onclick="location.reload()">Retry</button></div><script>addEventListener("online",function(){location.reload()})</script></body></html>';
@@ -11363,7 +11363,7 @@ html.plon,html.plon body{background:#000!important}
   function dlPlay(it) {
     if (it.status !== "done") { toast("Not finished yet."); return false; }
     if (it.nat) { try { window.flutter_inappwebview.callHandler("boaPlayLocal", it.nid, (typeof AT !== "undefined" && AT) || "", false, (dlMeta(it) && dlMeta(it).t) || ""); return true; } catch (e) { toast("Couldn't open it."); return false; } }
-    if (it.bad) { toast("This saved file can't play on this phone. Delete it and save a different MP4 or HLS stream."); return false; }
+    if (it.bad && !dlSoft(it)) { toast("This saved file can't play on this phone. Delete it and save a different MP4 or HLS stream."); return false; }
     if (!(navigator.serviceWorker && navigator.serviceWorker.controller)) { toast("Offline player isn't ready. Reload the app once while online, then try again."); return false; }
     if (it.kind !== "hls") {
       var bad = dlCantPlay({ url: it.url, title: it.ft || "" }, it.mime);
@@ -11415,7 +11415,7 @@ html.plon,html.plon body{background:#000!important}
       var pl = $("player"), pv = document.querySelector("#player video");
       if (CUR !== mySess || !pl || !/(^|\s)open(\s|$)/.test(pl.className) || !CUR || !CUR.offline || !pv || pv.readyState >= 2 || pv.currentTime > 0.1) return;
       it.bad = 1; it.badWhy = "it didn't start."; dlSave(it); dlPaint();
-      toast("This saved video isn't starting on this phone. Close it, delete it and save a different MP4.");
+      toast("This saved video didn't start. Close it and tap Play to try again.");
     }, 15000);
     return true;
   }
@@ -11572,6 +11572,7 @@ html.plon,html.plon body{background:#000!important}
     var pct = dlPctOf(it);
     if (it.miss && it.status !== "done") return "Needs re-download" + (it.rc && it.bytes ? " \u2022 " + fmtB(it.bytes) + " kept, Resume carries on" : " \u2022 the saved file is missing or incomplete");
     if (it.status === "done" && it.bad && it.miss) return "Needs re-download: this copy was cleared when the app updated. Your title is kept.";
+    if (it.status === "done" && dlSoft(it)) return "Didn't start last time. Tap Play to try again." + (it.total || it.bytes ? " \u2022 " + fmtB(it.total || it.bytes) : "");
     if (it.status === "done" && it.bad) return "Can't play: " + (it.badWhy || "this phone can't open it") + " Remove it and save again.";
     if (it.status === "done") return "Saved • " + fmtB(it.total || it.bytes) + (it.sub ? " • subtitles" : "") + (it.kind === "hls" ? " • HLS" : "");
     if (it.status === "active") return "Downloading " + (pct >= 0 ? pct + "% • " : "") + fmtB(it.cur || it.bytes) + (pct >= 0 && it.total >= (it.cur || it.bytes) && it.kind !== "hls" && !it.est ? " of " + fmtB(it.total) : (pct >= 0 ? "" : " downloaded"));
@@ -11600,7 +11601,9 @@ html.plon,html.plon body{background:#000!important}
     var n = Date.now();
     if (force || n - (it.sv || 0) > 10000) { it.sv = n; dlSave(it); }
   }
-  function dlReady(it) { return it.status === "done" && !it.bad; }
+  // v.223: "it didn't start" is a one-time hiccup (slow disk, browser busy), not a broken file, so Play stays available and the flag clears once it really plays
+  function dlSoft(it) { return !!(it && it.bad && !it.miss && /^it didn't start\./.test(String(it.badWhy || ""))); }
+  function dlReady(it) { return it.status === "done" && (!it.bad || dlSoft(it)); }
   function dlOrder(a, b) { return (a.s || 0) - (b.s || 0) || (a.e || 0) - (b.e || 0); }
   // which saved copy is "Now Watching" and which is "Up Next" in a group
   function dlTags(g) {
@@ -14799,7 +14802,7 @@ html.plon,html.plon body{background:#000!important}
         }
       }, 2500);
     }
-    v.addEventListener("playing", function () { if (ctx && ctx.offline) { try { localStorage.removeItem("boa_offplay"); } catch (e) {} if (ctx.dlid && DL.items[ctx.dlid] && DL.items[ctx.dlid].hang) { DL.items[ctx.dlid].hang = 0; dlSave(DL.items[ctx.dlid]); } } if (!adActive) frameWatch(); });
+    v.addEventListener("playing", function () { if (ctx && ctx.offline) { try { localStorage.removeItem("boa_offplay"); } catch (e) {} if (ctx.dlid && DL.items[ctx.dlid] && DL.items[ctx.dlid].hang) { DL.items[ctx.dlid].hang = 0; dlSave(DL.items[ctx.dlid]); } if (ctx.dlid && dlSoft(DL.items[ctx.dlid])) { DL.items[ctx.dlid].bad = 0; DL.items[ctx.dlid].badWhy = ""; dlSave(DL.items[ctx.dlid]); try { dlPaint(); } catch (e) {} } } if (!adActive) frameWatch(); });
     v.addEventListener("emptied", function () { clearInterval(fwT); });
     v.addEventListener("playing", function () { if (!adActive && srcT0 && !isLive) { shReport(curSt, "success", Date.now() - srcT0); srcT0 = 0; } spin.className = "pspin"; msg.className = "pmsg"; clearTimeout(stallT); clearTry(); setStreaming(!adActive); markOk(); if (!adActive && curSt) { lpSet(ctx, curSt); markLast(); } });
     // the stream that is playing / was last used is flagged on its server (survives refreshes in lpSet memory)
