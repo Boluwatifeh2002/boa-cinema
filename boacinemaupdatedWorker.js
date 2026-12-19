@@ -1527,7 +1527,7 @@ function srtToVtt(t) {
 }
 
 // Bump this string on every release. It versions the app, the service worker and the caches.
-const APP_VERSION = "2026-12-19.221";
+const APP_VERSION = "2026-12-19.222";
 const SW_JS = String.raw`// @@VER@@
 var V="boa-@@VER@@";
 var OFFHTML='<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Boa Cinema</title><style>html,body{margin:0;height:100%;background:#0a0a0a;color:#e4e4e7;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}body{display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;box-sizing:border-box}b{display:block;font-size:20px;margin:14px 0 6px}p{margin:0 0 20px;color:#a3a3a8}button{border:0;border-radius:999px;padding:12px 28px;font-weight:800;font-size:15px;background:#e50914;color:#fff}.i{font-size:44px}</style></head><body><div><div class="i">&#128268;</div><b>You are offline</b><p>Boa Cinema needs a connection to open for the first time. Your saved downloads will appear here once the app has opened once.</p><button onclick="location.reload()">Retry</button></div><script>addEventListener("online",function(){location.reload()})</script></body></html>';
@@ -3127,7 +3127,7 @@ const CM_VID_CT = { "video/mp4": 1, "video/quicktime": 1, "video/x-m4v": 1 };
 const CM_VID_CACHE = new Map();
 function cmVidOn(env) { return !!(env && env.VIDEOS && typeof env.VIDEOS.put === "function" && String(env.COMM_VIDEO_OFF || "") !== "1"); }
 // reads the length of an MP4 / MOV from its header boxes (ftyp ... moov/mvhd) with a few small range reads. -1 = not a readable MP4.
-async function cmMp4Dur(B, key, size) {
+async function cmMp4Dur(B, key, size, info) {
   const rd = async (off, n) => { const o = await B.get(key, { range: { offset: off, length: Math.min(n, size - off) } }); return o ? new Uint8Array(await o.arrayBuffer()) : null; };
   let pos = 0, first = true;
   for (let i = 0; i < 60 && pos + 8 <= size; i++) {
@@ -3141,6 +3141,7 @@ async function cmMp4Dur(B, key, size) {
     if (typ === "moov") {
       if (sz > 8 * 1048576) return -1;
       const m = await rd(pos + hl, sz - hl); if (!m) return -1;
+      if (info) { const has = (w) => { const c = [w.charCodeAt(0), w.charCodeAt(1), w.charCodeAt(2), w.charCodeAt(3)]; for (let z = 0; z + 4 <= m.length; z++) if (m[z] === c[0] && m[z + 1] === c[1] && m[z + 2] === c[2] && m[z + 3] === c[3]) return true; return false; }; info.hevc = (has("hvc1") || has("hev1") || has("dvh1")) && !(has("avc1") || has("avc3")); }
       const mv = new DataView(m.buffer, m.byteOffset, m.byteLength);
       let q = 0;
       while (q + 8 <= m.length) {
@@ -3190,19 +3191,19 @@ async function cmVidUpload(request, env, ctx) {
   try { await env.VIDEOS.put(key, request.body, { httpMetadata: { contentType: ct } }); } catch (e) { return bad("The upload was interrupted. Please try again.", 502); }
   const head = await env.VIDEOS.head(key);
   if (!head || head.size < minB || head.size > maxB) return bad(img ? "That photo looks too small or empty." : "That video looks too small or empty.");
-  let dur = 0;
+  let dur = 0; const vinfo = { hevc: false };
   if (img) {
     const o = await env.VIDEOS.get(key, { range: { offset: 0, length: 16 } });
     const b = o ? new Uint8Array(await o.arrayBuffer()) : null;
     if (!cmImgMagic(b, ct)) return bad("Couldn't read that photo. Use a JPG, PNG, WebP or GIF.");
   } else {
-    dur = await cmMp4Dur(env.VIDEOS, key, head.size);
+    dur = await cmMp4Dur(env.VIDEOS, key, head.size, vinfo);
     if (dur < 0) return bad("Couldn't read that video. Use a normal MP4 or MOV from your camera.");
     if (dur < CM_VID_MIN) return bad("That video is too short.");
     if (dur > CM_VID_MAX) return bad("Videos can be up to 2 minutes long. Yours is " + Math.round(dur) + " seconds.");
   }
   await DB.prepare("INSERT INTO cvid (id,uid,at,size,dur,ct,used,kind) VALUES (?,?,?,?,?,?,0,?)").bind(id, uid, now, head.size, Math.round(dur), ct, kind).run();
-  return J({ ok: true, id: id, kind: kind, dur: Math.round(dur), size: head.size });
+  return J({ ok: true, id: id, kind: kind, dur: Math.round(dur), size: head.size, hevc: !!vinfo.hevc });
 }
 async function cmVidServe(request, path, env) {
   const NF = () => new Response("Not found", { status: 404, headers: { "cache-control": "no-store" } });
@@ -8437,6 +8438,8 @@ html.plon,html.plon body{background:#000!important}
 .cmvid{margin:8px 0 2px;border-radius:14px;overflow:hidden;background:#000;border:1px solid var(--line)}
 .cmvid video{display:block;width:100%;max-height:70vh;background:#000}
 .cmvidhost{margin-top:8px}
+.cmvph{display:flex;align-items:center;gap:12px;padding:18px 16px;color:var(--muted);font-size:14px}
+.cmvph .cmsvg{width:28px;height:28px;flex:none;color:var(--accent)}
 .cmvid img{display:block;width:100%;max-height:70vh;object-fit:cover;background:#000;cursor:zoom-in}
 .cmvidhost .cmvid img{cursor:default;object-fit:contain}
 .cmlb{position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,.92);display:flex;align-items:center;justify-content:center;cursor:zoom-out}
@@ -16553,10 +16556,11 @@ html.plon,html.plon body{background:#000!important}
       vidHost.textContent = "";
       if (!vid) return;
       var box2 = h("div", "cmvid"), pv;
-      if (vid.kind === "i") { pv = document.createElement("img"); pv.src = vid.url; pv.alt = "Photo preview"; }
+      if (vid.unk) { pv = h("div", "cmvph"); pv.innerHTML = cmIc("vid"); pv.appendChild(h("span", null, "Video ready. Preview isn't available on this phone.")); }
+      else if (vid.kind === "i") { pv = document.createElement("img"); pv.src = vid.url; pv.alt = "Photo preview"; }
       else { pv = document.createElement("video"); pv.src = vid.url + "#t=0.1"; pv.controls = true; pv.muted = true; pv.preload = "metadata"; pv.setAttribute("playsinline", ""); }
       box2.appendChild(pv); vidHost.appendChild(box2);
-      var inf = h("div", "cmvidinf"); inf.appendChild(h("span", null, (vid.kind === "i" ? "Photo" : mmss(vid.dur)) + " \u00b7 " + (vid.file.size < 1048576 ? Math.max(1, Math.round(vid.file.size / 1024)) + " KB" : (vid.file.size / 1048576).toFixed(1) + " MB")));
+      var inf = h("div", "cmvidinf"); inf.appendChild(h("span", null, (vid.kind === "i" ? "Photo" : vid.unk ? "Video" : mmss(vid.dur)) + " \u00b7 " + (vid.file.size < 1048576 ? Math.max(1, Math.round(vid.file.size / 1024)) + " KB" : (vid.file.size / 1048576).toFixed(1) + " MB")));
       var xx = h("button", "cmx", "\u00d7"); xx.type = "button"; xx.setAttribute("aria-label", "Remove attachment"); xx.onclick = function () { try { URL.revokeObjectURL(vid.url); } catch (e) {} vid = null; drawVid(); sync(); };
       inf.appendChild(xx); vidHost.appendChild(inf);
     }
@@ -16575,13 +16579,18 @@ html.plon,html.plon body{background:#000!important}
       }
       if (f.size > 60 * 1048576) { er.textContent = "That video is too big. Keep it under 60 MB."; return; }
       var u = URL.createObjectURL(f), t = document.createElement("video"); t.preload = "metadata"; t.muted = true; t.setAttribute("playsinline", "");
+      var settled = false, vname = /\.(mp4|mov|m4v)$/i.test(f.name || "") || /^video\/(mp4|quicktime|x-m4v)$/.test(f.type || "");
+      // some phones can't decode a video just to preview it (HEVC etc.). The server reads the length from the file itself, so it can still go up.
+      function noPrev() { if (settled) return; settled = true; try { t.removeAttribute("src"); } catch (e) {} if (vname) { er.textContent = ""; setMedia({ file: f, dur: 0, url: u, id: "", kind: "v", ct: f.type || "video/mp4", unk: true }); } else { er.textContent = "Can't read that file. Choose a photo (JPG, PNG, WebP, GIF) or an MP4 / MOV video."; try { URL.revokeObjectURL(u); } catch (e) {} } }
+      var prevT = setTimeout(noPrev, 7000);
       t.onloadedmetadata = function () {
+        if (settled) return; settled = true; clearTimeout(prevT);
         var d = t.duration;
-        if (!isFinite(d) || d <= 0) { er.textContent = "Can't read that video. Try another one."; try { URL.revokeObjectURL(u); } catch (e) {} return; }
+        if (!isFinite(d) || d <= 0) { settled = false; noPrev(); return; }
         if (d > 121) { er.textContent = "Videos can be up to 2 minutes long. Yours is " + mmss(d) + "."; try { URL.revokeObjectURL(u); } catch (e) {} return; }
         setMedia({ file: f, dur: d, url: u, id: "", kind: "v", ct: f.type || "video/mp4" });
       };
-      t.onerror = function () { er.textContent = "Can't read that file. Choose a photo (JPG, PNG, WebP, GIF) or an MP4 / MOV video."; try { URL.revokeObjectURL(u); } catch (e) {} };
+      t.onerror = function () { clearTimeout(prevT); noPrev(); };
       t.src = u;
     };
     function upVid(cb) {
@@ -16592,7 +16601,7 @@ html.plon,html.plon body{background:#000!important}
       x.upload.onprogress = function (e) { if (e.lengthComputable) go.textContent = "Uploading " + Math.round(e.loaded * 100 / e.total) + "%"; };
       x.onload = function () {
         var j = {}; try { j = JSON.parse(x.responseText); } catch (e) {}
-        if (x.status >= 200 && x.status < 300 && j.id) { vid.id = j.id; cb(null, j.id); } else cb(j.error || "Upload failed. Please try again.");
+        if (x.status >= 200 && x.status < 300 && j.id) { vid.id = j.id; vid.hevc = !!j.hevc; cb(null, j.id); } else cb(j.error || "Upload failed. Please try again.");
       };
       x.onerror = function () { cb("No connection. Check your internet and try again."); };
       x.send(vid.file);
@@ -16619,7 +16628,7 @@ html.plon,html.plon body{background:#000!important}
           go.textContent = "Post";
           if (e) { er.textContent = e.m; if (e.m.indexOf("no longer available") > -1 && vid) vid.id = ""; sync(); return; }
           if (vid) { try { URL.revokeObjectURL(vid.url); } catch (e2) {} }
-          toast("Posted"); cmFeed();
+          toast(vid && vid.hevc ? "Posted. This video uses HEVC, so some phones may not be able to play it." : "Posted", vid && vid.hevc ? 5000 : undefined); cmFeed();
         });
       }
       if (!vid) { send(); return; }
